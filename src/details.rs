@@ -32,7 +32,7 @@ pub fn initial_content(id: &str, title: &str) -> String {
     let safe_title = title.replace(['\n', '\r'], " ");
     format!(
         "---\nid: {id}\ntags:\n  - roadboard-detail\n---\n# {safe_title}\n\n\
-         <!-- 人写的任务描述/结论。roadboard 不自动写本文件；run 记录在 sidecar。 -->\n"
+         <!-- Human-written task description/notes. roadboard never writes this file; run records live in the sidecar. -->\n"
     )
 }
 

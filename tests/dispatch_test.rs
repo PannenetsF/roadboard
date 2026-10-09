@@ -369,15 +369,15 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert_eq!(prompt_call[1], "prompt");
     assert_eq!(prompt_call[2], "p2");
     let text = &prompt_call[3];
-    assert!(text.starts_with("工作链：Chain A > parent group"));
-    assert!(text.contains("任务：do the thing（r1）"));
-    assert!(text.contains("先阅读任务描述文件（vault 相对路径）：work/roadmap-details/r1.md"));
-    assert!(text.contains("未完成的子任务（作为验收清单）："));
+    assert!(text.starts_with("Work chain: Chain A > parent group"));
+    assert!(text.contains("Task: do the thing (r1)"));
+    assert!(text.contains("First read the task detail note (vault-relative path): work/roadmap-details/r1.md"));
+    assert!(text.contains("Unfinished sub-tasks (treat as an acceptance checklist):"));
     assert!(text.contains("- [ ] open child"));
     assert!(!text.contains("done child"));
     assert!(!text.contains("cancelled child"));
-    assert!(text.contains("当前阶段：impl"));
-    assert!(text.contains("汇报规则（必须遵守）："));
+    assert!(text.contains("Stage: impl"));
+    assert!(text.contains("Reporting rules (follow exactly):"));
     assert!(prompt_call.contains(&"--wait".to_string()));
     assert!(prompt_call.contains(&"--timeout".to_string()));
 

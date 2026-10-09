@@ -475,7 +475,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             let title = format!(" detail {} — {} ", ui.detail.id, ui.detail.path);
             let body = if ui.detail.content.trim().is_empty() {
                 vec![Line::from(Span::styled(
-                    "(空 — 用外部编辑器或 Obsidian 写内容；roadboard 不会自动写)",
+                    "(empty — write notes in an external editor or Obsidian; roadboard never auto-writes this)",
                     Style::default().fg(Color::DarkGray),
                 ))]
             } else {
@@ -486,7 +486,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         View::Comments => {
             let title = format!(" comments {} ", ui.detail.id);
             if ui.comments.is_empty() {
-                (title, vec![Line::from(Span::styled("(暂无评论 — 按 c 添加)", Style::default().fg(Color::DarkGray)))], (0, 0))
+                (title, vec![Line::from(Span::styled("(no comments yet — press c to add one)", Style::default().fg(Color::DarkGray)))], (0, 0))
             } else {
                 let mut body = Vec::new();
                 for c in &ui.comments {

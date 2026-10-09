@@ -1,28 +1,28 @@
 ---
 title: Sandbox Roadmap
 ---
-# 沙盒工作链（随便玩，可随时重置）
+# Sandbox work chains (safe to experiment; reset any time)
 
 ## Migration
-- 验证模型迁移
-	- [x] 验证 resume
+- verify model migration
+	- [x] verify resume
 		^r1
-	- [/] 验证正确处理 lego
+	- [/] verify lego is handled correctly
 		^r2
-- [ ] 一个还没分配 id 的新任务
+- [ ] a fresh task with no id yet
 
 ## Torch 2.10
 - Inference
-	- [ ] lts1.8 torch 2.10 验证
+	- [ ] validate lts1.8 torch 2.10
 		^r3
-	- [>] 准备发版分支
-	- [!] admin 移除 tcc 信息（被阻塞）
+	- [>] prepare release branch
+	- [!] remove admin tcc info (blocked)
 - Build
-	- [ ] 拆分多个 sdk
-		- [ ] 先改 API
-		- [?] 单元测试补齐（待验收）
-	- [-] 废弃旧脚本（已取消）
+	- [ ] split into multiple sdks
+		- [ ] change the API first
+		- [?] fill in unit tests (awaiting review)
+	- [-] retire the old script (cancelled)
 
 ## lego
-- [ ] 重构打包方式
+- [ ] restructure packaging
 	^r4

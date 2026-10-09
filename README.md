@@ -1,78 +1,95 @@
 # roadboard
 
-把 Obsidian 里手写的 `roadmap.md` 工作链，升级成 **7 状态 + 稳定 id + 可派 agent 执行**的树，
-同时保持 markdown 文件为唯一规划真相源。以 [herdr](https://herdr.dev) 插件形式提供 TUI、
-daemon、CLI。
+Turn a hand-written `roadmap.md` work-chain tree in Obsidian into a **7-state,
+stably-id'ed tree that can dispatch tasks to agents**, while keeping the
+markdown file the single source of truth for planning. Ships as a
+[herdr](https://herdr.dev) plugin with a TUI, a daemon, and a CLI.
 
-## 数据模型
+## Data model
 
-`roadmap.md` 几乎不变，只是 checkbox 多了状态字符，并可带独占一行的 block id：
+`roadmap.md` barely changes: checkboxes gain a state character and may carry a
+block id on its own line.
 
 ```markdown
 ## Torch 2.10
 - Inference
-	- [/] lts1.8 torch 2.10 验证
+	- [/] validate lts1.8 torch 2.10
 		^r12
-	- [x] 验证 neek 的 MR
+	- [x] review the neek MR
 		^r7
-	- [!] 拆分多个 sdk
+	- [!] split into multiple sdks
 		^r13
 ```
 
-| 括号 | 状态 | | 括号 | 状态 |
+| Bracket | State | | Bracket | State |
 |---|---|---|---|---|
 | `[ ]` | open | | `[!]` | blocked |
-| `[>]` | ready | | `[?]` | review（agent 完成后停在这里，等人勾 x）|
-| `[/]` | started | | `[x]` | done（只有人勾）|
+| `[>]` | ready | | `[?]` | review (an agent stops here; a human checks `x`) |
+| `[/]` | started | | `[x]` | done (humans only) |
 | | | | `[-]` | cancelled |
 
-- 状态字符是 **Dataview 原生字段**：`TASK WHERE status="/"` 即可查询。
-- `^rN` 是 Obsidian 原生 block id，**必须独占一行**、插在 bullet 之后第一个子节点之前；
-  惰性分配，删除留墓碑、编号不复用，可 `[[roadmap#^r12]]` 反链。
-- 任务的长描述放在 `work/roadmap-details/rN.md`（每任务一个文件，惰性创建，人写人读）。
-- agent 的每次 run（prompt 快照、评论、outcome、日志）只写 vault 外
-  `~/.local/share/roadboard/`（SQLite + logs），**不会自动写进 vault**。
+- The state character is a **native Dataview field**: `TASK WHERE status="/"`.
+- `^rN` is a native Obsidian block id. It **must be on its own line**, inserted
+  after the bullet and before its first child. Ids are lazily assigned; deleted
+  rows leave a tombstone and numbers are never reused. Link with
+  `[[roadmap#^r12]]`.
+- Long per-task notes live in `work/roadmap-details/rN.md` (one file per task,
+  lazily created, written and read by humans).
+- Every agent run (prompt snapshot, comments, outcome, logs) is written only to
+  the vault-external `~/.local/share/roadboard/` (SQLite + logs); it is **never
+  auto-written into the vault**.
 
-## 单写者拓扑
+## Single-writer topology
 
-daemon 永远不与 Obsidian 抢文件：Obsidian 运行时，所有改动经 `obsidian eval` 在 Obsidian
-进程内用 editor transaction / `vault.process` 完成；Obsidian 未运行时降级为 flock + mtime
-CAS 的原地直写。agent/TUI 只能经 daemon 的 CLI/socket 操作，不能裸编辑文件。
+The daemon never races Obsidian for the file. When Obsidian is running, every
+mutation goes through `obsidian eval` and is applied inside the Obsidian
+process via an editor transaction or `vault.process`. When Obsidian is not
+running it falls back to an in-place direct write guarded by flock + mtime CAS.
+Agents and the TUI can only act through the daemon CLI/socket; they never edit
+the file directly.
 
-文件系统 watcher 只在文件被手改后刷新视图与快照，**绝不触发派活**；派活只来自显式操作。
+The filesystem watcher only refreshes the view/snapshot after a manual edit and
+**never dispatches**. Dispatch happens only from an explicit action.
 
-## 初始化（一次性）
+## One-time setup
 
 ```sh
 roadboard init /abs/path/to/vault/work/roadmap.md --vault obsidian --install-skill
 ```
 
-- 写 `~/.config/roadboard/config.toml`（roadmap 路径、bin、dispatch 默认）。
-- details 目录由 roadmap 路径自动推出（同目录 `roadmap-details/`），无需另配。
-- `--install-skill` 同时把 agent 回报 skill 装到 `~/.claude/skills/roadboard/`
-  （herdr 派出的 claude 与普通 claude code 共读该目录）。也可之后单独 `roadboard setup`。
-- 临时换一份 roadmap：`ROADBOARD_PATH=other.md roadboard pane`（优先级高于 config）。
+- Writes `~/.config/roadboard/config.toml` (roadmap path, binaries, dispatch
+  defaults).
+- The details directory is derived from the roadmap path (a sibling
+  `roadmap-details/`); no separate configuration.
+- `--install-skill` also installs the agent reporting skill to
+  `~/.claude/skills/roadboard/` (read by both herdr-spawned claude and normal
+  claude code). Run `roadboard setup` separately later if you prefer.
+- Point at a different roadmap for one run:
+  `ROADBOARD_PATH=other.md roadboard pane` (overrides config).
 
-## 安装（开发）
+## Development install
 
 ```sh
 cd ~/Documents/workspace/roadboard
 cargo build --release
-herdr plugin link .          # 注册本地插件
+herdr plugin link .          # register the local plugin
 herdr server reload-config
 ```
 
-在 `~/.config/herdr/config.toml` 绑定一个键：
+Bind a key in `~/.config/herdr/config.toml`. A `plugin_action` spawns the binary
+non-interactively, so use `type = "popup"` (a real TTY, like lazygit):
 
 ```toml
 [[keys.command]]
-key = "prefix+shift+r"
-type = "plugin_action"
-command = "roadboard.open"
+key = "ctrl+alt+r"
+type = "popup"
+command = "sh -c 'exec $HOME/Documents/workspace/roadboard/target/release/roadboard pane'"
 description = "roadboard: roadmap tree"
+width = "78%"
+height = "88%"
 ```
 
-配置文件 `~/.config/roadboard/config.toml`（缺省即默认值）：
+Config file `~/.config/roadboard/config.toml` (defaults shown):
 
 ```toml
 vault_name = "obsidian"
@@ -85,30 +102,33 @@ harness = "claude"
 cwd = "/Users/you/Documents/workspace"
 default_timeout_minutes = 30
 
-# 阶段流水线（可选，C 期）
+# Optional pipeline stages (phase C)
 [[stages]]
 name = "run"
-trigger = "manual"                 # manual=审批门；auto=进入即跑
+trigger = "manual"                 # manual = approval gate; auto = run on enter
 system_prompt_file = "~/.config/roadboard/prompts/run.md"
 require_children_done = false
 on_success = "?"
 on_fail = "!"
 ```
 
-## 用法
+## Usage
 
-- herdr 内按绑定键打开 popup 树：`j/k` 移动、`h/l` 折叠、`r` 刷新、
-  `Space/>/ / !/?/x/-` 改状态、`e` 打开/新建详情、`Enter` 派活（task）/折叠（group）。
-- CLI：`roadboard show`、`roadboard set r12 started`、`roadboard detail r12`、
-  `roadboard run r12`、`roadboard runs r12`、`roadboard comments r12`、
-  `roadboard skill`、`roadboard doctor`。
-- 给 agent 装 skill：把 `roadboard skill` 的输出放进其 skills 目录；派活时环境会带
-  `ROADBOARD_NODE_ID / ROADBOARD_RUN_ID / ROADBOARD_SOCKET`。agent 用
-  `roadboard comment "…"` 与 `roadboard done --outcome ok|fail --summary "…"` 汇报。
+- In herdr, press the bound key to open the popup tree: `j/k` move, `h/l` fold,
+  `r` refresh, `Space > / ! ? x -` set state, `e` open/create the detail note,
+  `Enter` dispatches a task (folds a group/chain).
+- CLI: `roadboard show`, `roadboard set r12 started`, `roadboard detail r12`,
+  `roadboard run r12`, `roadboard runs r12`, `roadboard comments r12`,
+  `roadboard skill`, `roadboard doctor`.
+- Install the skill for agents (`roadboard setup`); on dispatch the environment
+  carries `ROADBOARD_NODE_ID / ROADBOARD_RUN_ID / ROADBOARD_SOCKET`. The agent
+  reports with `roadboard comment "…"` and
+  `roadboard done --outcome ok|fail --summary "…"`.
 
-## 开发
+## Development
 
-- 见 [docs/INTEGRATION.md](docs/INTEGRATION.md)：冻结接口、构建事实、安全红线。
-- `cargo build` / `cargo test` / `cargo clippy --all-targets`。
-- macOS 上 PATH 的 `cc` 是 Homebrew GCC（链不了 libiconv），`.cargo/config.toml` 已固定
-  用 `/usr/bin/clang`。
+- See [docs/INTEGRATION.md](docs/INTEGRATION.md): frozen interfaces, build
+  facts, and safety red lines.
+- `cargo build` / `cargo test` / `cargo clippy --all-targets`.
+- On macOS the `cc` on PATH is Homebrew GCC (cannot link libiconv);
+  `.cargo/config.toml` pins `/usr/bin/clang`.

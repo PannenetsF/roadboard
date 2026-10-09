@@ -23,12 +23,12 @@ pub struct BuiltPrompt {
     pub system: Option<String>,
 }
 
-const CONTRACT: &str = "汇报规则（必须遵守）：\n\
-- 只能通过 `roadboard comment` 汇报进展，完成时调用 `roadboard done --outcome ok|fail --summary \"…\"`。\n\
-- done 之前必须先 comment；ok/fail 是语义裁决，不是工具报错。\n\
-- 不要自己移动/取消/重跑，不要编辑 roadmap.md 或 roadmap-details/。\n\
-- 阻塞需要人决策时：comment 说明，然后 `roadboard done --outcome fail`。\n\
-- 你最多把任务推进到待验收；最终勾选完成由人决定。";
+const CONTRACT: &str = "Reporting rules (follow exactly):\n\
+- Report progress ONLY through `roadboard comment`; when finished call `roadboard done --outcome ok|fail --summary \"…\"`.\n\
+- Always comment before done; ok/fail is a semantic verdict, not a recovered tool error.\n\
+- Never move/cancel/retry the node yourself, and never edit roadmap.md or roadmap-details/.\n\
+- If blocked on a human decision: explain it in a comment, then `roadboard done --outcome fail`.\n\
+- You may advance the node at most to review; the human checks the final box.";
 
 pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
     let r = i.tree.find(i.id)?;
@@ -43,15 +43,15 @@ pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
     for a in &r.ancestors {
         path.push(a.text.as_str());
     }
-    p.push_str(&format!("工作链：{}\n", path.join(" > ")));
+    p.push_str(&format!("Work chain: {}\n", path.join(" > ")));
 
     // 2. node text + id
-    p.push_str(&format!("任务：{}（{}）\n\n", node.text, i.id));
+    p.push_str(&format!("Task: {} ({})\n\n", node.text, i.id));
 
     // 3. detail pointer
     if let Some(rel) = i.detail_rel {
         p.push_str(&format!(
-            "先阅读任务描述文件（vault 相对路径）：{rel}。若其中的 cwd/harness 等前置说明与本提示冲突，以描述文件为准并在 comment 中说明。\n\n"
+            "First read the task detail note (vault-relative path): {rel}. If instructions there (cwd/harness/etc.) conflict with this prompt, the detail note wins; note any conflict in a comment.\n\n"
         ));
     }
 
@@ -69,7 +69,7 @@ pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
         })
         .collect();
     if !open.is_empty() {
-        p.push_str("未完成的子任务（作为验收清单）：\n");
+        p.push_str("Unfinished sub-tasks (treat as an acceptance checklist):\n");
         for n in open {
             p.push_str(&format!("\t- [ ] {}\n", n.text));
         }
@@ -78,14 +78,14 @@ pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
 
     // 5. stage one-liner + contract
     if let Some(st) = i.stage {
-        p.push_str(&format!("当前阶段：{}\n", st.name));
+        p.push_str(&format!("Stage: {}\n", st.name));
     }
     p.push_str(CONTRACT);
 
     let system = i.stage.and_then(|st| {
         st.system_prompt_file.as_ref().map(|f| {
             std::fs::read_to_string(f)
-                .unwrap_or_else(|_| format!("# stage {}\n(系统提示文件缺失：{})\n", st.name, f.display()))
+                .unwrap_or_else(|_| format!("# stage {}\n(system prompt file missing: {})\n", st.name, f.display()))
         })
     });
 
@@ -162,28 +162,28 @@ mod tests {
         .unwrap();
 
         let p = &built.prompt;
-        let i_chain = p.find("工作链：Chain A > parent group").unwrap();
-        let i_task = p.find("任务：do the thing（r1）").unwrap();
-        let i_detail = p.find("先阅读任务描述文件（vault 相对路径）：work/roadmap-details/r1.md").unwrap();
-        let i_check = p.find("未完成的子任务（作为验收清单）：").unwrap();
-        let i_stage = p.find("当前阶段：impl").unwrap();
-        let i_contract = p.find("汇报规则（必须遵守）：").unwrap();
+        let i_chain = p.find("Work chain: Chain A > parent group").unwrap();
+        let i_task = p.find("Task: do the thing (r1)").unwrap();
+        let i_detail = p.find("First read the task detail note (vault-relative path): work/roadmap-details/r1.md").unwrap();
+        let i_check = p.find("Unfinished sub-tasks (treat as an acceptance checklist):").unwrap();
+        let i_stage = p.find("Stage: impl").unwrap();
+        let i_contract = p.find("Reporting rules (follow exactly):").unwrap();
         assert!(i_chain < i_task);
         assert!(i_task < i_detail);
         assert!(i_detail < i_check);
         assert!(i_check < i_stage);
         assert!(i_stage < i_contract);
         // Contract is the tail.
-        assert!(p.ends_with("最终勾选完成由人决定。"));
+        assert!(p.ends_with("the human checks the final box."));
     }
 
     #[test]
     fn detail_pointer_present_and_absent() {
         let tree = mixed_tree();
         let with = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: Some("work/roadmap-details/r1.md"), stage: None }).unwrap();
-        assert!(with.prompt.contains("先阅读任务描述文件"));
+        assert!(with.prompt.contains("First read the task detail note"));
         let without = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
-        assert!(!without.prompt.contains("先阅读任务描述文件"));
+        assert!(!without.prompt.contains("First read the task detail note"));
     }
 
     #[test]
@@ -205,17 +205,17 @@ mod tests {
         let doc = "## C\n- [ ] only task\n\t^r1\n\t- [x] a\n\t- [-] b\n";
         let tree = crate::parser::parse(doc);
         let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
-        assert!(!built.prompt.contains("未完成的子任务"));
+        assert!(!built.prompt.contains("Unfinished sub-tasks"));
     }
 
     #[test]
     fn no_stage_means_no_stage_line_and_no_system() {
         let tree = mixed_tree();
         let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
-        assert!(!built.prompt.contains("当前阶段："));
+        assert!(!built.prompt.contains("Stage: "));
         assert!(built.system.is_none());
         // Contract is always present.
-        assert!(built.prompt.contains("汇报规则（必须遵守）："));
+        assert!(built.prompt.contains("Reporting rules (follow exactly):"));
     }
 
     #[test]
@@ -238,7 +238,7 @@ mod tests {
         let sys = built.system.expect("fallback text must be provided");
         assert!(sys.contains("impl"), "fallback names the stage: {sys}");
         assert!(sys.contains("missing-sys.md"), "fallback names the file: {sys}");
-        assert!(sys.contains("系统提示文件缺失"));
+        assert!(sys.contains("system prompt file missing"));
     }
 
     #[test]

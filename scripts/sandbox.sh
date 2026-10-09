@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# roadboard 隔离沙盒：完全不碰真实 vault / 真实 herdr / Obsidian。
+# roadboard isolated sandbox: never touches the real vault / herdr / Obsidian.
 #
-#   scripts/sandbox.sh reset    重建沙盒数据并复制 demo roadmap
-#   scripts/sandbox.sh doctor   健康检查
-#   scripts/sandbox.sh show     打印解析树(JSON)
-#   scripts/sandbox.sh tui      打开 TUI（你在里面操作）
-#   scripts/sandbox.sh -- <args...>   透传任意 roadboard 子命令
+#   scripts/sandbox.sh reset    rebuild sandbox data and copy the demo roadmap
+#   scripts/sandbox.sh doctor   health check
+#   scripts/sandbox.sh show     print the parsed tree (JSON)
+#   scripts/sandbox.sh tui      open the TUI
+#   scripts/sandbox.sh -- <args...>   pass through any roadboard subcommand
 #
-# 原理：HOME/XDG_* 指向 .sandbox，PATH 前置一个假 pgrep（永远"Obsidian 未运行"），
-# 于是网关走直接文件写（ flock CAS ），只改 .sandbox/vault/work/roadmap.md。
+# How: HOME/XDG_* point at .sandbox and a fake pgrep is first on PATH (always
+# reports "Obsidian not running"), so the gateway takes its flock-CAS direct
+# write path and only edits .sandbox/vault/work/roadmap.md.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -28,14 +29,14 @@ reset() {
   mkdir -p "$WORK" "$DATA" "$CFG" "$STUB"
   cp "$ROOT/scripts/demo-roadmap.md" "$ROADMAP_REL"
 
-  # 假 pgrep：永远 exit 1（找不到 Obsidian）→ 网关走离线直写，绝不拉起真 App。
+  # Fake pgrep: always exit 1 (Obsidian absent) -> offline direct write, never spawns the app.
   cat > "$STUB/pgrep" <<'EOF'
 #!/bin/sh
 exit 1
 EOF
   chmod +x "$STUB/pgrep"
 
-  # 假 herdr：沙盒里不允许真派活；打印一行并失败，避免误操作。
+  # Fake herdr: dispatch is disabled in the sandbox; print and fail to prevent accidents.
   cat > "$STUB/herdr" <<'EOF'
 #!/bin/sh
 echo "SANDBOX: herdr is stubbed; dispatch is disabled here" >&2
@@ -62,7 +63,7 @@ env_sandbox() {
   export XDG_DATA_HOME="$DATA"
   export XDG_CONFIG_HOME="$SB/config"
   export XDG_BIN_HOME="$SB/binlocal"
-  # 假 pgrep/herdr 必须排在最前。
+  # Stubs (pgrep/herdr) must be first on PATH.
   export PATH="$STUB:${PATH}"
 }
 
@@ -90,23 +91,23 @@ case "$cmd" in
     exec "$BIN" "$@"
     ;;
   cat)
-    # 直接查看沙盒 roadmap 原文
+    # Show the raw sandbox roadmap
     [ -d "$SB" ] || reset
     exec cat "$ROADMAP_REL"
     ;;
   *)
     cat >&2 <<USAGE
 usage:
-  scripts/sandbox.sh reset                 # 重置沙盒
-  scripts/sandbox.sh tui                   # 打开 TUI（推荐先玩这个）
-  scripts/sandbox.sh show                  # 查看解析树 JSON
-  scripts/sandbox.sh doctor                # 健康检查
-  scripts/sandbox.sh set r3 started        # 改状态（名字或字符都行）
-  scripts/sandbox.sh detail r3             # 新建/打开任务详情
-  scripts/sandbox.sh runs r3               # 查看 run 记录
-  scripts/sandbox.sh comments r3           # 查看评论
-  scripts/sandbox.sh cat                   # 查看沙盒 roadmap 原文
-  scripts/sandbox.sh -- <任意 roadboard 参数>
+  scripts/sandbox.sh reset                 # reset the sandbox
+  scripts/sandbox.sh tui                   # open the TUI (try this first)
+  scripts/sandbox.sh show                  # print the parsed tree JSON
+  scripts/sandbox.sh doctor                # health check
+  scripts/sandbox.sh set r3 started        # change state (name or char)
+  scripts/sandbox.sh detail r3             # create/open a task detail
+  scripts/sandbox.sh runs r3               # inspect run records
+  scripts/sandbox.sh comments r3           # inspect comments
+  scripts/sandbox.sh cat                   # show the raw sandbox roadmap
+  scripts/sandbox.sh -- <any roadboard args>
 USAGE
     exit 2
     ;;

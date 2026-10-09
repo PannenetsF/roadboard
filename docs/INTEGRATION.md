@@ -1,48 +1,70 @@
-# roadboard 集成契约（实现者必读，勿擅自改动冻结面）
+# roadboard integration contract (read before changing frozen surfaces)
 
-7 态工作链树，roadmap.md 为唯一规划真相源。先读 `README` 之外的本文件。
+A 7-state work-chain tree where roadmap.md is the single source of truth for
+planning. Read this alongside the README.
 
-## 构建事实（不要"修复"）
+## Build facts (do not "fix" these)
 
-- PATH 上的 `cc` 是 Homebrew GCC 14，链不了 macOS `-liconv`（rusqlite bundled 需要）。
-  `.cargo/config.toml` 已把 darwin 的 linker/CC/CXX 钉到 `/usr/bin/clang`。**不要删除它，不要改回 cc。**
-- Rust 1.96 / edition 2024：`std::env::set_var` 是 unsafe；非 ASCII 标识符规则；`regex` 不支持 lookahead。
-- 常用：`cargo build`、`cargo test`、`cargo clippy --all-targets`。基线应始终保持编译通过。
+- On this machine `cc` on PATH is Homebrew GCC 14, which cannot link macOS
+  `-liconv` (needed by bundled rusqlite). `.cargo/config.toml` pins the darwin
+  linker/CC/CXX to `/usr/bin/clang`. **Do not remove it or switch back to cc.**
+- Rust 1.96 / edition 2024: `std::env::set_var` is unsafe; non-ASCII identifier
+  rules apply; the `regex` crate has no lookahead.
+- Common commands: `cargo build`, `cargo test`, `cargo clippy --all-targets`.
+  The baseline must always build.
 
-## 冻结的公共类型（改前必须协调）
+## Frozen public types (coordinate before changing)
 
-- `model.rs`：`Mark`（Open/Ready/Started/Blocked/Review/Done/Cancelled/Unknown，char 映射
-  ` '/' '!' '?' 'x' '-' '>'`）、`NodeId("r12")`、`Node{id,kind,line,indent,text,mark,children}`、
-  `Chain{title,line,children}`、`Tree{title,chains,line_count}`、`NodeRef{chain,node,ancestors}`。
-- `parser::parse(&str)->Tree`：文件级 fence、frontmatter title、H2 开链、tab 按 1 字符计、
-  独占行 `^rN` anchor 附着"上一个 bullet"。
-- `obsidian.rs`：`Gateway::new(obsidian_bin, vault_name, roadmap_abs)`、`apply(&[Edit])->RoadResult<String>`
-  （返回 via）、`ensure_detail(rel,&str)`、`running()`；`Edit::{SetMark{anchor,expected,mark},AddAnchor{line,anchor}}`。
-- `protocol.rs`：NDJSON over UDS。`Request`/`Frame`/`TreeSnapshot`/`RunDto`/`CommentDto`。
-- `store.rs`：`Store`（rusqlite，WAL）。文件为主、库为台账；树快照每次 reconcile 全量重算，不回写文件。
-- `client.rs::Client::connect/call`；`daemon.rs::{run,kick,App}`；`dispatch.rs::Dispatcher`。
-- `paths.rs`：data=`~/.local/share/roadboard`（db/sock/lock/prompts/logs），config=`~/.config/roadboard`。
+- `model.rs`: `Mark` (Open/Ready/Started/Blocked/Review/Done/Cancelled/Unknown,
+  chars `' ' '>' '/' '!' '?' 'x' '-'`), `NodeId("r12")`,
+  `Node{id,kind,line,indent,text,mark,children}`, `Chain{title,line,children}`,
+  `Tree{title,chains,line_count}`, `NodeRef{chain,node,ancestors}`.
+- `parser::parse(&str)->Tree`: file-level fence, frontmatter title, H2 opens a
+  chain, a tab counts as one indent, a standalone `^rN` line attaches to the
+  immediately preceding bullet.
+- `obsidian.rs`: `Gateway::new(obsidian_bin, vault_name, roadmap_abs)`,
+  `apply(&[Edit])->RoadResult<String>` (returns the via), `ensure_detail(rel,&str)`,
+  `running()`; `Edit::{SetMark{anchor,expected,mark}, AddAnchor{line,anchor}}`.
+- `protocol.rs`: NDJSON over a unix domain socket. `Request`/`Frame`/
+  `TreeSnapshot`/`RunDto`/`CommentDto`.
+- `store.rs`: `Store` (rusqlite, WAL). The file is primary and the DB is a
+  ledger; the tree snapshot is fully recomputed on every reconcile and never
+  written back to the file.
+- `client.rs::Client::connect/call`; `daemon.rs::{run,kick,App}`;
+  `dispatch.rs::Dispatcher`.
+- `paths.rs`: data=`~/.local/share/roadboard` (db/sock/lock/prompts/logs),
+  config=`~/.config/roadboard`.
 
-## 已验证的外部事实
+## Verified external facts
 
-- block id **必须独占一行**，且放在 bullet 之后、第一个子节点之前才附着父项（Obsidian 缓存实测）。
-- `obsidian eval code="..."`：成功 stdout 为 `=> <值>`；**JS throw 时退出码仍是 0**，错误也在 stdout。
-  所以网关只解析信封，不靠退出码。eval 前用 `pgrep -x Obsidian` 探活，避免 CLI 拉起 App。
-- herdr 命令**默认输出**单个 JSON `{"id","result"| "error"}`，没有 `--json` flag（pane list 会报 unknown option）。
+- A block id **must be on its own line**, placed after the bullet and before its
+  first child to attach to the parent (verified against the Obsidian cache).
+- `obsidian eval code="..."`: on success stdout is `=> <value>`; **on a JS throw
+  the exit code is still 0** and the error is also on stdout. The gateway
+  therefore parses the envelope, never the exit code. Before calling eval it
+  probes with `pgrep -x Obsidian` so the CLI cannot launch the app as a side
+  effect.
+- herdr commands emit a single JSON object `{"id","result"|"error"}` by default;
+  there is no `--json` flag (`pane list --json` errors with unknown option).
   - `result.panes[].{pane_id,workspace_id,tab_id,cwd,agent,agent_status,terminal_title,focused,agent_session.value}`
-  - `herdr workspace list` → `result.workpaces[].{workspace_id,label,focused}`
+  - `herdr workspace list` -> `result.workspaces[].{workspace_id,label,focused}`
   - `herdr pane split [PANE_ID] --direction right --cwd P --env K=V --focus|--no-focus`
   - `herdr pane rename <pane> <label>...`
   - `herdr agent start <name> --kind claude --pane <p> --timeout <ms> [-- --append-system-prompt-file F --resume UUID]`
   - `herdr agent prompt <target> <text> --wait --until idle --until done --until blocked --timeout <ms>`
   - `herdr agent wait <target> --until …`
-- 默认约定：roadmap=`<vault>/work/roadmap.md`（vault 名由 config 的 vault_name 指定）。
-  details=`<vault>/work/roadmap-details/rN.md`（由 roadmap 路径推导）。
+- Default convention: roadmap=`<vault>/work/roadmap.md` (vault name comes from
+  config `vault_name`). details=`<vault>/work/roadmap-details/rN.md` (derived
+  from the roadmap path).
 
-## 安全红线
+## Safety red lines
 
-- 绝不要修改使用者的真实 roadmap。任何 live 验证只在 vault 内的
-  临时 scratch 文件上进行，并在同一段脚本里清理（obsidian eval 用 try/finally）。
-- 不要重启/退出 Obsidian，不要跑真 herdr agent，不要 sudo / `darwin-rebuild`。
-- agent 结果只进 sidecar（SQLite），**不**自动写 vault。
-- 文件 watch 只刷新视图/快照，**任何路径都不得触发 dispatch**。
+- Never modify the user's real roadmap. Any live verification must use a
+  temporary scratch file inside the vault and remove it in the same script
+  (obsidian eval inside try/finally).
+- Do not restart/quit Obsidian, do not launch a real herdr agent, and do not use
+  sudo / `darwin-rebuild`.
+- Agent results go only to the sidecar (SQLite) and are **never** auto-written
+  into the vault.
+- The file watcher only refreshes views/snapshots; **no code path may ever
+  dispatch from a watch event**.
