@@ -105,11 +105,18 @@ impl Config {
     /// Load from `file`, falling back to defaults when absent. Parse errors are
     /// surfaced (a broken config should never silently become defaults).
     pub fn load(file: &std::path::Path) -> crate::error::RoadResult<Config> {
-        match std::fs::read_to_string(file) {
-            Ok(text) => Ok(toml::from_str(&text)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(e.into()),
+        let mut cfg = match std::fs::read_to_string(file) {
+            Ok(text) => toml::from_str::<Config>(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => return Err(e.into()),
+        };
+        // Highest-priority roadmap override for one-off/other-vault use.
+        if let Ok(override_path) = std::env::var("ROADBOARD_PATH")
+            && !override_path.is_empty()
+        {
+            cfg.path = PathBuf::from(override_path);
         }
+        Ok(cfg)
     }
 
     pub fn stage(&self, name: &str) -> Option<&Stage> {

@@ -41,6 +41,18 @@ CAS 的原地直写。agent/TUI 只能经 daemon 的 CLI/socket 操作，不能�
 
 文件系统 watcher 只在文件被手改后刷新视图与快照，**绝不触发派活**；派活只来自显式操作。
 
+## 初始化（一次性）
+
+```sh
+roadboard init /abs/path/to/vault/work/roadmap.md --vault obsidian --install-skill
+```
+
+- 写 `~/.config/roadboard/config.toml`（roadmap 路径、bin、dispatch 默认）。
+- details 目录由 roadmap 路径自动推出（同目录 `roadmap-details/`），无需另配。
+- `--install-skill` 同时把 agent 回报 skill 装到 `~/.claude/skills/roadboard/`
+  （herdr 派出的 claude 与普通 claude code 共读该目录）。也可之后单独 `roadboard setup`。
+- 临时换一份 roadmap：`ROADBOARD_PATH=other.md roadboard pane`（优先级高于 config）。
+
 ## 安装（开发）
 
 ```sh

@@ -36,3 +36,18 @@ Node/run ids default to the environment, so you usually pass neither.
 pub fn print() {
     print!("{SKILL}");
 }
+
+/// Install the skill into the user-level Claude skills directory that
+/// herdr-spawned `--kind claude` agents read: ~/.claude/skills/roadboard/.
+pub fn install() -> crate::error::RoadResult<()> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| crate::RoadError::Other("HOME not set; cannot install skill".into()))?;
+    let dir = home.join(".claude/skills/roadboard");
+    std::fs::create_dir_all(&dir)?;
+    let target = dir.join("SKILL.md");
+    std::fs::write(&target, SKILL)?;
+    println!("installed skill → {}", target.display());
+    println!("dispatched claude agents can now use roadboard comment / done");
+    Ok(())
+}
