@@ -185,7 +185,7 @@ fn set_mark(client: &mut Client, ui: &mut Ui, mark: Mark) -> RoadResult<()> {
     if row.is_chain || row.kind != NodeKind::Task {
         return Ok(());
     }
-    match client.call(&Request::SetMark { target: target_for(&row), mark: mark.as_char().to_string(), expected: None }) {
+    match client.call(&Request::SetMark { target: target_for(&row), mark: mark.as_char().to_string(), expected: None, run_id: None }) {
         Ok(v) => {
             let label = row.id.clone().unwrap_or_else(|| key_of(&row.chain, row.line));
             ui.status = format!("{label} → {v}");
@@ -248,7 +248,14 @@ fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         ui.status = "no id yet — set a state first to mint one".into();
         return Ok(());
     };
-    match client.call(&Request::Dispatch(DispatchReq { id: id.clone(), stage: None, harness: None, cwd: None, resume: false })) {
+    match client.call(&Request::Dispatch(DispatchReq {
+        id: id.clone(),
+        stage: None,
+        harness: None,
+        cwd: None,
+        resume: false,
+        workspace: std::env::var("HERDR_WORKSPACE_ID").ok(),
+    })) {
         Ok(v) => ui.status = format!("dispatch {id}: {v}"),
         Err(e) => ui.status = format!("error: {e}"),
     }

@@ -85,7 +85,13 @@ pub fn default_cwd() -> PathBuf {
 }
 
 /// Details-file path inside the vault for a node id, given the roadmap path.
+/// The caller MUST validate `id` with [`crate::parser::is_valid_id`]; this
+/// function asserts that so an unvalidated id can never build a traversal path.
 pub fn detail_path(roadmap: &Path, id: &str) -> PathBuf {
+    debug_assert!(
+        crate::parser::is_valid_id(id),
+        "detail_path called with unvalidated id {id:?}"
+    );
     // work/roadmap.md -> work/roadmap-details/r12.md
     let parent = roadmap.parent().unwrap_or_else(|| Path::new("."));
     parent.join("roadmap-details").join(format!("{id}.md"))

@@ -145,47 +145,72 @@ impl Store {
         Ok(v.unwrap_or(0).max(0) as u64)
     }
 
-    /// Replace the full snapshot set: existing rows updated, but we do NOT
-    /// delete vanished rows (they may reappear; keep tombstones). Returns the
-    /// set of ids present in this parse.
+    /// Replace the full snapshot set atomically: the whole reconcile runs in
+    /// one transaction so a failure midway can never leave a partial snapshot.
+    /// Vanished rows are kept (tombstones; they may reappear).
     pub fn reconcile_tree(&self, tree: &Tree) -> RoadResult<()> {
-        for chain in &tree.chains {
-            fn walk(
-                store: &Store,
-                chain: &str,
-                parent: Option<String>,
-                ord: &mut i64,
-                nodes: &[crate::model::Node],
-            ) -> RoadResult<()> {
-                for n in nodes {
-                    if let Some(nid) = &n.id {
-                        let kind = if n.mark.is_some() { "task" } else { "group" };
-                        let mark = n.mark.as_ref().map(|m| m.as_char()).unwrap_or(' ');
-                        store.upsert_node(
-                            nid.as_str(),
-                            kind,
-                            chain,
-                            parent.as_deref(),
-                            *ord,
-                            n.line as i64 + 1,
-                            &n.indent,
-                            mark,
-                            &n.text,
-                        )?;
-                        let mut child_ord = 0;
-                        walk(store, chain, Some(nid.0.clone()), &mut child_ord, &n.children)?;
-                    } else {
-                        // Recurse into un-id'd groups so their id'd children register.
-                        let mut child_ord = 0;
-                        walk(store, chain, parent.clone(), &mut child_ord, &n.children)?;
-                    }
-                    *ord += 1;
-                }
-                Ok(())
-            }
-            let mut ord = 0;
-            walk(self, &chain.title, None, &mut ord, &chain.children)?;
+        struct Snap {
+            id: String,
+            kind: &'static str,
+            chain: String,
+            parent: Option<String>,
+            ord: i64,
+            line_no: i64,
+            indent: String,
+            mark: char,
+            text: String,
         }
+        fn collect(out: &mut Vec<Snap>, chain: &str, parent: Option<&str>, ord: &mut i64, nodes: &[crate::model::Node]) {
+            for n in nodes {
+                if let Some(nid) = &n.id {
+                    let kind = if n.mark.is_some() { "task" } else { "group" };
+                    let mark = n.mark.as_ref().map(|m| m.as_char()).unwrap_or(' ');
+                    out.push(Snap {
+                        id: nid.0.clone(),
+                        kind,
+                        chain: chain.to_string(),
+                        parent: parent.map(str::to_string),
+                        ord: *ord,
+                        line_no: n.line as i64 + 1,
+                        indent: n.indent.clone(),
+                        mark,
+                        text: n.text.clone(),
+                    });
+                    let mut child_ord = 0;
+                    collect(out, chain, Some(nid.0.as_str()), &mut child_ord, &n.children);
+                } else {
+                    // Un-id'd groups contribute no row but frame their children.
+                    let mut child_ord = 0;
+                    collect(out, chain, parent, &mut child_ord, &n.children);
+                }
+                *ord += 1;
+            }
+        }
+
+        let mut snaps = Vec::new();
+        for chain in &tree.chains {
+            let mut ord = 0;
+            collect(&mut snaps, &chain.title, None, &mut ord, &chain.children);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO nodes(id,kind,chain,parent_id,ord,line_no,indent,mark,text,seen_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,datetime('now'))
+                 ON CONFLICT(id) DO UPDATE SET
+                   kind=excluded.kind, chain=excluded.chain, parent_id=excluded.parent_id,
+                   ord=excluded.ord, line_no=excluded.line_no, indent=excluded.indent,
+                   mark=excluded.mark, text=excluded.text, seen_at=datetime('now')",
+            )?;
+            for s in &snaps {
+                stmt.execute(params![
+                    s.id, s.kind, s.chain, s.parent, s.ord, s.line_no, s.indent,
+                    s.mark.to_string(), s.text,
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -250,6 +275,52 @@ impl Store {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Authoritative identity for an agent request: the node bound to a run, but
+    /// only while that run is OPEN. Returns None once the run ended (so a stale
+    /// agent can no longer comment/done as it). This is what makes an
+    /// agent-supplied ROADBOARD_RUN_ID safe — it cannot name another node.
+    pub fn open_run_node(&self, run_id: i64) -> RoadResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT node_id FROM runs WHERE id=?1 AND ended_at IS NULL",
+                params![run_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// The pane id most recently captured for a node, for exact-liveness reuse.
+    pub fn last_pane_id(&self, node_id: &str) -> RoadResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pane_id FROM runs
+                 WHERE node_id=?1 AND pane_id IS NOT NULL AND pane_id <> ''
+                 ORDER BY id DESC LIMIT 1",
+                params![node_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// The most recently captured harness conversation id for a node, taken
+    /// from any run (even ended). Used for `--resume` after its pane closed.
+    pub fn last_session_id(&self, node_id: &str) -> RoadResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id FROM runs
+                 WHERE node_id=?1 AND session_id IS NOT NULL AND session_id <> ''
+                 ORDER BY id DESC LIMIT 1",
+                params![node_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     pub fn list_runs(&self, node_id: &str) -> RoadResult<Vec<RunDto>> {

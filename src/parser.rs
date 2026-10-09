@@ -99,11 +99,13 @@ pub fn parse(text: &str) -> Tree {
         // Anchor line: attach id to the bullet immediately above (the top of
         // stack). Verified against Obsidian's metadata cache: the anchor must
         // directly follow the bullet and precede its first child.
-        if let Some(num) = anchor_capture(raw) {
+        if let Some(token) = anchor_token(raw) {
             if let Some((_, path)) = stack.last() {
                 let node = navigate_mut(&mut tree.chains[ci].children, path);
                 if node.id.is_none() {
-                    node.id = Some(crate::model::NodeId(format!("r{num}")));
+                    // Preserve the literal token (e.g. a hand-typed ^r007
+                    // stays "r007"); do not renormalize its digits.
+                    node.id = Some(crate::model::NodeId(token));
                 }
             }
             continue;
@@ -134,23 +136,24 @@ pub fn parse(text: &str) -> Tree {
 }
 
 /// Match a standalone block-id anchor line `^r12` (leading indent allowed).
-/// Returns the numeric id. This is the ONLY anchor syntax recognized.
-fn anchor_capture(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim_start();
-    let lead = raw.len() - trimmed.len();
-    let token = trimmed.strip_prefix('^')?.trim_end();
+/// Returns the LITERAL id token, preserving any leading zeros (a hand-typed
+/// `^r007` yields "r007", not "r7"). This is the ONLY anchor syntax recognized.
+pub(crate) fn anchor_token(raw: &str) -> Option<String> {
+    let token = raw.trim_start().strip_prefix('^')?.trim_end();
     if token.is_empty() || token.contains(char::is_whitespace) {
         return None;
     }
-    let num = token.strip_prefix('r')?;
-    if !num.chars().all(|c| c.is_ascii_digit()) || num.is_empty() {
+    let digits = token.strip_prefix('r')?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    // Only attach when indentation is non-negative relative (all our anchors
-    // are indented under their bullet). A column-0 anchor is still accepted
-    // (attaches to current stack top regardless).
-    let _ = lead;
-    num.parse().ok()
+    Some(token.to_string())
+}
+
+/// Whether a string is a legal node id token (`r` followed by digits), used to
+/// validate ids before they reach filesystem paths or the JS gateway.
+pub fn is_valid_id(token: &str) -> bool {
+    matches!(token.strip_prefix('r'), Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn push_node(

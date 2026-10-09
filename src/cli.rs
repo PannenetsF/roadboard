@@ -138,6 +138,7 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
                     target: NodeTarget::Id(id),
                     mark: ch.to_string(),
                     expected,
+                    run_id: None,
                 })?;
                 println!("{v}");
                 Ok(())
@@ -148,18 +149,22 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{v}");
             Ok(())
         }),
-        Cmd::Run { id, stage, cwd, resume } => {
-            if let Some(dir) = cwd {
-                // Single-threaded CLI before daemon spawn; safe in this narrow window.
-                #[cfg(not(target_arch = "wasm32"))]
-                unsafe { std::env::set_var("ROADBOARD_CWD", dir) };
-            }
-            with_daemon(&paths, |c| {
-                let v = c.call(&Request::Dispatch(DispatchReq { id, stage, harness: None, cwd: None, resume }))?;
-                println!("{v}");
-                Ok(())
-            })
-        }
+        Cmd::Run { id, stage, cwd, resume } => with_daemon(&paths, |c| {
+            // Capture the workspace from THIS client's env and carry both cwd
+            // and workspace in the request body; the daemon must not rely on its
+            // own spawn-time environment.
+            let workspace = std::env::var("HERDR_WORKSPACE_ID").ok();
+            let v = c.call(&Request::Dispatch(DispatchReq {
+                id,
+                stage,
+                harness: None,
+                cwd,
+                resume,
+                workspace,
+            }))?;
+            println!("{v}");
+            Ok(())
+        }),
         Cmd::Comment { body, node, run } => with_daemon(&paths, |c| {
             let v = c.call(&Request::Comment(CommentReq { run_id: run, node_id: node, body }))?;
             println!("{v}");

@@ -229,6 +229,7 @@ fn setmark_by_id_flips_bracket() {
             target: NodeTarget::Id("r1".into()),
             mark: "x".into(),
             expected: None,
+            run_id: None,
         })
         .unwrap();
     assert_eq!(v["mark"], "x");
@@ -249,6 +250,7 @@ fn setmark_unknown_id_errors_cleanly() {
             target: NodeTarget::Id("r999".into()),
             mark: "x".into(),
             expected: None,
+            run_id: None,
         })
         .unwrap_err();
     let msg = err.to_string();
@@ -269,6 +271,7 @@ fn setmark_line_target_mints_anchor() {
             target: NodeTarget::Line { chain: "Chain A".into(), line: 6 },
             mark: ">".into(),
             expected: None,
+            run_id: None,
         })
         .unwrap();
     let minted = v["id"].as_str().unwrap();
@@ -328,15 +331,11 @@ fn comment_then_list_returns_it() {
         )
         .unwrap();
     }
-    // SAFETY: single-threaded test context (env mutex held).
-    unsafe {
-        std::env::set_var("ROADBOARD_NODE_ID", "r1");
-        std::env::set_var("ROADBOARD_RUN_ID", "42");
-    }
-
+    // An agent carries its run id IN THE REQUEST BODY; the daemon binds it to
+    // that OPEN run's node (r1). It never supplies or trusts a node id.
     let v = client
         .call(&Request::Comment(CommentReq {
-            run_id: None,
+            run_id: Some(42),
             node_id: None,
             body: "agent was here".into(),
         }))
@@ -382,4 +381,107 @@ fn error_frame_shape_for_bad_request() {
     let err = frame.error.unwrap();
     assert_eq!(err.code, "failed");
     assert!(err.message.contains("no node id"), "got: {}", err.message);
+}
+
+// ---- Security regressions --------------------------------------------------
+
+#[test]
+fn path_traversal_id_is_rejected() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    client.call(&Request::GetTree).unwrap();
+
+    // A crafted id with .. must never create a file outside the vault.
+    for bad in ["../../../esc", "..", "r1/../../x", "/abs/x", "abc"] {
+        let err = client
+            .call(&Request::OpenDetail { target: NodeTarget::Id(bad.into()) })
+            .unwrap_err_or_panic(bad);
+        let msg = err.to_string();
+        assert!(msg.contains("invalid") || msg.contains("escapes"), "id {bad}: {msg}");
+    }
+    // And nothing escaped above the vault root.
+    assert!(!s.vault.parent().unwrap().join("esc.md").exists());
+}
+
+trait UnwrapErrOrPanic {
+    fn unwrap_err_or_panic(self, ctx: &str) -> roadboard::error::RoadError;
+}
+impl UnwrapErrOrPanic for Result<serde_json::Value, roadboard::error::RoadError> {
+    fn unwrap_err_or_panic(self, ctx: &str) -> roadboard::error::RoadError {
+        match self {
+            Err(e) => e,
+            Ok(v) => panic!("expected error for {ctx}, got {v}"),
+        }
+    }
+}
+
+#[test]
+fn agent_cannot_set_done_or_touch_other_node() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    client.call(&Request::GetTree).unwrap();
+
+    // Create an OPEN run for r1 directly.
+    let db = s._tmp.path().join("data/roadboard/roadboard.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,argv_json,prompt_snapshot) \
+             VALUES(7,'r1','claude','{}','p')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // r1's agent trying to mark done (x) is rejected.
+    let err = client
+        .call(&Request::SetMark {
+            target: NodeTarget::Id("r1".into()),
+            mark: "x".into(),
+            expected: None,
+            run_id: Some(7),
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("review"), "{err}");
+
+    // r1's agent trying to mark a different node is rejected.
+    let err = client
+        .call(&Request::SetMark {
+            target: NodeTarget::Id("r2".into()),
+            mark: "?".into(),
+            expected: None,
+            run_id: Some(7),
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("own open run"), "{err}");
+
+    // A run id that is not open cannot authorize anything.
+    let err = client
+        .call(&Request::SetMark {
+            target: NodeTarget::Id("r1".into()),
+            mark: "?".into(),
+            expected: None,
+            run_id: Some(999),
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("no open run"), "{err}");
+}
+
+#[test]
+fn comment_done_bind_to_open_run_node_only() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    client.call(&Request::GetTree).unwrap();
+
+    // Comment for a non-existent/closed run is refused (cannot spoof author).
+    let err = client
+        .call(&Request::Comment(CommentReq { run_id: Some(12345), node_id: None, body: "x".into() }))
+        .unwrap_err();
+    assert!(err.to_string().contains("no open run"), "{err}");
 }

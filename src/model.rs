@@ -182,6 +182,15 @@ impl Tree {
         self.walk().find(|r| r.node.id.as_ref().map(|i| i.as_str()) == Some(id))
     }
 
+    /// How many nodes carry this id. Normally exactly 1; a hand copy/paste can
+    /// produce duplicates, which the daemon refuses to operate on rather than
+    /// silently targeting the first.
+    pub fn count_id(&self, id: &str) -> usize {
+        self.walk()
+            .filter(|r| r.node.id.as_ref().map(|i| i.as_str()) == Some(id))
+            .count()
+    }
+
     /// Every descendant of `id` that is a task and not done (used for prompt
     /// assembly). Returns node refs in DFS order.
     pub fn open_descendants<'a>(&'a self, id: &str) -> Vec<NodeRef<'a>> {

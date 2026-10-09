@@ -27,12 +27,18 @@ pub enum Request {
     /// Return the full parsed tree + file metadata.
     GetTree,
     /// Set a node's bracket mark via the Obsidian gateway (CAS when `expected`).
+    /// When `run_id` is present the request is AGENT-scoped: it may only touch
+    /// the node bound to that open run and may only set review (`?`) / blocked
+    /// (`!`). A human request (TUI/CLI with no run context) omits `run_id`.
     SetMark {
         target: NodeTarget,
         /// Desired bracket char.
         mark: String,
         /// Optional compare-and-set: current bracket char must equal this.
         expected: Option<String>,
+        /// Agent run context (ROADBOARD_RUN_ID in the invoking CLI), if any.
+        #[serde(default)]
+        run_id: Option<i64>,
     },
     /// Create (if absent) and return the vault-relative detail-file path.
     OpenDetail { target: NodeTarget },
@@ -57,12 +63,19 @@ pub struct DispatchReq {
     /// Reuse the stored conversation id when a pane is gone.
     #[serde(default)]
     pub resume: bool,
+    /// Target herdr workspace, captured by the TUI/CLI client from ITS process
+    /// env. The daemon must never read HERDR_WORKSPACE_ID from its own env.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommentReq {
-    pub run_id: Option<i64>,
+    /// Explicit node from a human CLI. Agents leave this None; the daemon then
+    /// resolves it authoritatively from `run_id` against the DB.
     pub node_id: Option<String>,
+    /// Present for an agent report; the daemon binds it to its run's node.
+    pub run_id: Option<i64>,
     pub body: String,
 }
 

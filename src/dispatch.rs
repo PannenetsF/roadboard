@@ -37,6 +37,7 @@ impl<'a> Dispatcher<'a> {
         id: &str,
         stage: Option<&Stage>,
         workspace_id: Option<&str>,
+        cwd_override: Option<&str>,
         resume: bool,
     ) -> RoadResult<i64> {
         let r = tree.find(id).ok_or_else(|| RoadError::NotFound(id.into()))?;
@@ -51,7 +52,12 @@ impl<'a> Dispatcher<'a> {
         }
 
         let harness = stage.and_then(|s| s.harness.as_deref()).unwrap_or(&self.cfg.dispatch.harness);
-        let cwd = std::env::var("ROADBOARD_CWD").ok().map(PathBuf::from).unwrap_or_else(|| self.cfg.dispatch.cwd.clone());
+        // Explicit per-dispatch cwd (carried in the request body) wins over the
+        // configured default. A daemon-inherited env var is intentionally NOT
+        // consulted (it is fixed at spawn and silently ignored CLI overrides).
+        let cwd = cwd_override
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cfg.dispatch.cwd.clone());
         let timeout_min = stage.and_then(|s| s.timeout_minutes).unwrap_or(self.cfg.dispatch.default_timeout_minutes);
         let timeout_ms = (timeout_min as i64) * 60_000;
 
@@ -94,7 +100,14 @@ impl<'a> Dispatcher<'a> {
         // label, else split a fresh one.
         let label = format!("{PANE_PREFIX}{}", id.trim_start_matches('r'));
         let panes = self.herdr.panes(Some(&ws))?;
-        let existing = panes.iter().find(|p| p.terminal_title.contains(&label)).map(|p| p.pane_id.clone());
+
+        // Reuse ONLY a pane we previously recorded for THIS node and that is
+        // still alive. Matching by an exact stored pane_id avoids the
+        // road-1 ⊂ road-10 substring collision; we never infer ownership from a
+        // terminal title.
+        let prior_pane = self.store.lock().unwrap().last_pane_id(id)?;
+        let existing = prior_pane
+            .and_then(|pid| panes.iter().find(|p| p.pane_id == pid).map(|p| p.pane_id.clone()));
         let pane_id = match existing {
             Some(p) => p,
             None => {
@@ -112,14 +125,16 @@ impl<'a> Dispatcher<'a> {
             }
         };
 
-        // Start the harness. Resume only from a stored prior conversation id.
+        // Start the harness. Resume from the last PERSISTED conversation id
+        // (captured on a prior run), so a closed pane continues the same
+        // session; never borrow another node's pane/session.
         let mut agent_args = self.cfg.dispatch.extra_agent_args.clone();
         if built.system.is_some() {
             agent_args.push("--append-system-prompt-file".into());
             agent_args.push(sys_file.to_string_lossy().into_owned());
         }
         if resume
-            && let Some(sid) = self.most_recent_session(id)?
+            && let Some(sid) = self.store.lock().unwrap().last_session_id(id)?
         {
             agent_args.push("--resume".into());
             agent_args.push(sid);
@@ -172,20 +187,5 @@ impl<'a> Dispatcher<'a> {
         let (status, outcome) = if ok { ("done", "ok") } else { ("failed", "fail") };
         self.store.lock().unwrap().finish_run(run_id, status, Some(outcome), summary)?;
         Ok(())
-    }
-
-    /// Most recent non-empty session id across a node's runs, for --resume.
-    fn most_recent_session(&self, id: &str) -> RoadResult<Option<String>> {
-        // pane list may still carry the live session; otherwise scans are not
-        // persisted on finished rows — fall back to None (fresh conversation).
-        let ws = None;
-        for p in self.herdr.panes(ws)? {
-            if p.terminal_title.contains(&format!("{PANE_PREFIX}{}", id.trim_start_matches('r')))
-                && let Some(s) = p.session_id()
-            {
-                return Ok(Some(s.to_string()));
-            }
-        }
-        Ok(None)
     }
 }

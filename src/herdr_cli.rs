@@ -21,14 +21,29 @@ pub struct HerdrCli {
 }
 
 impl HerdrCli {
+    /// Default client: do NOT inherit HERDR_SOCKET_PATH. A long-lived daemon
+    /// must not pin itself to whichever herdr session happened to spawn it
+    /// (that env names the spawning session, which may later be closed). The
+    /// `herdr` CLI discovers the running server on its own; explicit per-call
+    /// targeting can be added with [`HerdrCli::with_socket`].
     pub fn new(bin: impl Into<String>) -> Self {
-        HerdrCli { bin: bin.into(), socket: std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from) }
+        HerdrCli { bin: bin.into(), socket: None }
+    }
+
+    /// Pin all calls to a specific herdr session socket.
+    pub fn with_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.socket = Some(socket.into());
+        self
     }
 
     fn command(&self) -> Command {
+        // Start from a clean environment for the socket var so a value inherited
+        // by this process never leaks in unintentionally.
         let mut c = Command::new(&self.bin);
         if let Some(s) = &self.socket {
             c.env("HERDR_SOCKET_PATH", s);
+        } else {
+            c.env_remove("HERDR_SOCKET_PATH");
         }
         c
     }

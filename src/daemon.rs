@@ -42,11 +42,20 @@ pub fn run() -> RoadResult<()> {
         None => return Ok(()),
     };
 
+    // Tighten the file creation mask BEFORE binding so the socket is created
+    // 0600 atomically (no bind→chmod window). This also hardens the db/logs
+    // this single-purpose daemon writes.
+    set_safe_umask();
+
     let sock = paths.socket();
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
+    // Defense in depth: assert the bound socket is owner-only.
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    let mode = std::fs::metadata(&sock)?.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    }
 
     let app = App { cfg, paths: Arc::new(paths), store, gateway, herdr };
 
@@ -120,7 +129,9 @@ fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
             Err(_) => continue,
         };
         if matches!(req, Request::Shutdown) {
-            let _ = send_frame(&mut out, &Frame::ok(0, serde_json::json!({"shutting_down": true})));
+            // Echo the same id the client correlates on (frame_id(Shutdown)=10).
+            // The socket is owner-only (0600), so this is a same-user self-stop.
+            let _ = send_frame(&mut out, &Frame::ok(frame_id(&req), serde_json::json!({"shutting_down": true})));
             std::process::exit(0);
         }
         let id = frame_id(&req);
@@ -184,12 +195,40 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::to_value(snap)?)
         }
 
-        Request::SetMark { target, mark, expected } => {
+        Request::SetMark { target, mark, expected, run_id } => {
             let mark_char = mark.chars().next().unwrap_or(' ');
             let expected_char = expected.as_ref().and_then(|e| e.chars().next());
+
+            // Agent-scoped request: the run binds the node, and the mark is
+            // limited to review/blocked. An agent can never set x/done or touch
+            // a node that is not its open run.
+            if let Some(run) = run_id {
+                let bound = app
+                    .store
+                    .lock()
+                    .unwrap()
+                    .open_run_node(*run)?
+                    .ok_or_else(|| crate::RoadError::Other("no open run for this agent; cannot set state".into()))?;
+                let requested = resolve_id(app, target)?;
+                if requested != bound {
+                    return Err(crate::RoadError::Other(
+                        "agent may only change the node of its own open run".into(),
+                    ));
+                }
+                if !matches!(mark_char, '?' | '!') {
+                    return Err(crate::RoadError::Other(
+                        "agent may only set review (?) or blocked (!); final done is a human action".into(),
+                    ));
+                }
+            }
+
             let id = resolve_id(app, target)?;
-            // Refresh, then apply through the gateway.
             let loaded = crate::reconcile::load(&app.cfg.path)?;
+            if loaded.tree.count_id(&id) > 1 {
+                return Err(crate::RoadError::Other(format!(
+                    "ambiguous node id {id}: appears more than once; fix the duplicate anchor"
+                )));
+            }
             let node = loaded.tree.find(&id).ok_or_else(|| crate::RoadError::NotFound(id.clone()))?;
             let cur = node.node.mark.as_ref().map(crate::model::Mark::as_char).or(expected_char);
             app.gateway.apply(&[crate::obsidian::Edit::SetMark {
@@ -215,6 +254,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
         }
 
         Request::Dispatch(d) => {
+            // A dispatch must never mint or target an invalid token.
+            if !crate::parser::is_valid_id(&d.id) {
+                return Err(crate::RoadError::Other(format!("invalid node id {}", d.id)));
+            }
             let app = app.clone();
             let req = d.clone();
             // Launch in a background thread so the long agent wait doesn't block
@@ -225,31 +268,65 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     Err(e) => { eprintln!("dispatch load: {e}"); return; }
                 };
                 let stage = req.stage.as_deref().and_then(|n| app.cfg.stage(n));
+                // Workspace comes from the REQUEST BODY (captured by the TUI/CLI
+                // client from its env), never from this daemon's own env.
+                let workspace = req.workspace.as_deref();
                 let disp = crate::dispatch::Dispatcher {
                     cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
                     gateway: &app.gateway, store: &app.store,
                 };
-                if let Err(e) = disp.dispatch(&loaded.tree, &req.id, stage, std::env::var("HERDR_WORKSPACE_ID").ok().as_deref(), req.resume) {
-                    eprintln!("dispatch {id}: {e}", id = req.id);
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    disp.dispatch(
+                        &loaded.tree, &req.id, stage, workspace,
+                        req.cwd.as_deref(), req.resume,
+                    )
+                }));
+                if let Err(p) = run {
+                    eprintln!("dispatch {} panicked: {p:?}", req.id);
                 }
             });
             Ok(serde_json::json!({"spawned": true, "id": d.id}))
         }
 
         Request::Comment(c) => {
-            let node_id = c.node_id.clone().or_else(|| std::env::var("ROADBOARD_NODE_ID").ok())
-                .ok_or_else(|| crate::RoadError::Other("no node id".into()))?;
-            let run_id = c.run_id.or_else(|| std::env::var("ROADBOARD_RUN_ID").ok().and_then(|v| v.parse().ok()));
-            let author = run_id.map(|r| format!("agent:{r}")).unwrap_or_else(|| "user".into());
-            let id = app.store.lock().unwrap().add_comment(&node_id, run_id, &author, &c.body)?;
+            // Identity: an agent supplies run_id; the daemon binds it to that
+            // OPEN run's node. It cannot name a node or another run. A human
+            // CLI (no run_id) may name the node directly.
+            let store = app.store.lock().unwrap();
+            let (node_id, author) = match c.run_id {
+                Some(run) => {
+                    let node = store
+                        .open_run_node(run)?
+                        .ok_or_else(|| crate::RoadError::Other("no open run for this agent".into()))?;
+                    (node, format!("agent:{run}"))
+                }
+                None => {
+                    let node = c
+                        .node_id
+                        .clone()
+                        .ok_or_else(|| crate::RoadError::Other("no node id".into()))?;
+                    if !crate::parser::is_valid_id(&node) {
+                        return Err(crate::RoadError::Other(format!("invalid node id {node}")));
+                    }
+                    (node, "user".to_string())
+                }
+            };
+            let id = store.add_comment(&node_id, c.run_id, &author, &c.body)?;
             Ok(serde_json::json!({"comment_id": id}))
         }
 
         Request::Done(DoneReq { run_id, outcome, summary }) => {
-            let node_id = std::env::var("ROADBOARD_NODE_ID")
-                .map_err(|_| crate::RoadError::Other("ROADBOARD_NODE_ID not set".into()))?;
-            let run_id = run_id.or_else(|| std::env::var("ROADBOARD_RUN_ID").ok().and_then(|v| v.parse().ok()))
-                .ok_or_else(|| crate::RoadError::Other("ROADBOARD_RUN_ID not set".into()))?;
+            // Resolve the node from the OPEN run, never from a request/env
+            // supplied node. A closed or foreign run is refused.
+            let run_id = run_id.ok_or_else(|| {
+                crate::RoadError::Other("done requires an agent run id (ROADBOARD_RUN_ID)".into())
+            })?;
+            let node_id = {
+                let store = app.store.lock().unwrap();
+                store
+                    .open_run_node(run_id)?
+                    .ok_or_else(|| crate::RoadError::Other("no open run for this agent; cannot mark done".into()))?
+            };
             let stage_name = app.store.lock().unwrap().current_stage(&node_id)?;
             let require = stage_name
                 .as_deref()
@@ -267,10 +344,16 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
         }
 
         Request::ListRuns { id } => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
             let runs = app.store.lock().unwrap().list_runs(id)?;
             Ok(serde_json::to_value(runs)?)
         }
         Request::ListComments { id } => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
             let comments = app.store.lock().unwrap().list_comments(id)?;
             Ok(serde_json::to_value(comments)?)
         }
@@ -278,14 +361,41 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
 }
 
 /// Resolve a target to a stable `rN` id, minting one for a line target.
+/// Id targets are validated (`r<digits>`) so traversal/foreign tokens die here.
 fn resolve_id(app: &App, target: &NodeTarget) -> RoadResult<String> {
     match target {
-        NodeTarget::Id(id) => Ok(id.clone()),
+        NodeTarget::Id(id) => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            Ok(id.clone())
+        }
         NodeTarget::Line { chain, line } => {
             let loaded = crate::reconcile::load(&app.cfg.path)?;
-            crate::reconcile::ensure_id(&app.gateway, &app.store.lock().unwrap(), &loaded, chain, *line)
+            crate::reconcile::ensure_id(
+                &app.gateway,
+                &app.store.lock().unwrap(),
+                &loaded,
+                &app.cfg.path,
+                chain,
+                *line,
+            )
         }
     }
+}
+
+/// flock single-instance guard.
+/// Tighten file creation so the socket (and other daemon files) are owner-only
+/// from the moment they are created, eliminating a bind→chmod window.
+fn set_safe_umask() {
+    // SAFETY: umask only affects this daemon process's file creation mode; it
+    // has no aliasing/memory concerns.
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
+    #[cfg(not(unix))]
+    {}
 }
 
 /// flock single-instance guard.

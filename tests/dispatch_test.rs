@@ -261,7 +261,7 @@ fn stage_manual(name: &str) -> Stage {
 fn rejects_unknown_node() {
     let env = setup();
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r999", None, None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r999", None, None, None, false).unwrap_err();
     assert!(matches!(err, RoadError::NotFound(_)), "{err}");
 }
 
@@ -269,7 +269,7 @@ fn rejects_unknown_node() {
 fn rejects_group_node() {
     let env = setup();
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r2", None, None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r2", None, None, None, false).unwrap_err();
     assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("group")), "{err}");
 }
 
@@ -279,7 +279,7 @@ fn rejects_open_children_when_required() {
     let mut stage = stage_manual("impl");
     stage.require_children_done = true;
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", Some(&stage), None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false).unwrap_err();
     assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("unfinished")), "{err}");
 }
 
@@ -293,7 +293,7 @@ fn rejects_when_open_run_exists() {
         .create_run("r1", "run", "claude", "/tmp", "[]", "snapshot", None, None, None, Some(60_000))
         .unwrap();
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap_err();
     assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("already has an open run")), "{err}");
 }
 
@@ -319,7 +319,7 @@ fn happy_path_dispatches_with_stub_herdr() {
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
     let run_id = dispatcher(&env, &herdr)
-        .dispatch(&tree_of(&env), "r1", Some(&stage), None, false)
+        .dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false)
         .unwrap();
     assert!(run_id > 0);
 
@@ -400,11 +400,26 @@ fn reuses_existing_road_pane() {
     env_guard.prepend_path(&env.bin_dir);
     let log = env._tmp.path().join("herdr-argv.log");
     env_guard.set("STUB_LOG", &log.to_string_lossy());
-    // pane list reports a pane already carrying the road-1 label.
+    // pane list reports a live pane p9. It is reused ONLY because a prior run
+    // for r1 recorded pane_id=p9 — a title match alone must never qualify
+    // (that was the road-1/road-10 collision).
     env_guard.set("STUB_PANE_TITLE", "road-1");
+    {
+        // Closed historical run that captured pane p9 for r1.
+        env.store
+            .lock()
+            .unwrap()
+            .create_run(
+                "r1", "run", "claude", "/tmp", "{}", "old prompt", None, None, Some("ws1"),
+                Some(60_000),
+            )
+            .unwrap();
+        env.store.lock().unwrap().attach_pane(1, "p9", "road-1", None).unwrap();
+        env.store.lock().unwrap().finish_run(1, "done", Some("ok"), None).unwrap();
+    }
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap();
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
 
     let inv = read_invocations(&log);
     // ws-list, list, start, prompt — no split, no rename.
@@ -422,6 +437,29 @@ fn reuses_existing_road_pane() {
 }
 
 #[test]
+fn does_not_reuse_other_nodes_pane_by_title() {
+    // Regression: dispatching r1 must not adopt a pane merely titled road-10.
+    // With no stored pane for r1 it splits a fresh pane even if the live list
+    // contains a road-1* titled pane.
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv2.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    // A live pane whose title would have substring-collided under the old rule.
+    env_guard.set("STUB_PANE_TITLE", "road-10");
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
+
+    let inv = read_invocations(&log);
+    // Must split (the only pane p9 is not recorded for r1), then rename p2.
+    assert!(inv.iter().any(|a| a[0..2] == ["pane", "split"]), "expected a split: {inv:?}");
+    assert!(inv.iter().any(|a| a[0..2] == ["pane", "rename"]), "expected a rename: {inv:?}");
+}
+
+#[test]
 fn blocked_state_records_system_comment() {
     let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let mut env_guard = EnvGuard::new();
@@ -433,7 +471,7 @@ fn blocked_state_records_system_comment() {
     env_guard.set("STUB_PROMPT_STATE", "blocked");
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap();
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
 
     let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
     assert!(
@@ -457,7 +495,7 @@ fn wait_error_marks_run_lost() {
     env_guard.set("STUB_PROMPT_ERROR", "1");
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap();
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
 
     let runs = env.store.lock().unwrap().list_runs("r1").unwrap();
     let row = runs.iter().find(|r| r.id == run_id).unwrap();

@@ -42,6 +42,7 @@ pub fn ensure_id(
     gateway: &Gateway,
     store: &Store,
     loaded: &Loaded,
+    roadmap_path: &std::path::Path,
     target_chain: &str,
     target_line: usize,
 ) -> RoadResult<String> {
@@ -68,9 +69,28 @@ pub fn ensure_id(
     let next = max_file.max(store.max_node_num()?) + 1;
     let id = format!("r{next}");
 
-    // Insert the anchor line. Gateways re-parse/re-read themselves; we pass the
-    // 0-based source line.
+    // Insert the anchor line using the 0-based source line from THIS parse.
     gateway.apply(&[Edit::AddAnchor { line: target_line, anchor: id.clone() }])?;
+
+    // Re-read the file and confirm the freshly minted id attached to the node
+    // we intended (by its chain + original line text). If the file changed under
+    // us so the anchor landed elsewhere, surface it rather than mis-register.
+    let after = load(roadmap_path)?;
+    let attached_ok = after
+        .tree
+        .chains
+        .iter()
+        .find(|c| c.title == target_chain)
+        .and_then(|_| after.tree.find(&id).map(|r| r.node))
+        .map(|n| n.text == node.text)
+        .unwrap_or(false);
+    if !attached_ok {
+        // The anchor may still have been written; leave the file untouched and
+        // report a stale condition so the caller refreshes and retries.
+        return Err(crate::RoadError::Stale(format!(
+            "anchor {id} did not attach to the intended node; refresh and retry"
+        )));
+    }
 
     // Register immediately so a concurrent re-parse sees it even before refresh.
     let parent = None::<String>;

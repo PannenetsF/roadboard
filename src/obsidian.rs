@@ -85,6 +85,7 @@ impl Gateway {
 
     /// Apply edits through Obsidian when it is live, else direct CAS write.
     pub fn apply(&self, edits: &[Edit]) -> RoadResult<String> {
+        validate_edits(edits)?;
         if edits.is_empty() {
             return Ok("noop".into());
         }
@@ -102,6 +103,9 @@ impl Gateway {
     /// Create a detail note via the gateway (only if absent). Returns its
     /// vault-relative path. Falls back to direct file creation when offline.
     pub fn ensure_detail(&self, rel_path: &str, initial: &str) -> RoadResult<()> {
+        // Defense in depth: the relative path must stay inside the vault after
+        // resolving `..` components and must not be absolute.
+        self.confine(rel_path)?;
         let abs = self.vault_root.join(rel_path);
         if abs.exists() {
             return Ok(());
@@ -122,8 +126,25 @@ impl Gateway {
         }
         // Offline / error fallback: create only if missing (no clobber).
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&abs)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .truncate(false)
+            .open(&abs)?;
         f.write_all(initial.as_bytes())?;
+        Ok(())
+    }
+
+    /// Reject a relative path that is absolute or escapes the vault root.
+    fn confine(&self, rel: &str) -> RoadResult<()> {
+        let p = std::path::Path::new(rel);
+        if p.is_absolute() || rel.split('/').any(|c| c == "..") {
+            return Err(RoadError::Gateway(format!("path escapes vault: {rel}")));
+        }
+        let joined = self.vault_root.join(p);
+        if !joined.starts_with(&self.vault_root) {
+            return Err(RoadError::Gateway(format!("path escapes vault: {rel}")));
+        }
         Ok(())
     }
 
@@ -201,15 +222,22 @@ impl Gateway {
                     lines[b] = replace_mark_char(&lines[b], *mark);
                 }
                 Edit::AddAnchor { line, anchor } => {
+                    if !crate::parser::is_valid_id(anchor) {
+                        return Err(RoadError::Gateway(format!("invalid anchor {anchor:?}")));
+                    }
                     if *line >= lines.len() {
                         return Err(RoadError::Stale("anchor line oob".into()));
                     }
-                    let l = &lines[*line];
-                    let indent: String = l.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-                    let body = l.trim_end();
-                    if !body.contains("- [") {
+                    // Strict checkbox-bullet test, identical to the eval path's
+                    // add_anchor regex: leading whitespace then `- [.] `. A mere
+                    // substring "- [" inside prose must not qualify.
+                    let body = lines[*line].trim_end();
+                    let is_bullet = ANCHOR_TARGET_RE.is_match(body);
+                    if !is_bullet {
                         return Err(RoadError::Stale("anchor target moved".into()));
                     }
+                    let indent: String =
+                        body.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
                     lines.insert(*line + 1, format!("{indent}^{anchor}"));
                 }
             }
@@ -223,6 +251,26 @@ impl Gateway {
 /// calling eval so the CLI cannot silently launch the app as a side effect.
 fn obsidian_running() -> bool {
     Command::new("pgrep").arg("-x").arg("Obsidian").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Strict "this line is a checkbox bullet the AddAnchor transform accepts",
+/// matching the eval path JS regex `^(\s*)(- \[.\] .*?)\s*$`.
+static ANCHOR_TARGET_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"^(?P<indent>[ \t]*)- \[.\] .*$").unwrap());
+
+/// Validate every edit's anchor before it can reach a filesystem path or the
+/// JS-side `new RegExp(...)`. Only `r<digits>` tokens are accepted.
+fn validate_edits(edits: &[Edit]) -> RoadResult<()> {
+    for e in edits {
+        let anchor = match e {
+            Edit::SetMark { anchor, .. } => anchor,
+            Edit::AddAnchor { anchor, .. } => anchor,
+        };
+        if !crate::parser::is_valid_id(anchor) {
+            return Err(RoadError::Gateway(format!("invalid anchor {anchor:?}")));
+        }
+    }
+    Ok(())
 }
 
 /// Public health probe (used by `roadboard doctor`).

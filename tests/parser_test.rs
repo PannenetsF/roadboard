@@ -233,7 +233,7 @@ fn ensure_id_mints_offline_then_reparse_attaches() {
         let loaded = reconcile::load(&roadmap).unwrap();
 
         let bullet_line = 1; // 0-based: line 0 is the H2
-        let id = reconcile::ensure_id(&gateway, &store, &loaded, "Chain", bullet_line).unwrap();
+        let id = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", bullet_line).unwrap();
         assert_eq!(id, "r1");
 
         // The file now carries a standalone anchor right after the bullet and
@@ -267,14 +267,14 @@ fn ensure_id_is_idempotent_on_reloaded_tree() {
             offline_vault("## Chain\n- [ ] mint me\n\t- [ ] child\n");
 
         let loaded = reconcile::load(&roadmap).unwrap();
-        let first = reconcile::ensure_id(&gateway, &store, &loaded, "Chain", 1).unwrap();
+        let first = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", 1).unwrap();
         assert_eq!(first, "r1");
 
         // Re-load from the mutated file: the node now carries its id, so a
         // second ensure_id returns the same id without writing again.
         let reloaded = reconcile::load(&roadmap).unwrap();
         let before = std::fs::read_to_string(&roadmap).unwrap();
-        let second = reconcile::ensure_id(&gateway, &store, &reloaded, "Chain", 1).unwrap();
+        let second = reconcile::ensure_id(&gateway, &store, &reloaded, &roadmap, "Chain", 1).unwrap();
         assert_eq!(second, "r1");
         let after = std::fs::read_to_string(&roadmap).unwrap();
         assert_eq!(before, after);
@@ -288,14 +288,14 @@ fn ensure_id_advances_to_child_and_past_existing_file_ids() {
             offline_vault("## Chain\n- [ ] mint me\n\t- [ ] child\n");
 
         let loaded = reconcile::load(&roadmap).unwrap();
-        let r1 = reconcile::ensure_id(&gateway, &store, &loaded, "Chain", 1).unwrap();
+        let r1 = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", 1).unwrap();
         assert_eq!(r1, "r1");
 
         // Mint the child from the RE-LOADED tree (its line shifted by the
         // inserted anchor): max-id minting advances to r2.
         let reloaded = reconcile::load(&roadmap).unwrap();
         let child_line = node_by_text(&reloaded.tree, "child").line;
-        let r2 = reconcile::ensure_id(&gateway, &store, &reloaded, "Chain", child_line).unwrap();
+        let r2 = reconcile::ensure_id(&gateway, &store, &reloaded, &roadmap, "Chain", child_line).unwrap();
         assert_eq!(r2, "r2");
         assert_eq!(store.max_node_num().unwrap(), 2);
 
@@ -304,7 +304,7 @@ fn ensure_id_advances_to_child_and_past_existing_file_ids() {
             offline_vault("## Chain\n- [ ] existing\n\t^r5\n- [ ] mint me\n");
         let loaded2 = reconcile::load(&roadmap2).unwrap();
         let line = node_by_text(&loaded2.tree, "mint me").line;
-        let r6 = reconcile::ensure_id(&gw2, &store2, &loaded2, "Chain", line).unwrap();
+        let r6 = reconcile::ensure_id(&gw2, &store2, &loaded2, &roadmap2, "Chain", line).unwrap();
         assert_eq!(r6, "r6");
         assert_eq!(store2.max_node_num().unwrap(), 6);
     });
@@ -317,7 +317,7 @@ fn ensure_id_returns_existing_id_without_writing() {
             offline_vault("## Chain\n- [ ] has id\n\t^r3\n");
         let loaded = reconcile::load(&roadmap).unwrap();
         let before = std::fs::read_to_string(&roadmap).unwrap();
-        let id = reconcile::ensure_id(&gateway, &store, &loaded, "Chain", 1).unwrap();
+        let id = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", 1).unwrap();
         assert_eq!(id, "r3");
         let after = std::fs::read_to_string(&roadmap).unwrap();
         assert_eq!(before, after);
