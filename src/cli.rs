@@ -206,10 +206,11 @@ where
 fn normalize_mark(s: &str) -> RoadResult<char> {
     let mut chars = s.chars();
     let first = chars.next();
-    if let Some(c) = first {
-        if matches!(c, ' ' | '>' | '/' | '!' | '?' | 'x' | 'X' | '-') && chars.next().is_none() {
-            return Ok(c);
-        }
+    if let Some(c) = first
+        && matches!(c, ' ' | '>' | '/' | '!' | '?' | 'x' | 'X' | '-')
+        && chars.next().is_none()
+    {
+        return Ok(c);
     }
     let named = match s.to_ascii_lowercase().as_str() {
         "open" => ' ',

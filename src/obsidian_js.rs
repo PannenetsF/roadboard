@@ -118,11 +118,8 @@ const TEMPLATE: &str = r#"
         if (op.kind === "set_mark") {
           const idIdx = anchorIndex(before, op.anchor);
           const found = bulletFor(before, idIdx);
-          const line = before[found.b];
-          const mm = line.match(BULLET);
-          const open = line.indexOf("[", mm[1].length - 1);
+          const mm = before[found.b].match(BULLET);
           replace.set(found.b, mm[1] + op.mark + mm[3]);
-          void open;
         } else if (op.kind === "add_anchor") {
           const m = before[op.line].match(/^(\s*)(- \[.\] .*?)\s*$/);
           inserts.push({ after: op.line, text: m[1] + "^" + op.anchor });
@@ -181,5 +178,36 @@ mod tests {
         // stays a valid single-quoted JS string token.
         let s = render_script("YWJjJ1wiXG4=");
         assert!(s.contains("YWJjJ1wiXG4="));
+    }
+
+    /// Golden snapshot for a fixed payload. Any change to the template shows
+    /// up here; update the fixture deliberately when the script evolves.
+    #[test]
+    fn rendered_script_matches_golden_snapshot() {
+        let s = render_script("QUJD");
+        let expected = include_str!("../tests/fixtures/obsidian/eval_script_snapshot.js");
+        assert_eq!(s, expected);
+    }
+
+    /// The rendered IIFE must parse as JavaScript. When `node` is on PATH,
+    /// assert via `node --check`; skip gracefully when node is absent.
+    #[test]
+    fn rendered_script_is_valid_javascript() {
+        let s = render_script("QUJD");
+        use std::io::Write;
+        let mut f = match tempfile::NamedTempFile::new() {
+            Ok(f) => f,
+            Err(_) => return, // cannot even create a temp file; nothing to assert
+        };
+        if f.write_all(s.as_bytes()).is_err() {
+            return;
+        }
+        let out = std::process::Command::new("node").arg("--check").arg(f.path()).output();
+        drop(f);
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => panic!("node --check rejected the rendered script: {}", String::from_utf8_lossy(&o.stderr)),
+            Err(_) => {} // node not installed: skip the assertion
+        }
     }
 }

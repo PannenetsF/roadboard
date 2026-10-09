@@ -29,16 +29,31 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Store { conn };
         store.migrate()?;
-        return Ok(store);
+        Ok(store)
     }
 
     fn migrate(&self) -> RoadResult<()> {
-        let have: u64 = self
+        // A brand-new DB has no meta table yet. `.optional()` only swallows
+        // "query returned no rows", not a missing-table error, so probe
+        // sqlite_master first and treat a missing meta as version 0.
+        let meta_exists: bool = self
             .conn
-            .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'",
+                [],
+                |_| Ok(()),
+            )
             .optional()?
-            .and_then(|v: String| v.parse().ok())
-            .unwrap_or(0);
+            .is_some();
+        let have: u64 = if meta_exists {
+            self.conn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+                .optional()?
+                .and_then(|v: String| v.parse().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         if have == 0 {
             self.conn.execute_batch(SCHEMA)?;
             self.conn.execute(
@@ -56,6 +71,7 @@ impl Store {
     // ---- node registry -----------------------------------------------------
 
     /// Register/refresh a node snapshot from a parse. Returns true if newly seen.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_node(
         &self,
         id: &str,
@@ -91,17 +107,27 @@ impl Store {
     }
 
     pub fn detail_path(&self, id: &str) -> RoadResult<Option<String>> {
-        Ok(self
-            .conn
-            .query_row("SELECT detail_path FROM nodes WHERE id=?1", params![id], |r| r.get(0))
-            .optional()?)
+        match self.conn.query_row(
+            "SELECT detail_path FROM nodes WHERE id=?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        ) {
+            Ok(v) => Ok(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn current_stage(&self, id: &str) -> RoadResult<Option<String>> {
-        Ok(self
-            .conn
-            .query_row("SELECT current_stage FROM nodes WHERE id=?1", params![id], |r| r.get(0))
-            .optional()?)
+        match self.conn.query_row(
+            "SELECT current_stage FROM nodes WHERE id=?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        ) {
+            Ok(v) => Ok(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn set_current_stage(&self, id: &str, stage: Option<&str>) -> RoadResult<()> {
@@ -324,12 +350,12 @@ impl RunRow {
 }
 
 const SCHEMA: &str = r#"
-CREATE TABLE meta (
+CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
 
-CREATE TABLE nodes (
+CREATE TABLE IF NOT EXISTS nodes (
   id            TEXT PRIMARY KEY,
   kind          TEXT NOT NULL DEFAULT 'task',
   chain         TEXT NOT NULL,
@@ -344,9 +370,9 @@ CREATE TABLE nodes (
   first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
   seen_at       TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE INDEX idx_nodes_parent ON nodes(parent_id, ord);
+CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id, ord);
 
-CREATE TABLE runs (
+CREATE TABLE IF NOT EXISTS runs (
   id                      INTEGER PRIMARY KEY,
   node_id                 TEXT NOT NULL REFERENCES nodes(id),
   stage                   TEXT NOT NULL DEFAULT 'run',
@@ -370,10 +396,10 @@ CREATE TABLE runs (
   result_summary          TEXT,
   log_path                TEXT
 );
-CREATE UNIQUE INDEX idx_runs_one_open ON runs(node_id) WHERE ended_at IS NULL;
-CREATE INDEX idx_runs_node ON runs(node_id, started_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_open ON runs(node_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_runs_node ON runs(node_id, started_at);
 
-CREATE TABLE comments (
+CREATE TABLE IF NOT EXISTS comments (
   id         INTEGER PRIMARY KEY,
   node_id    TEXT NOT NULL REFERENCES nodes(id),
   run_id     INTEGER REFERENCES runs(id),
@@ -382,9 +408,9 @@ CREATE TABLE comments (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   deleted_at TEXT
 );
-CREATE INDEX idx_comments_node ON comments(node_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_comments_node ON comments(node_id, created_at);
 
-CREATE TABLE file_revs (
+CREATE TABLE IF NOT EXISTS file_revs (
   mtime_ms INTEGER NOT NULL,
   size     INTEGER NOT NULL,
   sha256   TEXT NOT NULL,

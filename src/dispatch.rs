@@ -118,11 +118,11 @@ impl<'a> Dispatcher<'a> {
             agent_args.push("--append-system-prompt-file".into());
             agent_args.push(sys_file.to_string_lossy().into_owned());
         }
-        if resume {
-            if let Some(sid) = self.most_recent_session(id)? {
-                agent_args.push("--resume".into());
-                agent_args.push(sid);
-            }
+        if resume
+            && let Some(sid) = self.most_recent_session(id)?
+        {
+            agent_args.push("--resume".into());
+            agent_args.push(sid);
         }
 
         let session = self.herdr.agent_start(&label, harness, &pane_id, &agent_args)?;
@@ -180,10 +180,10 @@ impl<'a> Dispatcher<'a> {
         // persisted on finished rows — fall back to None (fresh conversation).
         let ws = None;
         for p in self.herdr.panes(ws)? {
-            if p.terminal_title.contains(&format!("{PANE_PREFIX}{}", id.trim_start_matches('r'))) {
-                if let Some(s) = p.session_id() {
-                    return Ok(Some(s.to_string()));
-                }
+            if p.terminal_title.contains(&format!("{PANE_PREFIX}{}", id.trim_start_matches('r')))
+                && let Some(s) = p.session_id()
+            {
+                return Ok(Some(s.to_string()));
             }
         }
         Ok(None)

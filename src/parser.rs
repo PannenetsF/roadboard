@@ -33,15 +33,17 @@ static GROUP_RE: LazyLock<Regex> =
 /// - A line whose `trim_start()` starts with ```` ``` ```` toggles a
 ///   FILE-LEVEL fence (indentation-insensitive). Fenced lines are skipped
 ///   entirely, including lines that look like bullets or anchors.
-/// - `# ` sets the root label; `## ` opens a new chain and clears the indent
-///   stack; deeper headings are ignored.
+/// - `# ` sets the root label (the LAST H1 wins, matching the Python
+///   reference's `root_label` overwrite); `## ` opens a new chain and clears
+///   the indent stack; deeper headings are ignored.
 /// - Indentation is counted in raw characters (a tab counts as 1), matching
 ///   the Python `len(group(1))`. Original indent prefix is preserved verbatim.
 pub fn parse(text: &str) -> Tree {
     let lines: Vec<&str> = text.lines().collect();
     let mut tree = Tree { title: None, chains: Vec::new(), line_count: lines.len() };
 
-    // Frontmatter title extraction.
+    // Frontmatter title extraction (Python `fm_title`).
+    let mut fm_title: Option<String> = None;
     if !lines.is_empty() && lines[0].trim() == "---" {
         for raw in &lines[1..] {
             if raw.trim() == "---" {
@@ -50,7 +52,7 @@ pub fn parse(text: &str) -> Tree {
             if let Some(rest) = raw.strip_prefix("title:") {
                 let v = rest.trim().trim_matches(['"', '\'']).trim();
                 if !v.is_empty() {
-                    tree.title = Some(v.to_string());
+                    fm_title = Some(v.to_string());
                 }
             }
         }
@@ -61,6 +63,7 @@ pub fn parse(text: &str) -> Tree {
     // (indent_len, chain-relative node index path). We build with a stack of
     // indices into the current chain's nested children.
     let mut stack: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut h1_title: Option<String> = None;
 
     for (idx, raw) in lines.iter().enumerate() {
         // File-level fence toggle, indentation-insensitive, fence line skipped.
@@ -72,17 +75,17 @@ pub fn parse(text: &str) -> Tree {
             continue;
         }
 
-        if raw.starts_with("# ") {
-            if tree.title.is_none() {
-                let v = raw[2..].trim();
-                if !v.is_empty() {
-                    tree.title = Some(v.to_string());
-                }
+        if let Some(rest) = raw.strip_prefix("# ") {
+            // The Python reference overwrites root_label on every H1, so the
+            // LAST H1 wins. A frontmatter title still takes precedence below.
+            let v = rest.trim();
+            if !v.is_empty() {
+                h1_title = Some(v.to_string());
             }
             continue;
         }
-        if raw.starts_with("## ") {
-            tree.chains.push(Chain { title: raw[3..].trim().to_string(), line: idx, children: Vec::new() });
+        if let Some(rest) = raw.strip_prefix("## ") {
+            tree.chains.push(Chain { title: rest.trim().to_string(), line: idx, children: Vec::new() });
             current = Some(tree.chains.len() - 1);
             stack.clear();
             continue;
@@ -126,6 +129,7 @@ pub fn parse(text: &str) -> Tree {
         }
     }
 
+    tree.title = fm_title.or(h1_title);
     tree
 }
 
@@ -266,5 +270,42 @@ mod tests {
         let t = parse(doc);
         assert_eq!(t.chains[0].children[0].text, "two spaces group");
         assert_eq!(t.chains[0].children[0].children[0].text, "child");
+    }
+
+    #[test]
+    fn h1_title_fallback_last_h1_wins() {
+        let doc = "# First\n## c\n- [ ] a\n# Second\n";
+        let t = parse(doc);
+        assert_eq!(t.title.as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn anchor_after_prose_still_attaches_to_last_bullet() {
+        let doc = "## c\n- [ ] bullet\n\tsome prose line\n\t^r4\n";
+        let t = parse(doc);
+        assert_eq!(t.chains[0].children[0].id.as_ref().unwrap().as_str(), "r4");
+    }
+
+    #[test]
+    fn column_zero_anchor_attaches_to_last_bullet() {
+        let doc = "## c\n- [ ] bullet\n^r8\n";
+        let t = parse(doc);
+        assert_eq!(t.chains[0].children[0].id.as_ref().unwrap().as_str(), "r8");
+    }
+
+    #[test]
+    fn duplicate_anchor_keeps_first() {
+        let doc = "## c\n- [ ] bullet\n\t^r1\n\t^r2\n";
+        let t = parse(doc);
+        assert_eq!(t.chains[0].children[0].id.as_ref().unwrap().as_str(), "r1");
+    }
+
+    #[test]
+    fn deeper_headings_and_prose_are_ignored() {
+        let doc = "## c\n- [ ] real\n### not a chain\nplain prose\n- [ ] also real\n";
+        let t = parse(doc);
+        assert_eq!(t.chains.len(), 1);
+        let texts: Vec<_> = marks(&t).into_iter().map(|(x, _)| x).collect();
+        assert_eq!(texts, vec!["real".to_string(), "also real".to_string()]);
     }
 }

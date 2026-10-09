@@ -56,5 +56,5 @@ where
 }
 
 fn io_err(e: notify::Error) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+    std::io::Error::other(e.to_string())
 }

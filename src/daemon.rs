@@ -5,7 +5,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use crate::client::Client;
@@ -54,10 +53,10 @@ pub fn run() -> RoadResult<()> {
     // Phase C: warm the file watcher (refresh only).
     let watch_app = app.clone();
     let _ = crate::watcher::spawn(&app.cfg.path, move || {
-        if let Ok(loaded) = crate::reconcile::load(&watch_app.cfg.path) {
-            if let Ok(s) = watch_app.store.lock() {
-                let _ = s.reconcile_tree(&loaded.tree);
-            }
+        if let Ok(loaded) = crate::reconcile::load(&watch_app.cfg.path)
+            && let Ok(s) = watch_app.store.lock()
+        {
+            let _ = s.reconcile_tree(&loaded.tree);
         }
     });
 
@@ -100,10 +99,10 @@ fn spawn_detached() -> RoadResult<()> {
 }
 
 fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_millis(300)))?;
-    let write_stream = stream.try_clone()?;
-    let mut out = write_stream;
-    let (tx, rx): (Sender<Vec<u8>>, Receiver<Vec<u8>>) = channel();
+    // Block on read: no read timeout, so an idle connection costs nothing
+    // (previously a 300ms timeout made this loop spin). The client closes the
+    // connection when done, which wakes us with EOF.
+    let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
@@ -111,27 +110,31 @@ fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
         match reader.read_line(&mut line) {
             Ok(0) => return Ok(()),
             Ok(_) => {}
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => return Ok(()),
         }
-        if !line.trim().is_empty() {
-            if let Ok(req) = serde_json::from_str::<Request>(line.trim()) {
-                if matches!(req, Request::Shutdown) {
-                    let _ = send_frame(&mut out, &Frame::ok(0, serde_json::json!({"shutting_down":true})), 0);
-                    std::process::exit(0);
-                }
-                let id = frame_id(&req);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&app, &req)));
-                match result {
-                    Ok(Ok(v)) => { let _ = send_frame(&mut out, &Frame::ok(id, v), id); }
-                    Ok(Err(e)) => { let _ = send_frame(&mut out, &Frame::err(id, "failed", e.to_string()), id); }
-                    Err(_) => { let _ = send_frame(&mut out, &Frame::err(id, "panic", "handler panicked"), id); }
-                }
-            }
+        if line.trim().is_empty() {
+            continue;
         }
-        // Drain broadcast events (currently unused channel; reserved).
-        while let Ok(bytes) = rx.try_recv() {
-            let _ = out.write_all(&bytes);
+        let req = match serde_json::from_str::<Request>(line.trim()) {
+            Ok(req) => req,
+            Err(_) => continue,
+        };
+        if matches!(req, Request::Shutdown) {
+            let _ = send_frame(&mut out, &Frame::ok(0, serde_json::json!({"shutting_down": true})));
+            std::process::exit(0);
+        }
+        let id = frame_id(&req);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&app, &req)));
+        match result {
+            Ok(Ok(v)) => {
+                let _ = send_frame(&mut out, &Frame::ok(id, v));
+            }
+            Ok(Err(e)) => {
+                let _ = send_frame(&mut out, &Frame::err(id, "failed", e.to_string()));
+            }
+            Err(_) => {
+                let _ = send_frame(&mut out, &Frame::err(id, "panic", "handler panicked"));
+            }
         }
     }
 }
@@ -151,7 +154,7 @@ fn frame_id(req: &Request) -> u64 {
     }
 }
 
-fn send_frame(out: &mut impl Write, frame: &Frame, _id: u64) -> RoadResult<()> {
+fn send_frame(out: &mut impl Write, frame: &Frame) -> RoadResult<()> {
     let mut s = serde_json::to_string(frame)?;
     s.push('\n');
     out.write_all(s.as_bytes())?;
@@ -293,7 +296,7 @@ struct FileGuard {
 impl FileGuard {
     fn try_lock(path: &Path) -> Option<FileGuard> {
         use std::os::unix::io::AsRawFd;
-        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(path).ok()?;
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path).ok()?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return None;
         }

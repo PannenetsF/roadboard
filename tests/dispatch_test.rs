@@ -1,0 +1,471 @@
+//! Dispatch orchestration tests.
+//!
+//! Validation branches (group node, require_children_done, open run) run with a
+//! temp Store/Config and never touch herdr. The orchestration tests drive a
+//! STUB herdr binary: the stub parses argv, logs every arg (base64, one per
+//! line, `---` separator) to `$STUB_LOG`, and emits the exact JSON envelopes
+//! roadboard expects. Stub tests are serialized under a mutex because PATH and
+//! the STUB_* switches are process-global. No real herdr/pgrep/Obsidian is
+//! ever invoked; the Gateway is built with a stub obsidian binary.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use roadboard::config::{Config, DispatchConfig, Stage, Trigger};
+use roadboard::dispatch::Dispatcher;
+use roadboard::error::RoadError;
+use roadboard::herdr_cli::HerdrCli;
+use roadboard::obsidian::Gateway;
+use roadboard::paths::Paths;
+use roadboard::store::Store;
+
+/// Serializes tests that touch process-global state (PATH, STUB_* env).
+static ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+// ---------------------------------------------------------------------------
+// Env guard: restores modified env vars on drop (even on panic).
+// ---------------------------------------------------------------------------
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn new() -> Self {
+        EnvGuard { saved: Vec::new() }
+    }
+    fn set(&mut self, key: &'static str, val: &str) {
+        self.saved.push((key, std::env::var(key).ok()));
+        // SAFETY: single-threaded use within ENV_MUTEX; restored on drop.
+        unsafe { std::env::set_var(key, val) };
+    }
+    fn prepend_path(&mut self, dir: &Path) {
+        let old = std::env::var("PATH").unwrap_or_default();
+        let new = format!("{}:{}", dir.display(), old);
+        self.set("PATH", &new);
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        // Reverse so repeated sets of the same key unwind correctly.
+        for (k, v) in self.saved.drain(..).rev() {
+            // SAFETY: restoring previously captured values.
+            unsafe {
+                match v {
+                    Some(s) => std::env::set_var(k, s),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stub binaries (generated inline, written into the temp bin dir).
+// ---------------------------------------------------------------------------
+
+const STUB_OBSIDIAN: &str = "#!/bin/bash\n\
+printf '%s\\n' '{\"ok\":false,\"kind\":\"Error\",\"message\":\"stub obsidian: never the real app\"}'\n";
+
+/// Stub herdr. Env switches:
+///   STUB_LOG          argv log file (base64 arg per line, `---` separator)
+///   STUB_PANE_TITLE   pane list returns one pane with this title (reuse path)
+///   STUB_PROMPT_STATE agent prompt result carries this state (default idle)
+///   STUB_PROMPT_ERROR agent prompt returns an error envelope
+const STUB_HERDR: &str = r#"#!/bin/bash
+if [ -n "${STUB_LOG:-}" ]; then
+  for a in "$@"; do
+    # base64 wraps at 76 chars on macOS; strip its newlines, add exactly one.
+    printf '%s' "$a" | base64 | tr -d '\n' >> "$STUB_LOG"
+    printf '\n' >> "$STUB_LOG"
+  done
+  printf '%s\n' "---" >> "$STUB_LOG"
+fi
+
+cmd="$1"
+sub="$2"
+
+case "$cmd" in
+  workspace)
+    if [ "$sub" = "list" ]; then
+      printf '%s\n' '{"id":1,"result":{"workspaces":[{"workspace_id":"ws1","label":"Main","focused":true}]}}'
+    fi
+    ;;
+  pane)
+    case "$sub" in
+      list)
+        if [ -n "${STUB_PANE_TITLE:-}" ]; then
+          printf '{"id":2,"result":{"panes":[{"pane_id":"p9","workspace_id":"ws1","terminal_title":"%s","cwd":"/tmp","agent":"","agent_status":"","focused":true}]}}\n' "$STUB_PANE_TITLE"
+        else
+          printf '%s\n' '{"id":2,"result":{"panes":[{"pane_id":"p1","workspace_id":"ws1","terminal_title":"shell","cwd":"/tmp","agent":"","agent_status":"","focused":true}]}}'
+        fi
+        ;;
+      split)
+        printf '%s\n' '{"id":3,"result":{"pane":{"pane_id":"p2"}}}'
+        ;;
+      rename)
+        printf '%s\n' '{"id":4,"result":{}}'
+        ;;
+    esac
+    ;;
+  agent)
+    case "$sub" in
+      start)
+        printf '%s\n' '{"id":5,"result":{"agent":{"agent_session":{"value":"11111111-2222-3333-4444-555555555555"}}}}'
+        ;;
+      prompt)
+        if [ -n "${STUB_PROMPT_ERROR:-}" ]; then
+          printf '%s\n' '{"id":6,"error":{"code":"timeout","message":"wait timed out"}}'
+        else
+          state="${STUB_PROMPT_STATE:-idle}"
+          printf '{"id":6,"result":{"state":"%s"}}\n' "$state"
+        fi
+        ;;
+    esac
+    ;;
+esac
+"#;
+
+fn write_exec(path: &Path, content: &str) {
+    std::fs::write(path, content).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test environment.
+// ---------------------------------------------------------------------------
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    cfg: Config,
+    paths: Paths,
+    store: Mutex<Store>,
+    gateway: Gateway,
+    roadmap: PathBuf,
+    bin_dir: PathBuf,
+}
+
+/// Build a hermetic environment: temp vault of shape `<tmp>/vault/work/roadmap.md`
+/// seeded from tests/fixtures/roadmap.md, temp data/config dirs, a Store with
+/// the node registry populated, and an offline Gateway pointed at a stub
+/// obsidian binary.
+fn setup() -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Vault of the documented shape.
+    let work = tmp.path().join("vault").join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let roadmap = work.join("roadmap.md");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("dispatch_roadmap.md");
+    std::fs::copy(&fixture, &roadmap).unwrap();
+
+    // Stub binaries.
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    write_exec(&bin_dir.join("herdr"), STUB_HERDR);
+    write_exec(&bin_dir.join("obsidian"), STUB_OBSIDIAN);
+
+    // Runtime paths under the tempdir.
+    let paths = Paths {
+        data_dir: tmp.path().join("data"),
+        config_dir: tmp.path().join("config"),
+    };
+    paths.ensure().unwrap();
+
+    // Store + node registry.
+    let store = Store::open(&paths.db()).unwrap();
+    let tree = roadboard::parser::parse(&std::fs::read_to_string(&roadmap).unwrap());
+    store.reconcile_tree(&tree).unwrap();
+    // Give r1 a detail path. (The frozen Store::detail_path errors on a NULL
+    // column instead of returning None — see frozen_change_requests — so the
+    // orchestration tests need a non-NULL value. This also exercises the
+    // prompt's detail-pointer section.)
+    store.set_detail_path("r1", "work/roadmap-details/r1.md").unwrap();
+
+    // Config: dispatch defaults under the tempdir; herdr resolved via PATH.
+    let cwd = tmp.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let cfg = Config {
+        path: roadmap.clone(),
+        herdr_bin: "herdr".into(),
+        obsidian_bin: bin_dir.join("obsidian").to_string_lossy().into_owned(),
+        dispatch: DispatchConfig { cwd, default_timeout_minutes: 1, ..Default::default() },
+        ..Default::default()
+    };
+
+    // Offline gateway: stub obsidian binary, never the real app.
+    let gateway = Gateway::new(&cfg.obsidian_bin, "vault", &roadmap).unwrap();
+
+    Env { _tmp: tmp, cfg, paths, store: Mutex::new(store), gateway, roadmap, bin_dir }
+}
+
+fn tree_of(env: &Env) -> roadboard::model::Tree {
+    roadboard::parser::parse(&std::fs::read_to_string(&env.roadmap).unwrap())
+}
+
+fn dispatcher<'e>(env: &'e Env, herdr: &'e HerdrCli) -> Dispatcher<'e> {
+    Dispatcher {
+        cfg: &env.cfg,
+        paths: &env.paths,
+        herdr,
+        gateway: &env.gateway,
+        store: &env.store,
+    }
+}
+
+/// Parse the stub's argv log into per-invocation arg vectors.
+fn read_invocations(log: &Path) -> Vec<Vec<String>> {
+    use base64::Engine;
+    let text = std::fs::read_to_string(log).unwrap();
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for line in text.lines() {
+        if line == "---" {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            let decoded = base64::engine::general_purpose::STANDARD.decode(line.trim()).unwrap();
+            cur.push(String::from_utf8(decoded).unwrap());
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn stage_manual(name: &str) -> Stage {
+    Stage {
+        name: name.into(),
+        trigger: Trigger::Manual,
+        system_prompt_file: None,
+        require_children_done: false,
+        on_success: "?".into(),
+        on_fail: "!".into(),
+        harness: None,
+        timeout_minutes: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation branches — no herdr involved.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_unknown_node() {
+    let env = setup();
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r999", None, None, false).unwrap_err();
+    assert!(matches!(err, RoadError::NotFound(_)), "{err}");
+}
+
+#[test]
+fn rejects_group_node() {
+    let env = setup();
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r2", None, None, false).unwrap_err();
+    assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("group")), "{err}");
+}
+
+#[test]
+fn rejects_open_children_when_required() {
+    let env = setup();
+    let mut stage = stage_manual("impl");
+    stage.require_children_done = true;
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", Some(&stage), None, false).unwrap_err();
+    assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("unfinished")), "{err}");
+}
+
+#[test]
+fn rejects_when_open_run_exists() {
+    let env = setup();
+    // Seed an open run directly (FK satisfied: r1 is registered).
+    env.store
+        .lock()
+        .unwrap()
+        .create_run("r1", "run", "claude", "/tmp", "[]", "snapshot", None, None, None, Some(60_000))
+        .unwrap();
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap_err();
+    assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("already has an open run")), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// Full orchestration against the stub herdr (serialized: process-global state).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn happy_path_dispatches_with_stub_herdr() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+
+    // Stage with a real system-prompt file.
+    let sys_file_src = env._tmp.path().join("stage-sys.md");
+    std::fs::write(&sys_file_src, "STAGE SYSTEM PROMPT").unwrap();
+    let mut stage = stage_manual("impl");
+    stage.system_prompt_file = Some(sys_file_src);
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let run_id = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", Some(&stage), None, false)
+        .unwrap();
+    assert!(run_id > 0);
+
+    let inv = read_invocations(&log);
+    assert_eq!(inv.len(), 6, "expected ws-list/list/split/rename/start/prompt: {inv:?}");
+
+    // 1. workspace list (resolving the focused workspace).
+    assert_eq!(inv[0], vec!["workspace", "list"]);
+
+    // 2. pane list scoped to the focused workspace.
+    assert_eq!(inv[1], vec!["pane", "list", "--workspace", "ws1"]);
+
+    // 3. split: cwd + ROADBOARD_* env + no-focus. (env pair order is from a
+    //    HashMap, so assert membership, not position.)
+    let split = &inv[2];
+    assert_eq!(split[0], "pane");
+    assert_eq!(split[1], "split");
+    assert_eq!(split[2], "p1");
+    assert!(split.contains(&"--direction".to_string()));
+    assert!(split.contains(&"right".to_string()));
+    let cwd_idx = split.iter().position(|a| a == "--cwd").unwrap();
+    assert_eq!(split[cwd_idx + 1], env.cfg.dispatch.cwd.to_string_lossy());
+    let envs: Vec<&str> = split.iter().filter(|a| a.starts_with("ROADBOARD_")).map(String::as_str).collect();
+    assert!(envs.contains(&"ROADBOARD_NODE_ID=r1"), "{envs:?}");
+    assert!(envs.iter().any(|e| e.starts_with("ROADBOARD_RUN_ID=")), "{envs:?}");
+    assert!(envs.iter().any(|e| e.starts_with("ROADBOARD_SOCKET=")), "{envs:?}");
+    assert_eq!(split.last().map(String::as_str), Some("--no-focus"));
+
+    // 4. rename the fresh pane to the stable label.
+    assert_eq!(inv[3], vec!["pane", "rename", "p2", "road-1"]);
+
+    // 5. agent start with the system-prompt snapshot file.
+    let start = &inv[4];
+    assert_eq!(start[0], "agent");
+    assert_eq!(start[1], "start");
+    assert_eq!(start[2], "road-1");
+    assert!(start.contains(&"--kind".to_string()));
+    assert!(start.contains(&"claude".to_string()));
+    let asp = start.iter().position(|a| a == "--append-system-prompt-file").unwrap();
+    let sys_snapshot = PathBuf::from(&start[asp + 1]);
+    assert!(sys_snapshot.to_string_lossy().contains("prompts/run-"), "{sys_snapshot:?}");
+    assert_eq!(std::fs::read_to_string(&sys_snapshot).unwrap(), "STAGE SYSTEM PROMPT");
+
+    // 6. agent prompt with the fully assembled text.
+    let prompt_call = &inv[5];
+    assert_eq!(prompt_call[0], "agent");
+    assert_eq!(prompt_call[1], "prompt");
+    assert_eq!(prompt_call[2], "p2");
+    let text = &prompt_call[3];
+    assert!(text.starts_with("工作链：Chain A > parent group"));
+    assert!(text.contains("任务：do the thing（r1）"));
+    assert!(text.contains("先阅读任务描述文件（vault 相对路径）：work/roadmap-details/r1.md"));
+    assert!(text.contains("未完成的子任务（作为验收清单）："));
+    assert!(text.contains("- [ ] open child"));
+    assert!(!text.contains("done child"));
+    assert!(!text.contains("cancelled child"));
+    assert!(text.contains("当前阶段：impl"));
+    assert!(text.contains("汇报规则（必须遵守）："));
+    assert!(prompt_call.contains(&"--wait".to_string()));
+    assert!(prompt_call.contains(&"--timeout".to_string()));
+
+    // Run row: prompt snapshot persisted, pane attached, session captured.
+    let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
+    assert_eq!(row.id, run_id);
+    assert_eq!(row.pane_id.as_deref(), Some("p2"));
+    assert_eq!(row.pane_label.as_deref(), Some("road-1"));
+    assert_eq!(row.session_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+    assert_eq!(row.prompt_snapshot, *text);
+    assert_eq!(row.status, "running");
+}
+
+#[test]
+fn reuses_existing_road_pane() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    // pane list reports a pane already carrying the road-1 label.
+    env_guard.set("STUB_PANE_TITLE", "road-1");
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap();
+
+    let inv = read_invocations(&log);
+    // ws-list, list, start, prompt — no split, no rename.
+    assert_eq!(inv.len(), 4, "{inv:?}");
+    assert_eq!(inv[0], vec!["workspace", "list"]);
+    assert_eq!(inv[1][0..2], ["pane", "list"]);
+    assert_eq!(inv[2][0..3], ["agent", "start", "road-1"]);
+    let pane_idx = inv[2].iter().position(|a| a == "--pane").unwrap();
+    assert_eq!(inv[2][pane_idx + 1], "p9");
+    assert_eq!(inv[3][0..3], ["agent", "prompt", "p9"]);
+
+    let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
+    assert_eq!(row.id, run_id);
+    assert_eq!(row.pane_id.as_deref(), Some("p9"));
+}
+
+#[test]
+fn blocked_state_records_system_comment() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    env_guard.set("STUB_PROMPT_STATE", "blocked");
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap();
+
+    let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
+    assert!(
+        comments.iter().any(|c| c.author == "system" && c.body.contains("blocked")),
+        "{comments:?}"
+    );
+    // The run stays open for a human to take over.
+    let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
+    assert_eq!(row.id, run_id);
+}
+
+#[test]
+fn wait_error_marks_run_lost() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    env_guard.set("STUB_PROMPT_ERROR", "1");
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, false).unwrap();
+
+    let runs = env.store.lock().unwrap().list_runs("r1").unwrap();
+    let row = runs.iter().find(|r| r.id == run_id).unwrap();
+    assert_eq!(row.status, "lost");
+    assert_eq!(row.outcome.as_deref(), Some("timeout"));
+    let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
+    assert!(
+        comments.iter().any(|c| c.author == "system" && c.body.contains("wait ended")),
+        "{comments:?}"
+    );
+}

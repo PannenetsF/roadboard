@@ -80,7 +80,7 @@ pub fn ensure_id(
     Ok(id)
 }
 
-fn find_by_line<'a>(nodes: &'a [crate::model::Node], line: usize) -> Option<&'a crate::model::Node> {
+fn find_by_line(nodes: &[crate::model::Node], line: usize) -> Option<&crate::model::Node> {
     for n in nodes {
         if n.line == line {
             return Some(n);

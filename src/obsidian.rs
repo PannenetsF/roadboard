@@ -21,7 +21,10 @@ pub enum Edit {
     /// Set the bracket char of the node carrying `anchor` (e.g. "r12").
     SetMark { anchor: String, expected: Option<char>, mark: char },
     /// Insert a standalone `^anchor` line directly after source line `line`
-    /// (0-based), indented to match the bullet content.
+    /// (0-based), indented to match the bullet content. When batching several
+    /// `AddAnchor` ops in one `apply`, list them in DESCENDING line order: an
+    /// insert shifts all later line indices, so a higher line done first keeps
+    /// every target valid.
     AddAnchor { line: usize, anchor: String },
 }
 
@@ -132,12 +135,21 @@ impl Gateway {
         } else {
             let k = env.kind.unwrap_or_else(|| "Error".into());
             let m = env.message.unwrap_or_default();
-            // stale / not_found are normal control errors, not unreachable.
-            Err(RoadError::Gateway(format!("{k}: {m}")))
+            // Mirror the direct path's control errors so callers see one
+            // vocabulary regardless of which write path ran.
+            match k.as_str() {
+                "stale" => Err(RoadError::Stale(m)),
+                "not_found" => Err(RoadError::NotFound(m)),
+                other => Err(RoadError::Gateway(format!("{other}: {m}"))),
+            }
         }
     }
 
     fn run_eval(&self, payload: &Payload) -> RoadResult<Envelope> {
+        self.run_eval_timed(payload, EVAL_TIMEOUT)
+    }
+
+    fn run_eval_timed(&self, payload: &Payload, timeout: Duration) -> RoadResult<Envelope> {
         let json = serde_json::to_vec(payload).map_err(|e| RoadError::Gateway(e.to_string()))?;
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(json);
@@ -149,9 +161,7 @@ impl Gateway {
         }
         cmd.arg("eval").arg(format!("code={script}"));
 
-        let out = cmd
-            .output()
-            .map_err(|e| RoadError::Gateway(format!("unreachable: {e}")))?;
+        let out = eval_output(&mut cmd, timeout)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let body = stdout.trim();
         // `obsidian eval` prints `=> <value>`; JS errors also land here with
@@ -183,10 +193,10 @@ impl Gateway {
                     let b = bullet_for(&lines, id_idx).ok_or_else(|| RoadError::Stale(format!("bullet for {anchor}")))?;
                     let cur = current_mark(&lines[b])
                         .ok_or_else(|| RoadError::Stale("bracket gone".into()))?;
-                    if let Some(exp) = expected {
-                        if cur != *exp {
-                            return Err(RoadError::Stale(format!("mark mismatch: {cur} != {exp}")));
-                        }
+                    if let Some(exp) = expected
+                        && cur != *exp
+                    {
+                        return Err(RoadError::Stale(format!("mark mismatch: {cur} != {exp}")));
                     }
                     lines[b] = replace_mark_char(&lines[b], *mark);
                 }
@@ -220,6 +230,41 @@ pub fn running() -> bool {
     obsidian_running()
 }
 
+/// Run the eval child with a hard timeout. A hung `obsidian eval` must not be
+/// able to wedge the gateway; killing the CLI is safe (it never writes the
+/// vault directly — the in-app script does).
+fn eval_output(cmd: &mut Command, timeout: Duration) -> RoadResult<std::process::Output> {
+    use std::sync::mpsc;
+    use std::thread;
+
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| RoadError::Gateway(format!("unreachable: {e}")))?;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    // wait_with_output consumes the child, so wait on a side thread.
+    let waiter = thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => {
+            let _ = waiter.join();
+            res.map_err(|e| RoadError::Gateway(format!("unreachable: {e}")))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            let _ = waiter.join();
+            Err(RoadError::Gateway("unreachable: eval timed out".into()))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = waiter.join();
+            Err(RoadError::Gateway("unreachable: eval waiter disconnected".into()))
+        }
+    }
+}
+
 fn is_anchor(line: &str, id: &str) -> bool {
     let t = line.trim_start();
     match t.strip_prefix('^') {
@@ -240,7 +285,11 @@ fn replace_mark_char(line: &str, mark: char) -> String {
     use std::sync::LazyLock;
     static BULLET: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^(\s*- \[)(.)(\] .*)$").unwrap());
-    BULLET.replace(line, format!("${{1}}{mark}${{3}}")).to_string()
+    // Closure-based replacement: `mark` is interpolated by format!, never by
+    // the regex crate's `$`-substitution (which would mangle a literal `$`).
+    BULLET
+        .replace(line, |c: &regex::Captures| format!("{}{}{}", &c[1], mark, &c[3]))
+        .to_string()
 }
 
 fn current_mark(line: &str) -> Option<char> {
@@ -265,7 +314,12 @@ struct FileLock {
 impl FileLock {
     fn lock(path: &Path) -> RoadResult<Self> {
         use std::os::unix::io::AsRawFd;
-        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -280,5 +334,136 @@ impl Drop for FileLock {
         unsafe {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_vault(content: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let roadmap = work.join("roadmap.md");
+        std::fs::write(&roadmap, content).unwrap();
+        (tmp, roadmap)
+    }
+
+    #[test]
+    fn bullet_caps_handles_tabs_and_brackets_in_body() {
+        assert!(bullet_caps("- [x] plain"));
+        assert!(bullet_caps("\t- [/] tab indented"));
+        assert!(bullet_caps("  - [ ] space indented"));
+        // A '[' inside the body must not be mistaken for the bracket.
+        assert!(bullet_caps("- [x] body has [brackets] inside"));
+        assert!(!bullet_caps("- [] no mark char"));
+        assert!(!bullet_caps("x- [x] not at start"));
+        assert!(!bullet_caps("- [x]no space after bracket"));
+        assert!(!bullet_caps("plain text"));
+    }
+
+    #[test]
+    fn current_mark_reads_only_the_bracket_char() {
+        assert_eq!(current_mark("- [x] body [literal]"), Some('x'));
+        assert_eq!(current_mark("\t- [/] tab indented"), Some('/'));
+        assert_eq!(current_mark("- [ ] open"), Some(' '));
+        assert_eq!(current_mark("not a bullet"), None);
+    }
+
+    #[test]
+    fn replace_mark_char_changes_only_the_bracket() {
+        assert_eq!(replace_mark_char("- [x] body [keep]", '!'), "- [!] body [keep]");
+        assert_eq!(replace_mark_char("\t- [/] tab", 'x'), "\t- [x] tab");
+        // '$' is special in regex replacement strings; it must survive verbatim.
+        assert_eq!(replace_mark_char("- [x] m", '$'), "- [$] m");
+        assert_eq!(replace_mark_char("not a bullet", 'x'), "not a bullet");
+    }
+
+    #[test]
+    fn bullet_for_walks_up_to_the_owning_bullet() {
+        let lines: Vec<String> = vec![
+            "- [x] a".into(),
+            "\t^r1".into(),
+            "\t- [ ] b".into(),
+            "\t\t^r2".into(),
+        ];
+        assert_eq!(bullet_for(&lines, 1), Some(0));
+        assert_eq!(bullet_for(&lines, 3), Some(2));
+        // Prose between the bullet and its anchor: scan upward.
+        let lines2: Vec<String> = vec!["- [x] a".into(), "some prose".into(), "^r1".into()];
+        assert_eq!(bullet_for(&lines2, 2), Some(0));
+        // Anchor at line 0 has no bullet above.
+        assert_eq!(bullet_for(&lines2, 0), None);
+    }
+
+    #[test]
+    fn direct_apply_rewrites_and_honors_expected_mark_cas() {
+        let (_tmp, roadmap) = tmp_vault("- [/] item\n\t^r1\n");
+        let gw = Gateway::new("obsidian", "v", &roadmap).unwrap();
+        let via = gw
+            .direct_apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: 'x' }])
+            .unwrap();
+        assert_eq!(via, "direct");
+        assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), "- [x] item\n\t^r1\n");
+
+        // Mismatched expected mark -> Stale, file byte-for-byte untouched.
+        let err = gw
+            .direct_apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: '!' }])
+            .unwrap_err();
+        assert!(matches!(err, RoadError::Stale(_)), "got {err:?}");
+        assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), "- [x] item\n\t^r1\n");
+    }
+
+    #[test]
+    fn direct_apply_add_anchor_matches_indent() {
+        let (_tmp, roadmap) = tmp_vault("- [ ] space item\n\t- [/] tab item\n");
+        let gw = Gateway::new("obsidian", "v", &roadmap).unwrap();
+        // Descending line order: an insert shifts later indices, so apply the
+        // higher line first to keep both targets valid.
+        gw.direct_apply(&[
+            Edit::AddAnchor { line: 1, anchor: "r2".into() },
+            Edit::AddAnchor { line: 0, anchor: "r1".into() },
+        ])
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&roadmap).unwrap(),
+            "- [ ] space item\n^r1\n\t- [/] tab item\n\t^r2\n"
+        );
+
+        // Target moved (no checkbox) -> Stale.
+        let (_tmp2, roadmap2) = tmp_vault("plain prose\n");
+        let gw2 = Gateway::new("obsidian", "v", &roadmap2).unwrap();
+        let err = gw2.direct_apply(&[Edit::AddAnchor { line: 0, anchor: "r9".into() }]).unwrap_err();
+        assert!(matches!(err, RoadError::Stale(_)));
+    }
+
+    /// Write an executable stub script and return its path.
+    fn stub_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[test]
+    fn eval_output_returns_output_when_cli_is_fast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fast = stub_script(tmp.path(), "fast.sh", "#!/bin/sh\necho hello\n");
+        let out = eval_output(&mut Command::new(&fast), Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
+
+    #[test]
+    fn eval_output_times_out_a_hung_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slow = stub_script(tmp.path(), "slow.sh", "#!/bin/sh\nsleep 2\n");
+        let mut cmd = Command::new(&slow);
+        let err = eval_output(&mut cmd, Duration::from_millis(200)).unwrap_err();
+        assert!(matches!(err, RoadError::Gateway(ref m) if m.contains("timed out")), "got {err:?}");
     }
 }

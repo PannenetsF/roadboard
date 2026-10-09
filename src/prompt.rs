@@ -55,12 +55,18 @@ pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
         ));
     }
 
-    // 4. unfinished descendants
+    // 4. unfinished descendants (done/cancelled are excluded)
     let open: Vec<_> = node
         .children
         .iter()
         .flat_map(subtree)
-        .filter(|n| n.kind == NodeKind::Task && !n.mark.as_ref().is_some_and(Mark::is_done))
+        .filter(|n| {
+            n.kind == NodeKind::Task
+                && !n
+                    .mark
+                    .as_ref()
+                    .is_some_and(|m| matches!(m, Mark::Done | Mark::Cancelled))
+        })
         .collect();
     if !open.is_empty() {
         p.push_str("未完成的子任务（作为验收清单）：\n");
@@ -92,4 +98,153 @@ fn subtree(n: &crate::model::Node) -> Vec<&crate::model::Node> {
         out.extend(subtree(c));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::NodeKind;
+    use std::path::{Path, PathBuf};
+
+    /// A tree with one chain, a group parent, and a task `r1` carrying
+    /// descendants in every mark state.
+    fn mixed_tree() -> Tree {
+        let doc = "## Chain A\n\
+                   - parent group\n\
+                   \t- [ ] do the thing\n\
+                   \t\t^r1\n\
+                   \t\t- [ ] open child\n\
+                   \t\t- [>] ready child\n\
+                   \t\t- [/] started child\n\
+                   \t\t- [!] blocked child\n\
+                   \t\t- [?] review child\n\
+                   \t\t- [x] done child\n\
+                   \t\t- [-] cancelled child\n";
+        crate::parser::parse(doc)
+    }
+
+    fn stage(name: &str, sys: Option<PathBuf>) -> Stage {
+        Stage {
+            name: name.into(),
+            trigger: crate::config::Trigger::Manual,
+            system_prompt_file: sys,
+            require_children_done: false,
+            on_success: "?".into(),
+            on_fail: "!".into(),
+            harness: None,
+            timeout_minutes: None,
+        }
+    }
+
+    #[test]
+    fn group_node_returns_none() {
+        let doc = "## Chain A\n- a group\n\t^r9\n\t- [ ] child\n";
+        let tree = crate::parser::parse(doc);
+        assert!(build(&PromptInputs { tree: &tree, id: "r9", detail_rel: None, stage: None }).is_none());
+    }
+
+    #[test]
+    fn unknown_id_returns_none() {
+        let tree = mixed_tree();
+        assert!(build(&PromptInputs { tree: &tree, id: "r404", detail_rel: None, stage: None }).is_none());
+    }
+
+    #[test]
+    fn five_sections_in_order() {
+        let tree = mixed_tree();
+        let st = stage("impl", None);
+        let built = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            detail_rel: Some("work/roadmap-details/r1.md"),
+            stage: Some(&st),
+        })
+        .unwrap();
+
+        let p = &built.prompt;
+        let i_chain = p.find("工作链：Chain A > parent group").unwrap();
+        let i_task = p.find("任务：do the thing（r1）").unwrap();
+        let i_detail = p.find("先阅读任务描述文件（vault 相对路径）：work/roadmap-details/r1.md").unwrap();
+        let i_check = p.find("未完成的子任务（作为验收清单）：").unwrap();
+        let i_stage = p.find("当前阶段：impl").unwrap();
+        let i_contract = p.find("汇报规则（必须遵守）：").unwrap();
+        assert!(i_chain < i_task);
+        assert!(i_task < i_detail);
+        assert!(i_detail < i_check);
+        assert!(i_check < i_stage);
+        assert!(i_stage < i_contract);
+        // Contract is the tail.
+        assert!(p.ends_with("最终勾选完成由人决定。"));
+    }
+
+    #[test]
+    fn detail_pointer_present_and_absent() {
+        let tree = mixed_tree();
+        let with = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: Some("work/roadmap-details/r1.md"), stage: None }).unwrap();
+        assert!(with.prompt.contains("先阅读任务描述文件"));
+        let without = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        assert!(!without.prompt.contains("先阅读任务描述文件"));
+    }
+
+    #[test]
+    fn checklist_excludes_done_and_cancelled() {
+        let tree = mixed_tree();
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        let p = &built.prompt;
+        for included in ["open child", "ready child", "started child", "blocked child", "review child"] {
+            assert!(p.contains(&format!("- [ ] {included}")), "missing {included}");
+        }
+        assert!(!p.contains("done child"));
+        assert!(!p.contains("cancelled child"));
+        // The node itself is not a checklist item.
+        assert!(!p.contains("- [ ] do the thing"));
+    }
+
+    #[test]
+    fn no_checklist_when_all_descendants_closed() {
+        let doc = "## C\n- [ ] only task\n\t^r1\n\t- [x] a\n\t- [-] b\n";
+        let tree = crate::parser::parse(doc);
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        assert!(!built.prompt.contains("未完成的子任务"));
+    }
+
+    #[test]
+    fn no_stage_means_no_stage_line_and_no_system() {
+        let tree = mixed_tree();
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        assert!(!built.prompt.contains("当前阶段："));
+        assert!(built.system.is_none());
+        // Contract is always present.
+        assert!(built.prompt.contains("汇报规则（必须遵守）："));
+    }
+
+    #[test]
+    fn system_prompt_file_read_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("sys.md");
+        std::fs::write(&f, "STAGE SYSTEM PROMPT").unwrap();
+        let tree = mixed_tree();
+        let st = stage("impl", Some(f.clone()));
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: Some(&st) }).unwrap();
+        assert_eq!(built.system.as_deref(), Some("STAGE SYSTEM PROMPT"));
+    }
+
+    #[test]
+    fn missing_system_prompt_file_falls_back_without_panic() {
+        let tree = mixed_tree();
+        let missing = Path::new("/nonexistent/roadboard/missing-sys.md");
+        let st = stage("impl", Some(missing.to_path_buf()));
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: Some(&st) }).unwrap();
+        let sys = built.system.expect("fallback text must be provided");
+        assert!(sys.contains("impl"), "fallback names the stage: {sys}");
+        assert!(sys.contains("missing-sys.md"), "fallback names the file: {sys}");
+        assert!(sys.contains("系统提示文件缺失"));
+    }
+
+    #[test]
+    fn node_kind_is_task() {
+        // Sanity: the parsed r1 really is a task.
+        let tree = mixed_tree();
+        assert_eq!(tree.find("r1").unwrap().node.kind, NodeKind::Task);
+    }
 }

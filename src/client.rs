@@ -1,7 +1,7 @@
 //! Thin synchronous unix-socket client used by the CLI and TUI. One JSON
 //! request → one JSON response frame; broadcast events are readable separately.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -80,22 +80,20 @@ impl Client {
     }
 }
 
-/// Deterministic per-request correlation id from the variant discriminant plus
-/// a process-local counter. The daemon echoes it; exact values don't matter.
+/// Per-variant correlation id. The daemon echoes the same value (see
+/// `daemon::frame_id`); the client is synchronous (one outstanding request at a
+/// time) so a per-variant constant is sufficient.
 fn request_id(req: &Request) -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static CTR: AtomicU64 = AtomicU64::new(1);
-        let base = match req {
-            Request::Ping => 1,
-            Request::GetTree => 2,
-            Request::SetMark { .. } => 3,
-            Request::OpenDetail { .. } => 4,
-            Request::Dispatch(_) => 5,
-            Request::Comment(_) => 6,
-            Request::Done(_) => 7,
-            Request::ListRuns { .. } => 8,
-            Request::ListComments { .. } => 9,
-            Request::Shutdown => 10,
-        };
-        base * 1_000_000 + CTR.fetch_add(1, Ordering::Relaxed)
+    match req {
+        Request::Ping => 1,
+        Request::GetTree => 2,
+        Request::SetMark { .. } => 3,
+        Request::OpenDetail { .. } => 4,
+        Request::Dispatch(_) => 5,
+        Request::Comment(_) => 6,
+        Request::Done(_) => 7,
+        Request::ListRuns { .. } => 8,
+        Request::ListComments { .. } => 9,
+        Request::Shutdown => 10,
     }
+}

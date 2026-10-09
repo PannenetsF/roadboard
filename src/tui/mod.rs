@@ -1,180 +1,47 @@
-//! Interactive roadmap tree for a herdr popup pane. Phase A: browse + set
-//! marks. Phase B keys (Enter dispatch, c comments) are wired to the daemon.
+//! Interactive roadmap tree for a herdr popup pane.
+//!
+//! All tree→view shaping lives in pure functions ([`flatten`],
+//! [`clamp_cursor`]) so it is unit-testable without a terminal; only [`run`]
+//! touches crossterm/ratatui.
 
 use std::collections::HashSet;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::layout::{Constraint, Direction, Rect};
+use ratatui::layout::{Constraint, Direction};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use ratatui::{DefaultTerminal, Frame};
 
 use crate::client::Client;
 use crate::error::RoadResult;
-use crate::model::{Mark, NodeKind, Tree};
+use crate::model::{Mark, Node, NodeKind, Tree};
 use crate::paths::Paths;
-use crate::protocol::{
-    CommentReq, DispatchReq, NodeTarget, Outcome, Request, DoneReq, TreeSnapshot,
-};
+use crate::protocol::{DispatchReq, NodeTarget, Request, TreeSnapshot};
 
-/// Flattened, selectable row.
-#[derive(Clone)]
-struct Row {
-    chain: String,
-    line: usize,
-    depth: usize,
-    id: Option<String>,
-    kind: NodeKind,
-    mark: Option<Mark>,
-    text: String,
-    is_chain: bool,
+/// A flat, selectable row: a chain header, a group, or a task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub chain: String,
+    pub line: usize,
+    pub depth: usize,
+    pub id: Option<String>,
+    pub kind: NodeKind,
+    pub mark: Option<Mark>,
+    pub text: String,
+    pub is_chain: bool,
 }
 
-pub fn run(paths: &Paths) -> RoadResult<()> {
-    let mut client = Client::connect(&paths.socket())?;
-    let mut state = State {
-        rows: Vec::new(),
-        cursor: 0,
-        collapsed: HashSet::new(),
-        status: "roadboard — j/k move · Space/>/!/ ?/x/- set · e detail · Enter run · r refresh · q quit".to_string(),
-        path: String::new(),
-    };
-    refresh(&mut client, &mut state)?;
-
-    let mut terminal = ratatui::init();
-    let result = loop_main(&mut terminal, &mut client, &mut state);
-    ratatui::restore();
-    result
+/// Collapse/identity key for a row.
+fn key_of(chain: &str, line: usize) -> String {
+    format!("{chain}:{line}")
 }
 
-struct State {
-    rows: Vec<Row>,
-    cursor: usize,
-    /// Collapsed keys: "chain:line" of the collapsed node/chain.
-    collapsed: HashSet<String>,
-    status: String,
-    path: String,
-}
-
-fn loop_main(terminal: &mut DefaultTerminal, client: &mut Client, st: &mut State) -> RoadResult<()> {
-    loop {
-        terminal.draw(|f| draw(f, st))?;
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Char('j') | KeyCode::Down => st.cursor = (st.cursor + 1).min(st.rows.len().saturating_sub(1)),
-                KeyCode::Char('k') | KeyCode::Up => st.cursor = st.cursor.saturating_sub(1),
-                KeyCode::Char('r') => {
-                    refresh(client, st)?;
-                    st.status = "refreshed".into();
-                }
-                KeyCode::Char('h') | KeyCode::Left => toggle(st, false),
-                KeyCode::Char('l') | KeyCode::Right => toggle(st, true),
-                KeyCode::Char('g') => st.cursor = 0,
-                KeyCode::Char('G') => st.cursor = st.rows.len().saturating_sub(1),
-                KeyCode::Char('e') => open_detail(client, st)?,
-                KeyCode::Char('c') => show_comments(client, st)?,
-                KeyCode::Enter => dispatch(client, st)?,
-                KeyCode::Char(ch) => {
-                    if let Some(mark) = Mark::from_key(ch) {
-                        set_mark(client, st, mark)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn target_for(st: &State, row: &Row) -> NodeTarget {
-    match &row.id {
-        Some(id) => NodeTarget::Id(id.clone()),
-        None => NodeTarget::Line { chain: row.chain.clone(), line: row.line },
-    }
-}
-
-fn set_mark(client: &mut Client, st: &mut State, mark: Mark) -> RoadResult<()> {
-    let Some(row) = st.rows.get(st.cursor).cloned() else { return Ok(()) };
-    if !row.is_chain && row.kind == NodeKind::Task {
-        let ch = mark.as_char().to_string();
-        let resp = client.call(&Request::SetMark { target: target_for(st, &row), mark: ch, expected: None })?;
-        st.status = format!("{} → {}", row.id.clone().unwrap_or_else(|| format!("{}:{}", row.chain, row.line)), resp);
-        refresh(client, st)?;
-    }
-    Ok(())
-}
-
-fn open_detail(client: &mut Client, st: &mut State) -> RoadResult<()> {
-    let Some(row) = st.rows.get(st.cursor).cloned() else { return Ok(()) };
-    if row.is_chain {
-        return Ok(());
-    }
-    let resp = client.call(&Request::OpenDetail { target: target_for(st, &row) })?;
-    st.status = format!("detail: {resp}");
-    refresh(client, st)?;
-    Ok(())
-}
-
-fn dispatch(client: &mut Client, st: &mut State) -> RoadResult<()> {
-    let Some(row) = st.rows.get(st.cursor).cloned() else { return Ok(()) };
-    if row.is_chain || row.kind != NodeKind::Task {
-        // Group/chain: toggle fold.
-        toggle(st, !st.collapsed.contains(&key_of(&row)));
-        return Ok(());
-    }
-    let id = row.id.clone().ok_or_else(|| crate::RoadError::Other("node has no id; set a mark first".into()))?;
-    let resp = client.call(&Request::Dispatch(DispatchReq {
-        id,
-        stage: None,
-        harness: None,
-        cwd: None,
-        resume: false,
-    }))?;
-    st.status = format!("dispatch: {resp}");
-    Ok(())
-}
-
-fn show_comments(client: &mut Client, st: &mut State) -> RoadResult<()> {
-    let Some(row) = st.rows.get(st.cursor).cloned() else { return Ok(()) };
-    let Some(id) = row.id.clone() else {
-        st.status = "no id yet".into();
-        return Ok(());
-    };
-    let v = client.call(&Request::ListComments { id: id.clone() })?;
-    let comments: Vec<crate::protocol::CommentDto> = serde_json::from_value(v).unwrap_or_default();
-    st.status = if comments.is_empty() {
-        format!("{id}: no comments")
-    } else {
-        format!("{id}: {} comment(s) — use `roadboard comments {id}`", comments.len())
-    };
-    Ok(())
-}
-
-fn key_of(r: &Row) -> String {
-    format!("{}:{}", r.chain, r.line)
-}
-
-fn toggle(st: &mut State, expand: bool) {
-    let Some(row) = st.rows.get(st.cursor).cloned() else { return };
-    let k = key_of(&row);
-    if expand {
-        st.collapsed.remove(&k);
-    } else {
-        st.collapsed.insert(k);
-    }
-}
-
-fn refresh(client: &mut Client, st: &mut State) -> RoadResult<()> {
-    let v = client.call(&Request::GetTree)?;
-    let snap: TreeSnapshot = serde_json::from_value(v)?;
-    st.path = snap.path;
+/// Project the tree into visible rows honoring the collapsed-set. A collapsed
+/// key hides that row's subtree (but the row/header itself stays visible).
+pub fn flatten(tree: &Tree, collapsed: &HashSet<String>) -> Vec<Row> {
     let mut rows = Vec::new();
-    for chain in &snap.tree.chains {
-        let chain_row = Row {
+    for chain in &tree.chains {
+        rows.push(Row {
             chain: chain.title.clone(),
             line: chain.line,
             depth: 0,
@@ -183,24 +50,18 @@ fn refresh(client: &mut Client, st: &mut State) -> RoadResult<()> {
             mark: None,
             text: chain.title.clone(),
             is_chain: true,
-        };
-        let ckey = key_of(&chain_row);
-        rows.push(chain_row);
-        if !st.collapsed.contains(&ckey) {
-            push_nodes(&mut rows, &chain.title, &chain.children, 1, &st.collapsed);
+        });
+        if !collapsed.contains(&key_of(&chain.title, chain.line)) {
+            push_nodes(&mut rows, &chain.title, &chain.children, 1, collapsed);
         }
     }
-    st.rows = rows;
-    if st.cursor >= st.rows.len() {
-        st.cursor = st.rows.len().saturating_sub(1);
-    }
-    Ok(())
+    rows
 }
 
-fn push_nodes(out: &mut Vec<Row>, chain: &str, nodes: &[crate::model::Node], depth: usize, collapsed: &HashSet<String>) {
+fn push_nodes(out: &mut Vec<Row>, chain: &str, nodes: &[Node], depth: usize, collapsed: &HashSet<String>) {
     for n in nodes {
         let row = Row {
-            chain: chain.into(),
+            chain: chain.to_string(),
             line: n.line,
             depth,
             id: n.id.as_ref().map(|i| i.0.clone()),
@@ -209,12 +70,189 @@ fn push_nodes(out: &mut Vec<Row>, chain: &str, nodes: &[crate::model::Node], dep
             text: n.text.clone(),
             is_chain: false,
         };
-        let hidden = collapsed.contains(&key_of(&row));
-        out.push(row);
-        if !hidden {
+        out.push(row.clone());
+        if !collapsed.contains(&key_of(chain, n.line)) {
             push_nodes(out, chain, &n.children, depth + 1, collapsed);
         }
     }
+}
+
+/// Keep the cursor inside the row range.
+pub fn clamp_cursor(len: usize, cursor: usize) -> usize {
+    cursor.min(len.saturating_sub(1))
+}
+
+/// Whether the row immediately following `idx` is nested under it (used to draw
+/// a fold affordance).
+pub fn has_following_child(rows: &[Row], idx: usize) -> bool {
+    idx + 1 < rows.len() && rows[idx + 1].depth > rows[idx].depth
+}
+
+struct Ui {
+    rows: Vec<Row>,
+    cursor: usize,
+    collapsed: HashSet<String>,
+    status: String,
+    path: String,
+}
+
+pub fn run(paths: &Paths) -> RoadResult<()> {
+    let mut client = Client::connect(&paths.socket())?;
+    let mut ui = Ui {
+        rows: Vec::new(),
+        cursor: 0,
+        collapsed: HashSet::new(),
+        status: "j/k move · h/l fold · Space > / ! ? x - set state · e detail · Enter run · r refresh · q quit"
+            .to_string(),
+        path: String::new(),
+    };
+    refresh(&mut client, &mut ui)?;
+
+    let mut terminal = ratatui::init();
+    // Always restore the terminal, even on error.
+    let result = loop_main(&mut terminal, &mut client, &mut ui);
+    ratatui::restore();
+    result
+}
+
+fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    loop {
+        terminal.draw(|f| draw(f, ui))?;
+        let Event::Key(key) = event::read()? else { continue };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+            KeyCode::Char('j') | KeyCode::Down => ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor + 1),
+            KeyCode::Char('k') | KeyCode::Up => ui.cursor = ui.cursor.saturating_sub(1),
+            KeyCode::Char('g') => ui.cursor = 0,
+            KeyCode::Char('G') => ui.cursor = clamp_cursor(ui.rows.len(), usize::MAX),
+            KeyCode::Char('r') => {
+                refresh(client, ui)?;
+                ui.status = "refreshed".into();
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                set_fold(ui, true);
+                refresh(client, ui)?;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                set_fold(ui, false);
+                refresh(client, ui)?;
+            }
+            KeyCode::Char('e') => open_detail(client, ui)?,
+            KeyCode::Char('c') => show_comments(client, ui)?,
+            KeyCode::Enter => activate(client, ui)?,
+            KeyCode::Char(ch) => {
+                if let Some(mark) = Mark::from_key(ch) {
+                    set_mark(client, ui, mark)?;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_fold(ui: &mut Ui, fold: bool) {
+    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return };
+    let k = key_of(&row.chain, row.line);
+    if fold {
+        ui.collapsed.insert(k);
+    } else {
+        ui.collapsed.remove(&k);
+    }
+    // Rebuild visible rows for the same tree snapshot is not possible without
+    // the tree; refresh pulls it and rebuilds consistently.
+}
+
+fn target_for(row: &Row) -> NodeTarget {
+    match &row.id {
+        Some(id) => NodeTarget::Id(id.clone()),
+        None => NodeTarget::Line { chain: row.chain.clone(), line: row.line },
+    }
+}
+
+fn refresh(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let snap: TreeSnapshot = serde_json::from_value(client.call(&Request::GetTree)?)?;
+    ui.path = snap.path;
+    ui.rows = flatten(&snap.tree, &ui.collapsed);
+    ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor);
+    Ok(())
+}
+
+fn set_mark(client: &mut Client, ui: &mut Ui, mark: Mark) -> RoadResult<()> {
+    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
+    if row.is_chain || row.kind != NodeKind::Task {
+        return Ok(());
+    }
+    match client.call(&Request::SetMark { target: target_for(&row), mark: mark.as_char().to_string(), expected: None }) {
+        Ok(v) => {
+            let label = row.id.clone().unwrap_or_else(|| key_of(&row.chain, row.line));
+            ui.status = format!("{label} → {v}");
+            refresh(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+fn open_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
+    if row.is_chain {
+        return Ok(());
+    }
+    match client.call(&Request::OpenDetail { target: target_for(&row) }) {
+        Ok(v) => {
+            ui.status = format!("detail: {v}");
+            refresh(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+fn show_comments(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
+    let Some(id) = row.id.clone() else {
+        ui.status = "no id yet — set a state first".into();
+        return Ok(());
+    };
+    match client.call(&Request::ListComments { id: id.clone() }) {
+        Ok(v) => {
+            let n = v.as_array().map(|a| a.len()).unwrap_or(0);
+            ui.status = if n == 0 {
+                format!("{id}: no comments")
+            } else {
+                format!("{id}: {n} comment(s) — `roadboard comments {id}`")
+            };
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
+    // Chain/group rows fold/unfold on Enter.
+    if row.is_chain || row.kind == NodeKind::Group {
+        let k = key_of(&row.chain, row.line);
+        if ui.collapsed.remove(&k) {
+            // was collapsed → now expanded
+        } else {
+            ui.collapsed.insert(k);
+        }
+        refresh(client, ui)?;
+        return Ok(());
+    }
+    let Some(id) = row.id.clone() else {
+        ui.status = "no id yet — set a state first to mint one".into();
+        return Ok(());
+    };
+    match client.call(&Request::Dispatch(DispatchReq { id: id.clone(), stage: None, harness: None, cwd: None, resume: false })) {
+        Ok(v) => ui.status = format!("dispatch {id}: {v}"),
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
 }
 
 fn mark_style(m: &Mark) -> Style {
@@ -224,13 +262,13 @@ fn mark_style(m: &Mark) -> Style {
         Mark::Started => Style::default().fg(Color::Yellow),
         Mark::Blocked => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         Mark::Review => Style::default().fg(Color::Magenta),
-        Mark::Done => Style::default().fg(Color::Green).dim(),
-        Mark::Cancelled => Style::default().fg(Color::DarkGray).dim(),
+        Mark::Done => Style::default().fg(Color::Green).add_modifier(Modifier::DIM),
+        Mark::Cancelled => Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
         Mark::Unknown(_) => Style::default().fg(Color::White),
     }
 }
 
-fn draw(f: &mut Frame, st: &State) {
+fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     let area = f.area();
     let chunks = ratatui::layout::Layout::default()
         .direction(Direction::Vertical)
@@ -238,57 +276,134 @@ fn draw(f: &mut Frame, st: &State) {
         .split(area);
 
     let mut lines: Vec<Line> = Vec::new();
-    for (i, r) in st.rows.iter().enumerate() {
+    for (i, r) in ui.rows.iter().enumerate() {
         let indent = "  ".repeat(r.depth);
-        let marker = if r.is_chain {
-            Span::styled(format!("\u{25B8} {} ", r.text), Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD))
+        let span = if r.is_chain {
+            Span::styled(format!("▸ {}", r.text), Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD))
         } else if r.kind == NodeKind::Group {
-            Span::styled(format!("{indent}\u{2022} {}", r.text), Style::default().fg(Color::White))
+            let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
+            Span::styled(format!("{indent}• {}{fold}", r.text), Style::default().fg(Color::White))
         } else {
             let m = r.mark.clone().unwrap_or(Mark::Open);
-            let badge = if matches!(m, Mark::Unknown(_)) {
-                format!("[{}]", m.as_char())
-            } else {
-                m.badge().to_string()
-            };
-            let id = r.id.as_deref().map(|i| format!(" {i} ")).unwrap_or_default();
-            let fold = if !r.is_chain && has_children(st, r) { " \u{25BE}" } else { "" };
+            let badge = if matches!(m, Mark::Unknown(_)) { format!("[{}]", m.as_char()) } else { m.badge().to_string() };
+            let id = r.id.as_deref().map(|v| format!(" {v} ")).unwrap_or_default();
+            let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
             Span::styled(format!("{indent}{badge}{id}{}{fold}", r.text), mark_style(&m))
         };
-        let style = if i == st.cursor {
+        let style = if i == ui.cursor {
             Style::default().bg(Color::DarkGray).fg(Color::Black)
         } else {
             Style::default()
         };
-        lines.push(Line::from(vec![marker]).style(style));
+        lines.push(Line::from(vec![span]).style(style));
     }
 
     let body = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(format!(" roadboard — {} ", st.path)))
+        .block(Block::default().borders(Borders::ALL).title(format!(" roadboard — {} ", ui.path)))
         .wrap(Wrap { trim: false })
-        .scroll(((st.cursor as u16).saturating_sub(area.height.saturating_sub(4)), 0));
+        .scroll(((ui.cursor as u16).saturating_sub(area.height.saturating_sub(4)), 0));
     f.render_widget(body, chunks[0]);
 
-    let status = Paragraph::new(Line::from(Span::styled(&st.status, Style::default().fg(Color::Black).bg(Color::Cyan))));
+    let status = Paragraph::new(Line::from(Span::styled(
+        &ui.status,
+        Style::default().fg(Color::Black).bg(Color::Cyan),
+    )));
     f.render_widget(status, chunks[1]);
 }
 
-fn has_children(_st: &State, r: &Row) -> bool {
-    // Children visibility is reflected by following rows; a cheap depth check:
-    // the next row (if any) with greater depth indicates children.
-    let idx = _st.rows.iter().position(|x| x.chain == r.chain && x.line == r.line);
-    match idx {
-        Some(i) if i + 1 < _st.rows.len() => _st.rows[i + 1].depth > r.depth,
-        _ => false,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Chain, Node, NodeId};
+
+    fn task(id: Option<&str>, line: usize, text: &str, mark: Mark, children: Vec<Node>) -> Node {
+        Node {
+            id: id.map(|s| NodeId(s.to_string())),
+            kind: NodeKind::Task,
+            line,
+            indent: "\t".to_string(),
+            text: text.to_string(),
+            mark: Some(mark),
+            children,
+        }
+    }
+
+    fn group(line: usize, text: &str, children: Vec<Node>) -> Node {
+        Node {
+            id: None,
+            kind: NodeKind::Group,
+            line,
+            indent: String::new(),
+            text: text.to_string(),
+            mark: None,
+            children,
+        }
+    }
+
+    fn sample() -> Tree {
+        Tree {
+            title: Some("T".into()),
+            line_count: 6,
+            chains: vec![Chain {
+                title: "C".into(),
+                line: 0,
+                children: vec![
+                    group(1, "grp", vec![task(Some("r1"), 2, "child", Mark::Started, vec![])]),
+                    task(Some("r2"), 3, "solo", Mark::Open, vec![]),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn flatten_includes_header_and_all_nodes() {
+        let rows = flatten(&sample(), &HashSet::new());
+        let texts: Vec<_> = rows.iter().map(|r| (&r.text[..], r.depth, r.is_chain)).collect();
+        assert!(rows[0].is_chain);
+        assert!(texts.contains(&("grp", 1, false)));
+        assert!(texts.contains(&("child", 2, false)));
+        assert!(texts.contains(&("solo", 1, false)));
+    }
+
+    #[test]
+    fn collapsing_group_hides_its_subtree() {
+        let mut collapsed = HashSet::new();
+        collapsed.insert("C:1".to_string()); // the group
+        let rows = flatten(&sample(), &collapsed);
+        assert!(rows.iter().any(|r| r.text == "grp")); // header stays
+        assert!(!rows.iter().any(|r| r.text == "child")); // child hidden
+        assert!(rows.iter().any(|r| r.text == "solo"));
+    }
+
+    #[test]
+    fn collapsing_chain_hides_everything_under_it() {
+        let mut collapsed = HashSet::new();
+        collapsed.insert("C:0".to_string());
+        let rows = flatten(&sample(), &collapsed);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_chain);
+    }
+
+    #[test]
+    fn cursor_is_clamped_after_refresh() {
+        assert_eq!(clamp_cursor(0, 5), 0);
+        assert_eq!(clamp_cursor(3, 10), 2);
+        assert_eq!(clamp_cursor(3, usize::MAX), 2);
+    }
+
+    #[test]
+    fn empty_tree_renders_zero_rows_and_cursor_zero() {
+        let rows = flatten(&Tree::default(), &HashSet::new());
+        assert!(rows.is_empty());
+        assert_eq!(clamp_cursor(rows.len(), 0), 0);
+    }
+
+    #[test]
+    fn following_child_detected_by_depth() {
+        let rows = flatten(&sample(), &HashSet::new());
+        let grp = rows.iter().position(|r| r.text == "grp").unwrap();
+        assert!(has_following_child(&rows, grp));
+        let child = rows.iter().position(|r| r.text == "child").unwrap();
+        assert!(!has_following_child(&rows, child));
     }
 }
-
-// Silence unused import in phase-A-only builds.
-#[allow(unused_imports)]
-use crossterm::event::KeyEventKind as _KeyEventKind;
-#[allow(unused_imports)]
-use crate::protocol::Outcome as _Outcome;
-#[allow(unused_imports)]
-use crate::protocol::DoneReq as _DoneReq;
-#[allow(unused_imports)]
-use crate::protocol::CommentReq as _CommentReq;
