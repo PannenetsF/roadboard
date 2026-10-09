@@ -1,0 +1,270 @@
+//! Fence-aware, line-level roadmap parser. Pure functions, no I/O.
+//!
+//! Mirrors the proven state machine in the Vault Task Kanban Python server
+//! (`tmp/bug-review-kanban/server.py::parse_roadmap`), extended for:
+//!   - any single bracket character (7-state marks), not just `[ xX]`
+//!   - Obsidian block-id anchor lines (`\t^r12`) that attach to the bullet
+//!     immediately above.
+//!
+//! Anchor attachment was verified against Obsidian's metadata cache: the `^id`
+//! line must be placed directly AFTER the bullet line and BEFORE its first
+//! child to attach to the parent item.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use crate::model::{Chain, Mark, Node, NodeKind, Tree};
+
+// NOTE: `regex` is pulled in transitively; declare it in Cargo.toml. We keep a
+// single compiled set.
+static TASK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?P<indent>[ \t]*)- \[(?P<mark>.)\] (?P<body>.*)$").unwrap());
+static GROUP_RE: LazyLock<Regex> =
+    // Plain `- text`; the lookahead "not a checkbox" is enforced in code (the
+    // task regex is tried first and bodies starting with '[' are rejected).
+    LazyLock::new(|| Regex::new(r"^(?P<indent>[ \t]*)- (?P<body>.+)$").unwrap());
+
+/// Parse the full roadmap document.
+///
+/// Rules (byte-compatible with the Python reference):
+/// - Optional YAML frontmatter at the very top (`---` … `---`); extracts
+///   `title:` only, performs no task detection inside.
+/// - A line whose `trim_start()` starts with ```` ``` ```` toggles a
+///   FILE-LEVEL fence (indentation-insensitive). Fenced lines are skipped
+///   entirely, including lines that look like bullets or anchors.
+/// - `# ` sets the root label; `## ` opens a new chain and clears the indent
+///   stack; deeper headings are ignored.
+/// - Indentation is counted in raw characters (a tab counts as 1), matching
+///   the Python `len(group(1))`. Original indent prefix is preserved verbatim.
+pub fn parse(text: &str) -> Tree {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut tree = Tree { title: None, chains: Vec::new(), line_count: lines.len() };
+
+    // Frontmatter title extraction.
+    if !lines.is_empty() && lines[0].trim() == "---" {
+        for raw in &lines[1..] {
+            if raw.trim() == "---" {
+                break;
+            }
+            if let Some(rest) = raw.strip_prefix("title:") {
+                let v = rest.trim().trim_matches(['"', '\'']).trim();
+                if !v.is_empty() {
+                    tree.title = Some(v.to_string());
+                }
+            }
+        }
+    }
+
+    let mut in_fence = false;
+    let mut current: Option<usize> = None; // index into tree.chains
+    // (indent_len, chain-relative node index path). We build with a stack of
+    // indices into the current chain's nested children.
+    let mut stack: Vec<(usize, Vec<usize>)> = Vec::new();
+
+    for (idx, raw) in lines.iter().enumerate() {
+        // File-level fence toggle, indentation-insensitive, fence line skipped.
+        if raw.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        if raw.starts_with("# ") {
+            if tree.title.is_none() {
+                let v = raw[2..].trim();
+                if !v.is_empty() {
+                    tree.title = Some(v.to_string());
+                }
+            }
+            continue;
+        }
+        if raw.starts_with("## ") {
+            tree.chains.push(Chain { title: raw[3..].trim().to_string(), line: idx, children: Vec::new() });
+            current = Some(tree.chains.len() - 1);
+            stack.clear();
+            continue;
+        }
+        // Other headings / prose are ignored (but do not clear the stack).
+        let ci = match current {
+            Some(ci) => ci,
+            None => continue,
+        };
+
+        // Anchor line: attach id to the bullet immediately above (the top of
+        // stack). Verified against Obsidian's metadata cache: the anchor must
+        // directly follow the bullet and precede its first child.
+        if let Some(num) = anchor_capture(raw) {
+            if let Some((_, path)) = stack.last() {
+                let node = navigate_mut(&mut tree.chains[ci].children, path);
+                if node.id.is_none() {
+                    node.id = Some(crate::model::NodeId(format!("r{num}")));
+                }
+            }
+            continue;
+        }
+
+        if let Some(c) = TASK_RE.captures(raw) {
+            let indent = c.name("indent").unwrap().as_str();
+            let mark = Mark::from_char(c.name("mark").unwrap().as_str().chars().next().unwrap());
+            let body = c.name("body").unwrap().as_str().trim().to_string();
+            push_node(&mut tree.chains[ci].children, &mut stack, idx, indent, body, Some(mark));
+            continue;
+        }
+        if let Some(c) = GROUP_RE.captures(raw) {
+            let indent = c.name("indent").unwrap().as_str();
+            let body = c.name("body").unwrap().as_str().trim().to_string();
+            // Reject a checkbox body (task regex should have consumed it; this
+            // guards the malformed `- [x]` shape so it is never a "group").
+            if body.starts_with('[') {
+                continue;
+            }
+ push_node(&mut tree.chains[ci].children, &mut stack, idx, indent, body, None);
+            continue;
+        }
+    }
+
+    tree
+}
+
+/// Match a standalone block-id anchor line `^r12` (leading indent allowed).
+/// Returns the numeric id. This is the ONLY anchor syntax recognized.
+fn anchor_capture(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim_start();
+    let lead = raw.len() - trimmed.len();
+    let token = trimmed.strip_prefix('^')?.trim_end();
+    if token.is_empty() || token.contains(char::is_whitespace) {
+        return None;
+    }
+    let num = token.strip_prefix('r')?;
+    if !num.chars().all(|c| c.is_ascii_digit()) || num.is_empty() {
+        return None;
+    }
+    // Only attach when indentation is non-negative relative (all our anchors
+    // are indented under their bullet). A column-0 anchor is still accepted
+    // (attaches to current stack top regardless).
+    let _ = lead;
+    num.parse().ok()
+}
+
+fn push_node(
+    roots: &mut Vec<Node>,
+    stack: &mut Vec<(usize, Vec<usize>)>,
+    line: usize,
+    indent: &str,
+    text: String,
+    mark: Option<Mark>,
+) {
+    let indent_len = indent.len();
+    while stack.last().is_some_and(|(ind, _)| *ind >= indent_len) {
+        stack.pop();
+    }
+    let node = Node {
+        id: None,
+        kind: if mark.is_some() { NodeKind::Task } else { NodeKind::Group },
+        line,
+        indent: indent.to_string(),
+        text,
+        mark,
+        children: Vec::new(),
+    };
+    let path = match stack.last() {
+        Some((_, parent_path)) => {
+            let mut p = parent_path.clone();
+            let parent = navigate_mut(roots, &p);
+            p.push(parent.children.len());
+            parent.children.push(node);
+            p
+        }
+        None => {
+            let p = vec![roots.len()];
+            roots.push(node);
+            p
+        }
+    };
+    stack.push((indent_len, path));
+}
+
+/// Follow an index path through nested `children`.
+fn navigate_mut<'n>(roots: &'n mut [Node], path: &[usize]) -> &'n mut Node {
+    let mut node = &mut roots[path[0]];
+    for &i in &path[1..] {
+        node = &mut node.children[i];
+    }
+    node
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Mark, NodeKind};
+
+    fn marks(t: &Tree) -> Vec<(String, Mark)> {
+        let mut out = Vec::new();
+        for r in t.walk() {
+            if let Some(m) = &r.node.mark {
+                out.push((r.node.text.clone(), m.clone()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn parses_chains_nesting_and_marks() {
+        let doc = "## Chain A\n- group\n\t- [/] doing\n\t\t- [x] child done\n\t- [ ] todo\n## B\n- [>] ready\n";
+        let t = parse(doc);
+        assert_eq!(t.chains.len(), 2);
+        assert_eq!(t.chains[0].title, "Chain A");
+        let group = &t.chains[0].children[0];
+        assert_eq!(group.kind, NodeKind::Group);
+        assert_eq!(group.children.len(), 2);
+        assert_eq!(group.children[0].mark, Some(Mark::Started));
+        assert_eq!(group.children[0].children[0].mark, Some(Mark::Done));
+        assert_eq!(group.children[1].mark, Some(Mark::Open));
+        assert_eq!(marks(&t).iter().find(|(x, _)| x == "ready").unwrap().1, Mark::Ready);
+    }
+
+    #[test]
+    fn ignores_fenced_fake_bullets_file_level() {
+        let doc = "## C\n- [ ] real\n```\n- [x] fake in fence\n## not a chain\n```\n- [!] blocked\n";
+        let t = parse(doc);
+        assert_eq!(t.chains.len(), 1);
+        let texts: Vec<_> = marks(&t).into_iter().map(|(x, _)| x).collect();
+        assert!(texts.contains(&"real".to_string()));
+        assert!(texts.contains(&"blocked".to_string()));
+        assert!(!texts.iter().any(|x| x.contains("fake")));
+    }
+
+    #[test]
+    fn anchor_attaches_to_parent_before_children() {
+        let doc = "## C\n- [ ] parent\n\t^r7\n\t- [ ] child\n\t- [ ] other\n";
+        let t = parse(doc);
+        let p = &t.chains[0].children[0];
+        assert_eq!(p.id.as_ref().unwrap().as_str(), "r7");
+        assert!(p.children[0].id.is_none());
+    }
+
+    #[test]
+    fn unknown_mark_is_preserved() {
+        let doc = "## C\n- [~] weird\n";
+        let t = parse(doc);
+        assert_eq!(t.chains[0].children[0].mark, Some(Mark::Unknown("~".into())));
+    }
+
+    #[test]
+    fn frontmatter_title() {
+        let doc = "---\ntitle: Job!\nstatus: active\n---\n# H1 ignored title\n## c\n- [ ] a\n";
+        let t = parse(doc);
+        assert_eq!(t.title.as_deref(), Some("Job!"));
+    }
+
+    #[test]
+    fn double_space_group_and_trailing_ws() {
+        let doc = "## c\n-  two spaces group   \n\t- [ ] child   \n";
+        let t = parse(doc);
+        assert_eq!(t.chains[0].children[0].text, "two spaces group");
+        assert_eq!(t.chains[0].children[0].children[0].text, "child");
+    }
+}

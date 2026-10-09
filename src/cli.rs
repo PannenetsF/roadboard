@@ -1,0 +1,240 @@
+//! Command-line interface. Subcommands are thin; stateful work goes to the
+//! daemon over the socket. `roadboard pane` runs the interactive TUI.
+
+use clap::{Parser, Subcommand};
+
+use crate::client::Client;
+use crate::error::RoadResult;
+use crate::paths::Paths;
+use crate::protocol::{CommentReq, DispatchReq, DoneReq, NodeTarget, Outcome, Request};
+
+#[derive(Parser)]
+#[command(name = "roadboard", about = "7-state task tree over an Obsidian roadmap")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+pub enum Cmd {
+    /// Run the popup TUI (herdr [[panes]] entry).
+    Pane,
+    /// Alias for pane.
+    Tui,
+    /// Plugin action: open/focus the board pane (herdr [[actions]] entry).
+    Action {
+        #[command(subcommand)]
+        what: ActionCmd,
+    },
+    Daemon {
+        #[command(subcommand)]
+        what: DaemonCmd,
+    },
+    /// Print the current parsed tree as JSON.
+    Show,
+    /// Set a node's mark by id (`roadboard set r12 x`).
+    Set {
+        id: String,
+        /// Bracket char or state name: space/> / ! ? x -
+        mark: String,
+        /// Optional CAS expected mark.
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Create/open the detail note for a node.
+    Detail { id: String },
+    /// Dispatch a node into a herdr agent pane (phase B).
+    Run {
+        id: String,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Agent skill: post a comment.
+    Comment {
+        body: String,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        run: Option<i64>,
+    },
+    /// Agent skill: report completion.
+    Done {
+        #[arg(long)]
+        outcome: OutcomeArg,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        run: Option<i64>,
+    },
+    /// List runs for a node (JSON).
+    Runs { id: String },
+    /// List comments for a node (JSON).
+    Comments { id: String },
+    /// Print the agent skill (SKILL.md body).
+    Skill,
+    /// Environment smoke checks.
+    Doctor,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+pub enum OutcomeArg {
+    Ok,
+    Fail,
+}
+
+#[derive(Subcommand)]
+pub enum ActionCmd {
+    Open,
+}
+
+#[derive(Subcommand)]
+pub enum DaemonCmd {
+    /// Idempotent warm/ensure-running (herdr [[startup]]).
+    Kick,
+    /// Run the foreground server.
+    Run,
+    /// Ask the daemon to exit.
+    Stop,
+}
+
+pub fn execute(cli: Cli) -> RoadResult<()> {
+    let paths = Paths::default();
+    match cli.cmd {
+        Cmd::Pane | Cmd::Tui => {
+            crate::daemon::kick(&paths)?;
+            crate::tui::run(&paths)
+        }
+        Cmd::Action { what } => match what {
+            ActionCmd::Open => {
+                crate::daemon::kick(&paths)?;
+                // Opening the pane is herdr's job when invoked as an action; in a
+                // bare shell just launch the TUI so the command is usable.
+                crate::tui::run(&paths)
+            }
+        },
+        Cmd::Daemon { what } => match what {
+            DaemonCmd::Kick => crate::daemon::kick(&paths),
+            DaemonCmd::Run => crate::daemon::run(),
+            DaemonCmd::Stop => {
+                let mut c = Client::connect(&paths.socket())?;
+                let v = c.call(&Request::Shutdown)?;
+                println!("{v}");
+                Ok(())
+            }
+        },
+        Cmd::Show => with_daemon(&paths, |c| {
+            let v = c.call(&Request::GetTree)?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            Ok(())
+        }),
+        Cmd::Set { id, mark, expected } => {
+            let ch = normalize_mark(&mark)?;
+            with_daemon(&paths, |c| {
+                let v = c.call(&Request::SetMark {
+                    target: NodeTarget::Id(id),
+                    mark: ch.to_string(),
+                    expected,
+                })?;
+                println!("{v}");
+                Ok(())
+            })
+        }
+        Cmd::Detail { id } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::OpenDetail { target: NodeTarget::Id(id) })?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Run { id, stage, cwd, resume } => {
+            if let Some(dir) = cwd {
+                // Single-threaded CLI before daemon spawn; safe in this narrow window.
+                #[cfg(not(target_arch = "wasm32"))]
+                unsafe { std::env::set_var("ROADBOARD_CWD", dir) };
+            }
+            with_daemon(&paths, |c| {
+                let v = c.call(&Request::Dispatch(DispatchReq { id, stage, harness: None, cwd: None, resume }))?;
+                println!("{v}");
+                Ok(())
+            })
+        }
+        Cmd::Comment { body, node, run } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::Comment(CommentReq { run_id: run, node_id: node, body }))?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Done { outcome, summary, run } => with_daemon(&paths, |c| {
+            let out = match outcome {
+                OutcomeArg::Ok => Outcome::Ok,
+                OutcomeArg::Fail => Outcome::Fail,
+            };
+            let v = c.call(&Request::Done(DoneReq { run_id: run, outcome: out, summary }))?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Runs { id } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::ListRuns { id })?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Comments { id } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::ListComments { id })?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Skill => {
+            crate::skill::print();
+            println!();
+            Ok(())
+        }
+        Cmd::Doctor => doctor(&paths),
+    }
+}
+
+fn with_daemon<F>(paths: &Paths, f: F) -> RoadResult<()>
+where
+    F: FnOnce(&mut Client) -> RoadResult<()>,
+{
+    crate::daemon::kick(paths)?;
+    let mut c = Client::connect(&paths.socket())?;
+    f(&mut c)
+}
+
+/// Accept a raw bracket char or a state name.
+fn normalize_mark(s: &str) -> RoadResult<char> {
+    let mut chars = s.chars();
+    let first = chars.next();
+    if let Some(c) = first {
+        if matches!(c, ' ' | '>' | '/' | '!' | '?' | 'x' | 'X' | '-') && chars.next().is_none() {
+            return Ok(c);
+        }
+    }
+    let named = match s.to_ascii_lowercase().as_str() {
+        "open" => ' ',
+        "ready" => '>',
+        "started" | "doing" => '/',
+        "blocked" => '!',
+        "review" => '?',
+        "done" => 'x',
+        "cancelled" | "canceled" => '-',
+        _ => return Err(crate::RoadError::Other(format!("unknown mark '{s}'"))),
+    };
+    Ok(named)
+}
+
+fn doctor(paths: &Paths) -> RoadResult<()> {
+    println!("data dir: {}", paths.data_dir.display());
+    println!("socket:   {}", paths.socket().display());
+    println!("config:   {}", paths.config_file().display());
+    match Client::connect(&paths.socket()) {
+        Ok(mut c) => match c.call(&Request::Ping) {
+            Ok(v) => println!("daemon:   up ({v})"),
+            Err(e) => println!("daemon:   error ({e})"),
+        },
+        Err(e) => println!("daemon:   down ({e})"),
+    }
+    println!("obsidian: {}", if crate::obsidian::running() { "running" } else { "not detected" });
+    Ok(())
+}

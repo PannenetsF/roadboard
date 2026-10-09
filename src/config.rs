@@ -1,0 +1,118 @@
+//! User configuration (`~/.config/roadboard/config.toml`) and pipeline stages.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::paths::{default_cwd, default_vault_path};
+
+/// Top-level config file.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Config {
+    /// Obsidian vault name for the `obsidian vault=<n> eval` arg. Empty = omit.
+    pub vault_name: String,
+    /// Absolute path to work/roadmap.md.
+    pub path: PathBuf,
+    /// `obsidian` binary (PATH-resolved at call time if not absolute).
+    pub obsidian_bin: String,
+    /// `herdr` binary.
+    pub herdr_bin: String,
+    pub dispatch: DispatchConfig,
+    /// Named pipeline stages. Empty in phase A/B (manual dispatch only).
+    #[serde(default)]
+    pub stages: Vec<Stage>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            vault_name: String::new(),
+            path: default_vault_path(),
+            obsidian_bin: "obsidian".into(),
+            herdr_bin: "herdr".into(),
+            dispatch: DispatchConfig::default(),
+            stages: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DispatchConfig {
+    /// Default harness kind (`claude`, `pi`, ...).
+    pub harness: String,
+    /// Default cwd for spawned panes.
+    pub cwd: PathBuf,
+    pub default_timeout_minutes: u64,
+    /// Extra args appended to `herdr agent start -- ...` for the harness.
+    pub extra_agent_args: Vec<String>,
+}
+
+impl Default for DispatchConfig {
+    fn default() -> Self {
+        DispatchConfig {
+            harness: "claude".into(),
+            cwd: default_cwd(),
+            default_timeout_minutes: 30,
+            extra_agent_args: Vec::new(),
+        }
+    }
+}
+
+/// One pipeline stage. `manual` stages are human approval gates; `auto` stages
+/// run when a node enters them (only via TUI/CLI action, never file watch).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    pub name: String,
+    #[serde(default = "default_trigger")]
+    pub trigger: Trigger,
+    pub system_prompt_file: Option<PathBuf>,
+    #[serde(default)]
+    pub require_children_done: bool,
+    /// Mark to set on success, e.g. "x". Default "?".
+    #[serde(default = "default_on_success")]
+    pub on_success: String,
+    /// Mark to set on semantic failure, e.g. "!". Default "!".
+    #[serde(default = "default_on_fail")]
+    pub on_fail: String,
+    /// Override harness for this stage; falls back to dispatch.harness.
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub timeout_minutes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Trigger {
+    Manual,
+    Auto,
+}
+
+fn default_trigger() -> Trigger {
+    Trigger::Manual
+}
+fn default_on_success() -> String {
+    "?".into()
+}
+fn default_on_fail() -> String {
+    "!".into()
+}
+
+impl Config {
+    /// Load from `file`, falling back to defaults when absent. Parse errors are
+    /// surfaced (a broken config should never silently become defaults).
+    pub fn load(file: &std::path::Path) -> crate::error::RoadResult<Config> {
+        match std::fs::read_to_string(file) {
+            Ok(text) => Ok(toml::from_str(&text)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn stage(&self, name: &str) -> Option<&Stage> {
+        self.stages.iter().find(|s| s.name == name)
+    }
+}

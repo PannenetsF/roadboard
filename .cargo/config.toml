@@ -1,0 +1,14 @@
+# On this user's machines a Nix/Homebrew GCC shadows `cc` on PATH. It cannot
+# link macOS libiconv, which the bundled SQLite (rusqlite) needs. Pin the Apple
+# toolchain for Darwin targets so `cargo build` works regardless of PATH.
+[target.aarch64-apple-darwin]
+linker = "/usr/bin/clang"
+
+[target.x86_64-apple-darwin]
+linker = "/usr/bin/clang"
+
+[env]
+CC_aarch64-apple-darwin = "/usr/bin/clang"
+CXX_aarch64-apple-darwin = "/usr/bin/clang++"
+CC_x86_64-apple-darwin = "/usr/bin/clang"
+CXX_x86_64-apple-darwin = "/usr/bin/clang++"

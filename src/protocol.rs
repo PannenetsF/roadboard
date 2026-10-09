@@ -1,0 +1,162 @@
+//! NDJSON protocol over the unix socket. One JSON object per line.
+//!
+//! - Client → daemon: [`Request`], carries a client-chosen `id`.
+//! - Daemon → client response: `{ "id": N, "ok": bool, "result"?: …,
+//!   "error"?: {code, message} }`.
+//! - Daemon → all clients event (one-way, no `id`):
+//!   `{ "event": "tree_changed" | "run_update", … }`.
+//!
+//! Marks travel on the wire as their single bracket character (`" "`, `"/"`,
+//! …) rather than an enum tag, keeping JSON trivial. Convert at the boundary
+//! with [`crate::model::Mark::from_char`] / [`crate::model::Mark::as_char`].
+
+use serde::{Deserialize, Serialize};
+
+/// Address a node either by stable id or by its current (chain, 0-based line).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeTarget {
+    Id(String),
+    Line { chain: String, line: usize },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    /// Return the full parsed tree + file metadata.
+    GetTree,
+    /// Set a node's bracket mark via the Obsidian gateway (CAS when `expected`).
+    SetMark {
+        target: NodeTarget,
+        /// Desired bracket char.
+        mark: String,
+        /// Optional compare-and-set: current bracket char must equal this.
+        expected: Option<String>,
+    },
+    /// Create (if absent) and return the vault-relative detail-file path.
+    OpenDetail { target: NodeTarget },
+    /// Phase B: dispatch a node into a real herdr agent pane.
+    Dispatch(DispatchReq),
+    /// Append a comment (agent or user).
+    Comment(CommentReq),
+    /// Phase B: agent reports completion; daemon applies stage mark transition.
+    Done(DoneReq),
+    ListRuns { id: String },
+    ListComments { id: String },
+    /// Request daemon exit (used by `roadboard daemon stop`).
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DispatchReq {
+    pub id: String,
+    pub stage: Option<String>,
+    pub harness: Option<String>,
+    pub cwd: Option<String>,
+    /// Reuse the stored conversation id when a pane is gone.
+    #[serde(default)]
+    pub resume: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommentReq {
+    pub run_id: Option<i64>,
+    pub node_id: Option<String>,
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Ok,
+    Fail,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DoneReq {
+    pub run_id: Option<i64>,
+    pub outcome: Outcome,
+    pub summary: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Frame {
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<WireError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WireError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Result payload of `GetTree`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TreeSnapshot {
+    pub path: String,
+    pub mtime_ms: i64,
+    pub size: u64,
+    pub tree: crate::model::Tree,
+}
+
+/// Run row as returned over the wire.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunDto {
+    pub id: i64,
+    pub node_id: String,
+    pub stage: String,
+    pub harness: String,
+    pub status: String,
+    pub outcome: Option<String>,
+    pub pane_id: Option<String>,
+    pub pane_label: Option<String>,
+    pub result_summary: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommentDto {
+    pub id: i64,
+    pub node_id: String,
+    pub run_id: Option<i64>,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+impl Frame {
+    pub fn ok(id: u64, result: serde_json::Value) -> Self {
+        Frame { id: Some(id), ok: true, result: Some(result), error: None, event: None }
+    }
+    pub fn err(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Frame {
+            id: Some(id),
+            ok: false,
+            result: None,
+            error: Some(WireError { code: code.into(), message: message.into() }),
+            event: None,
+        }
+    }
+    pub fn event(name: &str) -> Self {
+        Frame {
+            id: None,
+            ok: false,
+            result: None,
+            error: None,
+            event: Some(name.to_string()),
+        }
+    }
+    pub fn is_event(&self) -> bool {
+        self.event.is_some()
+    }
+}
