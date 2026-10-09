@@ -296,7 +296,13 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             let abs = app.vault_path_of(&rel);
             let exists = abs.exists();
             let content = if exists { std::fs::read_to_string(&abs)? } else { String::new() };
-            Ok(serde_json::json!({"id": id, "path": rel, "exists": exists, "content": content}))
+            Ok(serde_json::json!({
+                "id": id,
+                "path": rel,
+                "abs_path": abs.to_string_lossy(),
+                "exists": exists,
+                "content": content,
+            }))
         }
 
         Request::Dispatch(d) => {

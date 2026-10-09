@@ -84,6 +84,17 @@ pub fn default_cwd() -> PathBuf {
     home.join("Documents").join("workspace")
 }
 
+/// Directory that holds all per-task detail notes: a sibling `roadmap-details/`
+/// next to the roadmap file (`work/roadmap.md` → `work/roadmap-details/`).
+/// This is the single source of truth; it is derived, never separately
+/// configured, so moving the roadmap moves its details with it.
+pub fn details_dir(roadmap: &Path) -> PathBuf {
+    roadmap
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("roadmap-details")
+}
+
 /// Details-file path inside the vault for a node id, given the roadmap path.
 /// The caller MUST validate `id` with [`crate::parser::is_valid_id`]; this
 /// function asserts that so an unvalidated id can never build a traversal path.
@@ -92,7 +103,5 @@ pub fn detail_path(roadmap: &Path, id: &str) -> PathBuf {
         crate::parser::is_valid_id(id),
         "detail_path called with unvalidated id {id:?}"
     );
-    // work/roadmap.md -> work/roadmap-details/r12.md
-    let parent = roadmap.parent().unwrap_or_else(|| Path::new("."));
-    parent.join("roadmap-details").join(format!("{id}.md"))
+    details_dir(roadmap).join(format!("{id}.md"))
 }

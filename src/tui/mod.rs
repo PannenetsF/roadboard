@@ -337,7 +337,11 @@ fn load_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         Ok(v) => {
             ui.detail.exists = v["exists"].as_bool().unwrap_or(false);
             ui.detail.content = v["content"].as_str().unwrap_or("").to_string();
-            if let Some(p) = v["path"].as_str() {
+            // Prefer the absolute path so the view shows the real on-disk
+            // location; fall back to the vault-relative one.
+            if let Some(p) = v["abs_path"].as_str() {
+                ui.detail.path = p.to_string();
+            } else if let Some(p) = v["path"].as_str() {
                 ui.detail.path = p.to_string();
             }
             ui.status = format!("detail {}", ui.detail.id);
