@@ -36,13 +36,13 @@
   - `herdr agent start <name> --kind claude --pane <p> --timeout <ms> [-- --append-system-prompt-file F --resume UUID]`
   - `herdr agent prompt <target> <text> --wait --until idle --until done --until blocked --timeout <ms>`
   - `herdr agent wait <target> --until …`
-- vault 路径：roadmap=`~/Documents/obsidian/work/roadmap.md`，vault 名 `obsidian`。
-  details=`~/Documents/obsidian/work/roadmap-details/rN.md`。
+- 默认约定：roadmap=`<vault>/work/roadmap.md`（vault 名由 config 的 vault_name 指定）。
+  details=`<vault>/work/roadmap-details/rN.md`（由 roadmap 路径推导）。
 
 ## 安全红线
 
-- 不要修改真实 `~/Documents/obsidian/work/roadmap.md`。任何 live 验证只用
-  `tmp/roadboard-scratch/` 下的临时文件并在同一段脚本里删除（用 obsidian eval 的 try/finally）。
+- 绝不要修改使用者的真实 roadmap。任何 live 验证只在 vault 内的
+  临时 scratch 文件上进行，并在同一段脚本里清理（obsidian eval 用 try/finally）。
 - 不要重启/退出 Obsidian，不要跑真 herdr agent，不要 sudo / `darwin-rebuild`。
 - agent 结果只进 sidecar（SQLite），**不**自动写 vault。
 - 文件 watch 只刷新视图/快照，**任何路径都不得触发 dispatch**。
