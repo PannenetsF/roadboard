@@ -88,13 +88,45 @@ pub fn has_following_child(rows: &[Row], idx: usize) -> bool {
     idx + 1 < rows.len() && rows[idx + 1].depth > rows[idx].depth
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Tree,
+    Detail,
+    Comments,
+}
+
 struct Ui {
     rows: Vec<Row>,
     cursor: usize,
     collapsed: HashSet<String>,
     status: String,
     path: String,
+    view: View,
+    /// Vertical scroll within Detail/Comments views.
+    scroll: u16,
+    detail: DetailView,
+    comments: Vec<CommentView>,
+    /// When Some, the user is typing a comment; keystrokes append here.
+    composing: Option<String>,
 }
+
+#[derive(Default, Clone)]
+struct DetailView {
+    id: String,
+    path: String,
+    exists: bool,
+    content: String,
+}
+
+#[derive(Default, Clone, serde::Deserialize)]
+struct CommentView {
+    author: String,
+    body: String,
+    created_at: String,
+}
+
+const LEGEND: &str =
+    "j/k move · h/l fold · Space > / ! ? x - state · e detail · c comments · Enter run · r refresh · q back/quit";
 
 pub fn run(paths: &Paths) -> RoadResult<()> {
     let mut client = Client::connect(&paths.socket())?;
@@ -102,9 +134,13 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         rows: Vec::new(),
         cursor: 0,
         collapsed: HashSet::new(),
-        status: "j/k move · h/l fold · Space > / ! ? x - set state · e detail · Enter run · r refresh · q quit"
-            .to_string(),
+        status: LEGEND.to_string(),
         path: String::new(),
+        view: View::Tree,
+        scroll: 0,
+        detail: DetailView::default(),
+        comments: Vec::new(),
+        composing: None,
     };
     refresh(&mut client, &mut ui)?;
 
@@ -122,8 +158,53 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
         if key.kind != KeyEventKind::Press {
             continue;
         }
+
+        // Comment composition captures text keys; Enter/Esc close it.
+        if let Some(buf) = ui.composing.as_mut() {
+            match key.code {
+                KeyCode::Esc => {
+                    ui.composing = None;
+                    ui.status = "comment cancelled".into();
+                }
+                KeyCode::Enter => {
+                    let body = buf.trim().to_string();
+                    let id = ui.detail.id.clone();
+                    ui.composing = None;
+                    if !body.is_empty() {
+                        submit_comment(client, ui, &id, body)?;
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) => buf.push(c),
+                _ => {}
+            }
+            continue;
+        }
+
+        // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
+        if ui.view != View::Tree {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+                    ui.view = View::Tree;
+                    ui.status = LEGEND.into();
+                }
+                KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
+                KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
+                    View::Detail => load_detail(client, ui)?,
+                    View::Comments => load_comments(client, ui)?,
+                    View::Tree => {}
+                },
+                KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
+                _ => {}
+            }
+            continue;
+        }
+
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+            KeyCode::Char('q') => return Ok(()),
             KeyCode::Char('j') | KeyCode::Down => ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor + 1),
             KeyCode::Char('k') | KeyCode::Up => ui.cursor = ui.cursor.saturating_sub(1),
             KeyCode::Char('g') => ui.cursor = 0,
@@ -153,6 +234,15 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
     }
 }
 
+fn begin_compose(ui: &mut Ui) {
+    ui.composing = Some(String::new());
+    ui.status = "type comment · Enter saves · Esc cancels".into();
+}
+
+fn selected_row(ui: &Ui) -> Option<&Row> {
+    ui.rows.get(ui.cursor)
+}
+
 fn set_fold(ui: &mut Ui, fold: bool) {
     let Some(row) = ui.rows.get(ui.cursor).cloned() else { return };
     let k = key_of(&row.chain, row.line);
@@ -161,8 +251,6 @@ fn set_fold(ui: &mut Ui, fold: bool) {
     } else {
         ui.collapsed.remove(&k);
     }
-    // Rebuild visible rows for the same tree snapshot is not possible without
-    // the tree; refresh pulls it and rebuilds consistently.
 }
 
 fn target_for(row: &Row) -> NodeTarget {
@@ -180,15 +268,34 @@ fn refresh(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     Ok(())
 }
 
+fn state_name(m: &Mark) -> &'static str {
+    match m {
+        Mark::Open => "open [ ]",
+        Mark::Ready => "ready [>]",
+        Mark::Started => "started [/]",
+        Mark::Blocked => "blocked [!]",
+        Mark::Review => "review [?]",
+        Mark::Done => "done [x]",
+        Mark::Cancelled => "cancelled [-]",
+        Mark::Unknown(_) => "unknown",
+    }
+}
+
 fn set_mark(client: &mut Client, ui: &mut Ui, mark: Mark) -> RoadResult<()> {
     let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
     if row.is_chain || row.kind != NodeKind::Task {
         return Ok(());
     }
-    match client.call(&Request::SetMark { target: target_for(&row), mark: mark.as_char().to_string(), expected: None, run_id: None }) {
-        Ok(v) => {
-            let label = row.id.clone().unwrap_or_else(|| key_of(&row.chain, row.line));
-            ui.status = format!("{label} → {v}");
+    let label = state_name(&mark);
+    match client.call(&Request::SetMark {
+        target: target_for(&row),
+        mark: mark.as_char().to_string(),
+        expected: None,
+        run_id: None,
+    }) {
+        Ok(_) => {
+            let id = row.id.clone().unwrap_or_else(|| key_of(&row.chain, row.line));
+            ui.status = format!("{id} → {label}");
             refresh(client, ui)?;
         }
         Err(e) => ui.status = format!("error: {e}"),
@@ -197,14 +304,44 @@ fn set_mark(client: &mut Client, ui: &mut Ui, mark: Mark) -> RoadResult<()> {
 }
 
 fn open_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
+    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
     if row.is_chain {
         return Ok(());
     }
     match client.call(&Request::OpenDetail { target: target_for(&row) }) {
         Ok(v) => {
-            ui.status = format!("detail: {v}");
+            let path = v["path"].as_str().unwrap_or("").to_string();
+            // A lazy id may have just been minted; refresh then find it.
             refresh(client, ui)?;
+            let id = ui
+                .rows
+                .iter()
+                .find(|r| r.chain == row.chain && r.line == row.line)
+                .and_then(|r| r.id.clone())
+                .or(row.id)
+                .unwrap_or_default();
+            ui.detail = DetailView { id: id.clone(), path, exists: true, content: String::new() };
+            ui.view = View::Detail;
+            ui.scroll = 0;
+            load_detail(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+fn load_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    if ui.detail.id.is_empty() {
+        return Ok(());
+    }
+    match client.call(&Request::GetDetail { id: ui.detail.id.clone() }) {
+        Ok(v) => {
+            ui.detail.exists = v["exists"].as_bool().unwrap_or(false);
+            ui.detail.content = v["content"].as_str().unwrap_or("").to_string();
+            if let Some(p) = v["path"].as_str() {
+                ui.detail.path = p.to_string();
+            }
+            ui.status = format!("detail {} · j/k scroll · r reload · q back", ui.detail.id);
         }
         Err(e) => ui.status = format!("error: {e}"),
     }
@@ -212,19 +349,37 @@ fn open_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 }
 
 fn show_comments(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
+    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
     let Some(id) = row.id.clone() else {
-        ui.status = "no id yet — set a state first".into();
+        ui.status = "no id yet — press a state key (Space > / ! ? x -) to mint one".into();
         return Ok(());
     };
+    ui.detail.id = id.clone();
+    ui.view = View::Comments;
+    ui.scroll = 0;
+    load_comments(client, ui)?;
+    Ok(())
+}
+
+fn load_comments(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let id = ui.detail.id.clone();
     match client.call(&Request::ListComments { id: id.clone() }) {
         Ok(v) => {
-            let n = v.as_array().map(|a| a.len()).unwrap_or(0);
-            ui.status = if n == 0 {
-                format!("{id}: no comments")
-            } else {
-                format!("{id}: {n} comment(s) — `roadboard comments {id}`")
-            };
+            ui.comments = serde_json::from_value(v).unwrap_or_default();
+            let n = ui.comments.len();
+            ui.status = format!("{id}: {n} comment(s) · c add · j/k scroll · r reload · q back");
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+fn submit_comment(client: &mut Client, ui: &mut Ui, id: &str, body: String) -> RoadResult<()> {
+    let req = crate::protocol::CommentReq { run_id: None, node_id: Some(id.to_string()), body };
+    match client.call(&Request::Comment(req)) {
+        Ok(_) => {
+            ui.status = format!("comment added to {id}");
+            load_comments(client, ui)?;
         }
         Err(e) => ui.status = format!("error: {e}"),
     }
@@ -232,12 +387,11 @@ fn show_comments(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 }
 
 fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
-    // Chain/group rows fold/unfold on Enter.
+    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
     if row.is_chain || row.kind == NodeKind::Group {
         let k = key_of(&row.chain, row.line);
         if ui.collapsed.remove(&k) {
-            // was collapsed → now expanded
+            // expanded
         } else {
             ui.collapsed.insert(k);
         }
@@ -277,45 +431,128 @@ fn mark_style(m: &Mark) -> Style {
 
 fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     let area = f.area();
+    // Body + persistent legend + one-line status (+ composition line).
+    let mut constraints = vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)];
+    if ui.composing.is_some() {
+        constraints.insert(2, Constraint::Length(1));
+    }
     let chunks = ratatui::layout::Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .constraints(constraints)
         .split(area);
 
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, r) in ui.rows.iter().enumerate() {
-        let indent = "  ".repeat(r.depth);
-        let span = if r.is_chain {
-            Span::styled(format!("▸ {}", r.text), Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD))
-        } else if r.kind == NodeKind::Group {
-            let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
-            Span::styled(format!("{indent}• {}{fold}", r.text), Style::default().fg(Color::White))
-        } else {
-            let m = r.mark.clone().unwrap_or(Mark::Open);
-            let badge = if matches!(m, Mark::Unknown(_)) { format!("[{}]", m.as_char()) } else { m.badge().to_string() };
-            let id = r.id.as_deref().map(|v| format!(" {v} ")).unwrap_or_default();
-            let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
-            Span::styled(format!("{indent}{badge}{id}{}{fold}", r.text), mark_style(&m))
-        };
-        let style = if i == ui.cursor {
-            Style::default().bg(Color::DarkGray).fg(Color::Black)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(vec![span]).style(style));
-    }
+    let (title, body_lines, scroll): (String, Vec<Line>, (u16, u16)) = match ui.view {
+        View::Tree => {
+            let mut out = Vec::new();
+            for (i, r) in ui.rows.iter().enumerate() {
+                let indent = "  ".repeat(r.depth);
+                let span = if r.is_chain {
+                    Span::styled(format!("▸ {}", r.text), Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD))
+                } else if r.kind == NodeKind::Group {
+                    let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
+                    Span::styled(format!("{indent}• {}{fold}", r.text), Style::default().fg(Color::White))
+                } else {
+                    let m = r.mark.clone().unwrap_or(Mark::Open);
+                    let badge = if matches!(m, Mark::Unknown(_)) { format!("[{}]", m.as_char()) } else { m.badge().to_string() };
+                    let id = r.id.as_deref().map(|v| format!(" {v} ")).unwrap_or_default();
+                    let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
+                    Span::styled(format!("{indent}{badge}{id}{}{fold}", r.text), mark_style(&m))
+                };
+                let style = if i == ui.cursor {
+                    Style::default().bg(Color::DarkGray).fg(Color::Black)
+                } else {
+                    Style::default()
+                };
+                out.push(Line::from(vec![span]).style(style));
+            }
+            let tree_scroll = (ui.cursor as u16).saturating_sub(area.height.saturating_sub(4));
+            (format!(" roadboard — {} ", ui.path), out, (tree_scroll, 0))
+        }
+        View::Detail => {
+            let title = format!(" detail {} — {} ", ui.detail.id, ui.detail.path);
+            let body = if ui.detail.content.trim().is_empty() {
+                vec![Line::from(Span::styled(
+                    "(空 — 用外部编辑器或 Obsidian 写内容；roadboard 不会自动写)",
+                    Style::default().fg(Color::DarkGray),
+                ))]
+            } else {
+                ui.detail.content.lines().map(|l| Line::from(l.to_string())).collect()
+            };
+            (title, body, (ui.scroll, 0))
+        }
+        View::Comments => {
+            let title = format!(" comments {} ", ui.detail.id);
+            if ui.comments.is_empty() {
+                (title, vec![Line::from(Span::styled("(暂无评论 — 按 c 添加)", Style::default().fg(Color::DarkGray)))], (0, 0))
+            } else {
+                let mut body = Vec::new();
+                for c in &ui.comments {
+                    body.push(Line::from(vec![
+                        Span::styled(format!("{:<14}", c.author), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!(" {}", c.created_at), Style::default().fg(Color::DarkGray)),
+                    ]));
+                    for seg in textwrap_lines(&c.body, area.width.saturating_sub(4) as usize) {
+                        body.push(Line::from(Span::raw(format!("    {seg}"))));
+                    }
+                    body.push(Line::from(""));
+                }
+                (title, body, (ui.scroll, 0))
+            }
+        }
+    };
 
-    let body = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(format!(" roadboard — {} ", ui.path)))
+    let body = Paragraph::new(body_lines)
+        .block(Block::default().borders(Borders::ALL).title(title))
         .wrap(Wrap { trim: false })
-        .scroll(((ui.cursor as u16).saturating_sub(area.height.saturating_sub(4)), 0));
+        .scroll(scroll);
     f.render_widget(body, chunks[0]);
 
-    let status = Paragraph::new(Line::from(Span::styled(
-        &ui.status,
-        Style::default().fg(Color::Black).bg(Color::Cyan),
-    )));
-    f.render_widget(status, chunks[1]);
+    // Status sits above the legend when composing, else directly above legend.
+    let (status_idx, compose_idx) = if ui.composing.is_some() { (3, Some(2)) } else { (2, None) };
+
+    if let Some(idx) = compose_idx {
+        let typed = ui.composing.clone().unwrap_or_default();
+        let line = Line::from(vec![
+            Span::styled(" comment: ", Style::default().fg(Color::Black).bg(Color::Green)),
+            Span::raw(typed),
+            Span::styled("▏", Style::default().fg(Color::Green)),
+        ]);
+        f.render_widget(Paragraph::new(line), chunks[idx]);
+    }
+
+    let status = Paragraph::new(Line::from(Span::styled(&ui.status, Style::default().fg(Color::Black).bg(Color::Cyan))));
+    f.render_widget(status, chunks[status_idx]);
+
+    // Persistent key legend (dim), so users always see what state keys do.
+    let legend_text = match ui.view {
+        View::Tree => "Space=open  >=ready  /=started  !=blocked  ?=review  x=done  -=cancel   |  e detail · c comments · Enter run · q quit".to_string(),
+        View::Detail => "j/k scroll · r reload · q back to tree".to_string(),
+        View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
+    };
+    let legend = Paragraph::new(Line::from(Span::styled(legend_text, Style::default().fg(Color::DarkGray))));
+    f.render_widget(legend, chunks[1]);
+}
+
+/// Naive width-aware wrap for comment bodies so long lines don't overflow.
+fn textwrap_lines(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(20);
+    let mut out = Vec::new();
+    for raw in s.split('\n') {
+        // Count visual columns treating CJK as 2 is overkill here; split by
+        // char count which is safe enough for a sidecar read-only view.
+        let chars: Vec<char> = raw.chars().collect();
+        if chars.len() <= width {
+            out.push(raw.to_string());
+            continue;
+        }
+        let mut start = 0;
+        while start < chars.len() {
+            let end = (start + width).min(chars.len());
+            out.push(chars[start..end].iter().collect());
+            start = end;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

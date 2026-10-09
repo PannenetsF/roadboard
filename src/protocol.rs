@@ -42,6 +42,8 @@ pub enum Request {
     },
     /// Create (if absent) and return the vault-relative detail-file path.
     OpenDetail { target: NodeTarget },
+    /// Read a node's detail note content (does not create it).
+    GetDetail { id: String },
     /// Phase B: dispatch a node into a real herdr agent pane.
     Dispatch(DispatchReq),
     /// Append a comment (agent or user).

@@ -27,6 +27,18 @@ pub struct App {
     pub herdr: Arc<HerdrCli>,
 }
 
+impl App {
+    /// Absolute path of a vault-relative file (work/...).
+    pub fn vault_path_of(&self, rel: &str) -> std::path::PathBuf {
+        self.cfg
+            .path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|root| root.join(rel))
+            .unwrap_or_else(|| std::path::PathBuf::from(rel))
+    }
+}
+
 /// Daemon entry. Returns immediately if another instance holds the lock.
 pub fn run() -> RoadResult<()> {
     let paths = Paths::default();
@@ -156,6 +168,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::GetTree => 2,
         Request::SetMark { .. } => 3,
         Request::OpenDetail { .. } => 4,
+        Request::GetDetail { .. } => 11,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -230,10 +243,25 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 )));
             }
             let node = loaded.tree.find(&id).ok_or_else(|| crate::RoadError::NotFound(id.clone()))?;
-            let cur = node.node.mark.as_ref().map(crate::model::Mark::as_char).or(expected_char);
+            // CAS: an explicitly supplied `expected` wins and must match the
+            // current mark or the write is refused. When omitted, pin against
+            // the mark read from this fresh parse.
+            let file_mark = node.node.mark.as_ref().map(crate::model::Mark::as_char);
+            let expect = match expected_char {
+                Some(want) => {
+                    if file_mark != Some(want) {
+                        return Err(crate::RoadError::Stale(format!(
+                            "CAS expected '{want}' but current is '{:?}'",
+                            file_mark.unwrap_or(' ')
+                        )));
+                    }
+                    Some(want)
+                }
+                None => file_mark,
+            };
             app.gateway.apply(&[crate::obsidian::Edit::SetMark {
                 anchor: id.clone(),
-                expected: cur,
+                expected: expect,
                 mark: mark_char,
             }])?;
             let loaded2 = crate::reconcile::load(&app.cfg.path)?;
@@ -247,10 +275,28 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             let title = loaded.tree.find(&id).map(|r| r.node.text.clone()).unwrap_or_else(|| id.clone());
             let rel = crate::details::ensure(&app.gateway, &app.cfg.path, &id, &title)?;
             app.store.lock().unwrap().set_detail_path(&id, &rel)?;
-            // Open it in Obsidian for the human.
+            // Try to open/focus it in Obsidian; in a headless sandbox this is a
+            // harmless no-op (the TUI also shows the content directly).
             let _ = std::process::Command::new(&app.cfg.obsidian_bin)
                 .arg(format!("path={rel}")).spawn();
             Ok(serde_json::json!({"path": rel}))
+        }
+
+        Request::GetDetail { id } => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            // Resolve the relative path: prefer the stored one, else derive it.
+            let rel = {
+                let store = app.store.lock().unwrap();
+                store
+                    .detail_path(id)?
+                    .unwrap_or_else(|| crate::details::rel_path(&app.cfg.path, id).unwrap_or_default())
+            };
+            let abs = app.vault_path_of(&rel);
+            let exists = abs.exists();
+            let content = if exists { std::fs::read_to_string(&abs)? } else { String::new() };
+            Ok(serde_json::json!({"id": id, "path": rel, "exists": exists, "content": content}))
         }
 
         Request::Dispatch(d) => {
@@ -292,12 +338,14 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             // Identity: an agent supplies run_id; the daemon binds it to that
             // OPEN run's node. It cannot name a node or another run. A human
             // CLI (no run_id) may name the node directly.
-            let store = app.store.lock().unwrap();
             let (node_id, author) = match c.run_id {
                 Some(run) => {
-                    let node = store
-                        .open_run_node(run)?
-                        .ok_or_else(|| crate::RoadError::Other("no open run for this agent".into()))?;
+                    let node = {
+                        let store = app.store.lock().unwrap();
+                        store
+                            .open_run_node(run)?
+                            .ok_or_else(|| crate::RoadError::Other("no open run for this agent".into()))?
+                    };
                     (node, format!("agent:{run}"))
                 }
                 None => {
@@ -311,7 +359,19 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     (node, "user".to_string())
                 }
             };
-            let id = store.add_comment(&node_id, c.run_id, &author, &c.body)?;
+            // Comments FK to nodes; make sure the node row exists by refreshing
+            // the snapshot from the file (idempotent) before inserting. This
+            // lets a human comment even before any TUI/tree view has run.
+            {
+                let loaded = crate::reconcile::load(&app.cfg.path)?;
+                app.store.lock().unwrap().reconcile_tree(&loaded.tree)?;
+                if loaded.tree.find(&node_id).is_none() {
+                    return Err(crate::RoadError::NotFound(format!(
+                        "node {node_id} is not in the roadmap; cannot comment"
+                    )));
+                }
+            }
+            let id = app.store.lock().unwrap().add_comment(&node_id, c.run_id, &author, &c.body)?;
             Ok(serde_json::json!({"comment_id": id}))
         }
 
