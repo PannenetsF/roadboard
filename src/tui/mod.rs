@@ -125,16 +125,15 @@ struct CommentView {
     created_at: String,
 }
 
-const LEGEND: &str =
-    "j/k move · h/l fold · Space > / ! ? x - state · e detail · c comments · Enter run · r refresh · q back/quit";
-
 pub fn run(paths: &Paths) -> RoadResult<()> {
     let mut client = Client::connect(&paths.socket())?;
     let mut ui = Ui {
         rows: Vec::new(),
         cursor: 0,
         collapsed: HashSet::new(),
-        status: LEGEND.to_string(),
+        // The static keymap lives in the persistent legend row; this status row
+        // is ONLY for one-shot feedback and is empty when idle.
+        status: String::new(),
         path: String::new(),
         view: View::Tree,
         scroll: 0,
@@ -188,7 +187,7 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
                     ui.view = View::Tree;
-                    ui.status = LEGEND.into();
+                    ui.status.clear();
                 }
                 KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
                 KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
@@ -236,7 +235,7 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
 
 fn begin_compose(ui: &mut Ui) {
     ui.composing = Some(String::new());
-    ui.status = "type comment · Enter saves · Esc cancels".into();
+    ui.status.clear();
 }
 
 fn selected_row(ui: &Ui) -> Option<&Row> {
@@ -341,7 +340,7 @@ fn load_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
             if let Some(p) = v["path"].as_str() {
                 ui.detail.path = p.to_string();
             }
-            ui.status = format!("detail {} · j/k scroll · r reload · q back", ui.detail.id);
+            ui.status = format!("detail {}", ui.detail.id);
         }
         Err(e) => ui.status = format!("error: {e}"),
     }
@@ -367,7 +366,7 @@ fn load_comments(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         Ok(v) => {
             ui.comments = serde_json::from_value(v).unwrap_or_default();
             let n = ui.comments.len();
-            ui.status = format!("{id}: {n} comment(s) · c add · j/k scroll · r reload · q back");
+            ui.status = format!("{id}: {n} comment(s)");
         }
         Err(e) => ui.status = format!("error: {e}"),
     }
@@ -524,10 +523,14 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     f.render_widget(status, chunks[status_idx]);
 
     // Persistent key legend (dim), so users always see what state keys do.
-    let legend_text = match ui.view {
-        View::Tree => "Space=open  >=ready  /=started  !=blocked  ?=review  x=done  -=cancel   |  e detail · c comments · Enter run · q quit".to_string(),
-        View::Detail => "j/k scroll · r reload · q back to tree".to_string(),
-        View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
+    let legend_text = if ui.composing.is_some() {
+        "Enter save comment · Esc cancel".to_string()
+    } else {
+        match ui.view {
+            View::Tree => "Space=open  >=ready  /=started  !=blocked  ?=review  x=done  -=cancel   |  e detail · c comments · Enter run · q quit".to_string(),
+            View::Detail => "j/k scroll · r reload · q back".to_string(),
+            View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
+        }
     };
     let legend = Paragraph::new(Line::from(Span::styled(legend_text, Style::default().fg(Color::DarkGray))));
     f.render_widget(legend, chunks[1]);
