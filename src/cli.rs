@@ -77,6 +77,13 @@ pub enum Cmd {
     Where { id: String },
     /// Bind a node's dispatch cwd (writes it into its detail frontmatter).
     Bind { id: String, cwd: String },
+    /// Create a new task next to (--sibling, default) or under (--child) a node.
+    Add {
+        id: String,
+        text: String,
+        #[arg(long)]
+        child: bool,
+    },
     /// List comments for a node (JSON).
     Comments { id: String },
     /// Print the agent skill (SKILL.md body).
@@ -211,6 +218,11 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
         Cmd::Bind { id, cwd } => with_daemon(&paths, |c| {
             let v = c.call(&Request::BindCwd { id, cwd })?;
             println!("bound: {v}");
+            Ok(())
+        }),
+        Cmd::Add { id, text, child } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::AddTask { target_id: id, text, as_child: child })?;
+            println!("added: {v}");
             Ok(())
         }),
         Cmd::Comments { id } => with_daemon(&paths, |c| {

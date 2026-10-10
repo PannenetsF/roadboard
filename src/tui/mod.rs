@@ -112,6 +112,8 @@ struct Ui {
     comments: Vec<CommentView>,
     /// When Some, the user is typing a comment; keystrokes append here.
     composing: Option<String>,
+    /// When Some, the user is typing a new task title; the bool = as_child.
+    adding: Option<(String, bool)>,
     /// Pre-dispatch confirmation state.
     confirm: ConfirmView,
 }
@@ -167,6 +169,7 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         detail: DetailView::default(),
         comments: Vec::new(),
         composing: None,
+        adding: None,
         confirm: ConfirmView::default(),
     };
     refresh(&mut client, &mut ui)?;
@@ -240,6 +243,34 @@ fn handle_key(
     if key.kind != KeyEventKind::Press {
         return Ok(());
     }
+
+        // New-task title composition: Enter creates, Esc cancels.
+        if let Some((buf, as_child)) = ui.adding.clone() {
+            let mut buf = buf;
+            match key.code {
+                KeyCode::Esc => {
+                    ui.adding = None;
+                    ui.status = "add task cancelled".into();
+                }
+                KeyCode::Enter => {
+                    let title = buf.trim().to_string();
+                    ui.adding = None;
+                    if !title.is_empty() {
+                        submit_add_task(client, ui, title, as_child)?;
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    ui.adding = Some((buf, as_child));
+                }
+                KeyCode::Char(c) => {
+                    buf.push(c);
+                    ui.adding = Some((buf, as_child));
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
 
         // Comment composition captures text keys; Enter/Esc close it.
         if let Some(buf) = ui.composing.as_mut() {
@@ -347,6 +378,8 @@ fn handle_key(
             }
             KeyCode::Char('e') => open_detail(client, ui)?,
             KeyCode::Char('c') => show_comments(client, ui)?,
+            KeyCode::Char('a') => start_add(ui, false),
+            KeyCode::Char('A') => start_add(ui, true),
             KeyCode::Char('?') => {
                 ui.view = View::Help;
                 ui.scroll = 0;
@@ -366,6 +399,41 @@ fn handle_key(
 fn begin_compose(ui: &mut Ui) {
     ui.composing = Some(String::new());
     ui.status.clear();
+}
+
+/// Begin adding a task relative to the selected row. Sibling tasks can be added
+/// under a chain/group too; a child requires a node with an id (any node — ids
+/// are minted on first state action, so prompt to mark first when missing).
+fn start_add(ui: &mut Ui, as_child: bool) {
+    let Some(row) = selected_row(ui).cloned() else { return };
+    if as_child && row.id.is_none() {
+        ui.status = "select a node with an id (or press a state key first) to add a child".into();
+        return;
+    }
+    ui.adding = Some((String::new(), as_child));
+    ui.status = if as_child {
+        "new child task — type title, Enter to add, Esc cancel".into()
+    } else {
+        "new task — type title, Enter to add, Esc cancel".into()
+    };
+}
+
+fn submit_add_task(client: &mut Client, ui: &mut Ui, title: String, as_child: bool) -> RoadResult<()> {
+    // Sibling under a chain/group with no id: not supported yet (groups are
+    // usually id-less); require an id-bearing target for both forms.
+    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
+    let Some(target_id) = row.id.clone() else {
+        ui.status = "target has no id; press a state key first, then add".into();
+        return Ok(());
+    };
+    match client.call(&Request::AddTask { target_id, text: title.clone(), as_child }) {
+        Ok(v) => {
+            ui.status = format!("added {} ({} child)", v["id"].as_str().unwrap_or("?"), if as_child { "as" } else { "sibling, not" });
+            refresh(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
 }
 
 fn selected_row(ui: &Ui) -> Option<&Row> {
@@ -624,7 +692,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     let area = f.area();
     // Body + persistent legend + one-line status (+ composition line).
     let mut constraints = vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)];
-    if ui.composing.is_some() {
+    if ui.composing.is_some() || ui.adding.is_some() {
         constraints.insert(2, Constraint::Length(1));
     }
     let chunks = ratatui::layout::Layout::default()
@@ -777,6 +845,8 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 ("?", "this help", false),
                 ("", "", false),
                 ("TASK ACTIONS", "", false),
+                ("a", "add a new sibling task after the selected node", false),
+                ("A", "add a new first child task under the selected node", false),
                 ("e", "open/create the task detail note (in Obsidian / detail view)", false),
                 ("c", "comments view; press c there to add a comment", false),
                 ("Enter", "dispatch gate — bind a herdr workspace, then confirm", true),
@@ -813,16 +883,29 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         .scroll(scroll);
     f.render_widget(body, chunks[0]);
 
-    // Status sits above the legend when composing, else directly above legend.
-    let (status_idx, compose_idx) = if ui.composing.is_some() { (3, Some(2)) } else { (2, None) };
+    // Status sits above the legend; a composing/adding input gets its own row.
+    let mut extra_idx: Option<usize> = None;
+    if ui.composing.is_some() || ui.adding.is_some() {
+        extra_idx = Some(2);
+    }
+    let status_idx = 2 + extra_idx.map_or(0, |_| 1);
 
-    if let Some(idx) = compose_idx {
-        let typed = ui.composing.clone().unwrap_or_default();
-        let line = Line::from(vec![
-            Span::styled(" comment: ", Style::default().fg(Color::Black).bg(Color::Green)),
-            Span::raw(typed),
-            Span::styled("▏", Style::default().fg(Color::Green)),
-        ]);
+    if let Some(idx) = extra_idx {
+        let line = if let Some((typed, child)) = &ui.adding {
+            Line::from(vec![
+                Span::styled(if *child { " new child: " } else { " new task: " },
+                    Style::default().fg(Color::Black).bg(Color::Yellow)),
+                Span::raw(typed.clone()),
+                Span::styled("▏", Style::default().fg(Color::Yellow)),
+            ])
+        } else {
+            let typed = ui.composing.clone().unwrap_or_default();
+            Line::from(vec![
+                Span::styled(" comment: ", Style::default().fg(Color::Black).bg(Color::Green)),
+                Span::raw(typed),
+                Span::styled("▏", Style::default().fg(Color::Green)),
+            ])
+        };
         f.render_widget(Paragraph::new(line), chunks[idx]);
     }
 
@@ -832,9 +915,11 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     // Persistent key legend (dim), so users always see what state keys do.
     let legend_text = if ui.composing.is_some() {
         "Enter save comment · Esc cancel".to_string()
+    } else if ui.adding.is_some() {
+        "Enter add task · Esc cancel".to_string()
     } else {
         match ui.view {
-            View::Tree => "Space > / ! v x - =state  e detail  c comments  Enter dispatch/bind  ? help  q quit".to_string(),
+            View::Tree => "Space > / ! v x - =state  a task  A child  e detail  c comments  Enter run  ? help  q quit".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
             View::Confirm => "y dispatch · b/Enter bind selected · j/k choose · e edit note · r reload · q cancel".to_string(),

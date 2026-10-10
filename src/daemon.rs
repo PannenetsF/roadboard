@@ -196,6 +196,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::GetDetail { .. } => 11,
         Request::ResolveBinding { .. } => 12,
         Request::BindCwd { .. } => 13,
+        Request::AddTask { .. } => 14,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -418,6 +419,28 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 &cwd.to_string_lossy(),
             )?;
             Ok(serde_json::json!({"id": id, "cwd": cwd.to_string_lossy()}))
+        }
+
+        Request::AddTask { target_id, text, as_child } => {
+            if !crate::parser::is_valid_id(target_id) {
+                return Err(crate::RoadError::Other(format!("invalid target id {target_id}")));
+            }
+            if text.trim().is_empty() {
+                return Err(crate::RoadError::Other("task text is empty".into()));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let store = app.store.lock().unwrap();
+            let id = crate::reconcile::create_task(
+                &app.gateway,
+                &store,
+                &loaded,
+                &app.cfg.path,
+                target_id,
+                text.trim(),
+                *as_child,
+            )?;
+            drop(store);
+            Ok(serde_json::json!({"id": id, "as_child": as_child}))
         }
 
         Request::Dispatch(d) => {

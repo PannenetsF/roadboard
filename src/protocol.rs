@@ -49,6 +49,10 @@ pub enum Request {
     ResolveBinding { id: String },
     /// Bind a node's dispatch cwd by writing it into its detail frontmatter.
     BindCwd { id: String, cwd: String },
+    /// Create a new task (line + inline id + detail note). `as_child` inserts it
+    /// as the first child of the target; otherwise as the next sibling right
+    /// after the target's subtree. The target may be any node id.
+    AddTask { target_id: String, text: String, as_child: bool },
     /// Phase B: dispatch a node into a real herdr agent pane.
     Dispatch(DispatchReq),
     /// Append a comment (agent or user).

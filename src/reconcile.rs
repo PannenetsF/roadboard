@@ -109,3 +109,101 @@ fn find_by_line(nodes: &[crate::model::Node], line: usize) -> Option<&crate::mod
     }
     None
 }
+
+/// The first source line strictly after a node's entire subtree (its own line
+/// and all descendants), computed from the raw line slice. `indent` is the
+/// node's own indent string. Subtree ends just before the next line whose
+/// indent is <= the node's and that is a bullet/heading (not fence/prose).
+fn subtree_end_line(raw: &[String], node: &crate::model::Node) -> usize {    let depth = node.indent.chars().count();
+    let mut i = node.line + 1;
+    while i < raw.len() {
+        let l = raw[i].as_str();
+        let trimmed = l.trim_start();
+        if trimmed.starts_with("## ") {
+            break;
+        }
+        if trimmed.starts_with("- ") {
+            let d = l.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            if d <= depth {
+                break;
+            }
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Create a new task relative to `target_id`.
+///
+/// - `as_child=true`: first child (one indent deeper), inserted right after
+///   the target bullet line;
+/// - `as_child=false`: next sibling, inserted just after the target's whole
+///   subtree.
+///
+/// Mints a fresh inline id, writes the bullet line, and creates its detail
+/// note. Returns the new id.
+pub fn create_task(
+    gateway: &crate::obsidian::Gateway,
+    store: &Store,
+    loaded: &Loaded,
+    roadmap_path: &std::path::Path,
+    target_id: &str,
+    text: &str,
+    as_child: bool,
+) -> RoadResult<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(crate::RoadError::Other("cannot create an empty task".into()));
+    }
+    let raw: Vec<String> = std::fs::read_to_string(roadmap_path)?
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+
+    let target = loaded
+        .tree
+        .find(target_id)
+        .ok_or_else(|| crate::RoadError::NotFound(format!("node {target_id}")))?
+        .node
+        .clone();
+
+    // Mint id.
+    let mut max_file = 0u64;
+    for r in loaded.tree.walk() {
+        if let Some(id) = &r.node.id {
+            max_file = max_file.max(id.num().unwrap_or(0));
+        }
+    }
+    let next = max_file.max(store.max_node_num()?) + 1;
+    let id = format!("r{next}");
+
+    let (insert_line, indent) = if as_child {
+        // One level deeper than the target; if it already has children, the new
+        // node becomes the FIRST child (before existing ones).
+        let deeper = format!("\t{}", target.indent);
+        (target.line + 1, deeper)
+    } else {
+        // After the target's whole subtree, same indent.
+        (subtree_end_line(&raw, &target), target.indent.clone())
+    };
+
+    let bullet = format!("- [ ] {}  [[{}]]", text, id);
+
+    // Detail note first (so the inline link resolves once the line lands).
+    let rel = crate::details::ensure(gateway, roadmap_path, &id, text)?;
+    gateway.apply(&[crate::obsidian::Edit::InsertLine {
+        line: insert_line,
+        text: bullet,
+        indent,
+    }])?;
+
+    // Confirm the new node parses with its id.
+    let after = load(roadmap_path)?;
+    let parsed_ok = after.tree.find(&id).map(|r| r.node.text == text).unwrap_or(false);
+    if !parsed_ok {
+        return Err(crate::RoadError::Stale(format!(
+            "new task {id} did not land as intended; refresh and retry (detail at {rel})"
+        )));
+    }
+    Ok(id)
+}
