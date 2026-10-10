@@ -261,3 +261,80 @@ pub fn ensure_all_ids(
     store.reconcile_tree(&after.tree)?;
     Ok(assigned.into_iter().map(|(_, id)| id).collect())
 }
+
+/// Rename a node's visible text; bracket mark and trailing inline id preserved.
+pub fn rename_task(
+    gateway: &crate::obsidian::Gateway,
+    loaded: &Loaded,
+    roadmap_path: &std::path::Path,
+    id: &str,
+    text: &str,
+) -> RoadResult<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(crate::RoadError::Other("new text is empty".into()));
+    }
+    let node = loaded
+        .tree
+        .find(id)
+        .ok_or_else(|| crate::RoadError::NotFound(format!("node {id}")))?
+        .node
+        .clone();
+    gateway.apply(&[crate::obsidian::Edit::ReplaceText { line: node.line, text: text.to_string() }])?;
+    let after = load(roadmap_path)?;
+    let ok = after.tree.find(id).map(|r| r.node.text == text).unwrap_or(false);
+    if !ok {
+        return Err(crate::RoadError::Stale("rename did not land; refresh and retry".into()));
+    }
+    Ok(())
+}
+
+/// Soft-delete: set the mark to cancelled ('-'); structure preserved.
+pub fn soft_delete(
+    gateway: &crate::obsidian::Gateway,
+    loaded: &Loaded,
+    id: &str,
+) -> RoadResult<()> {
+    let r = loaded
+        .tree
+        .find(id)
+        .ok_or_else(|| crate::RoadError::NotFound(format!("node {id}")))?;
+    let cur = r.node.mark.as_ref().map(crate::model::Mark::as_char).unwrap_or(' ');
+    gateway.apply(&[crate::obsidian::Edit::SetMark {
+        anchor: id.to_string(),
+        expected: Some(cur),
+        mark: '-',
+    }])?;
+    Ok(())
+}
+
+/// Hard-delete: remove the node's bullet line and all descendant lines.
+/// Refuses when the node has an open run in the ledger.
+pub fn hard_delete(
+    gateway: &crate::obsidian::Gateway,
+    store: &Store,
+    loaded: &Loaded,
+    roadmap_path: &std::path::Path,
+    id: &str,
+) -> RoadResult<usize> {
+    if store.open_run(id)?.is_some() {
+        return Err(crate::RoadError::Dispatch(
+            "node has an open run; wait for it to finish before hard delete".into(),
+        ));
+    }
+    let node = loaded
+        .tree
+        .find(id)
+        .ok_or_else(|| crate::RoadError::NotFound(format!("node {id}")))?
+        .node
+        .clone();
+    let raw: Vec<String> = std::fs::read_to_string(roadmap_path)?
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    let end = subtree_end_line(&raw, &node);
+    let targets: Vec<usize> = (node.line..end).collect();
+    let n = targets.len();
+    gateway.apply(&[crate::obsidian::Edit::RemoveLines { lines: targets }])?;
+    Ok(n)
+}

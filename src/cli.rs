@@ -84,6 +84,14 @@ pub enum Cmd {
         #[arg(long)]
         child: bool,
     },
+    /// Rename a task's visible text (id/detail preserved).
+    Rename { id: String, text: String },
+    /// Delete a task: soft (mark [-] cancelled, default) or --hard (remove subtree).
+    Delete {
+        id: String,
+        #[arg(long)]
+        hard: bool,
+    },
     /// List comments for a node (JSON).
     Comments { id: String },
     /// Print the agent skill (SKILL.md body).
@@ -223,6 +231,16 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
         Cmd::Add { id, text, child } => with_daemon(&paths, |c| {
             let v = c.call(&Request::AddTask { target_id: id, text, as_child: child })?;
             println!("added: {v}");
+            Ok(())
+        }),
+        Cmd::Rename { id, text } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::RenameTask { id, text })?;
+            println!("renamed: {v}");
+            Ok(())
+        }),
+        Cmd::Delete { id, hard } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::DeleteTask { id, hard })?;
+            println!("deleted: {v}");
             Ok(())
         }),
         Cmd::Comments { id } => with_daemon(&paths, |c| {

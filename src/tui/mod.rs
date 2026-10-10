@@ -114,6 +114,10 @@ struct Ui {
     composing: Option<String>,
     /// When Some, the user is typing a new task title; the bool = as_child.
     adding: Option<(String, bool)>,
+    /// When Some, the user is renaming a node: (id, current text buffer).
+    renaming: Option<(String, String)>,
+    /// When Some, hard-delete confirmation pending for this node id.
+    delete_confirm: Option<String>,
     /// Cold-start prompt: when Some(n), offer to assign ids to n id-less tasks.
     id_prompt: Option<usize>,
     /// Pre-dispatch confirmation state.
@@ -172,6 +176,8 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         comments: Vec::new(),
         composing: None,
         adding: None,
+        renaming: None,
+        delete_confirm: None,
         id_prompt: None,
         confirm: ConfirmView::default(),
     };
@@ -255,6 +261,7 @@ fn loop_main(
         if changed
             && ui.composing.is_none()
             && ui.adding.is_none()
+            && ui.renaming.is_none()
             && matches!(ui.view, View::Tree)
         {
             let saved_cursor = ui.cursor;
@@ -331,6 +338,65 @@ fn handle_key(
                     ui.adding = Some((buf, as_child));
                 }
                 _ => {}
+            }
+            return Ok(false);
+        }
+
+        // Rename composition: Enter saves (RenameTask), Esc cancels.
+        if let Some((rid, buf)) = ui.renaming.clone() {
+            let mut buf = buf;
+            match key.code {
+                KeyCode::Esc => {
+                    ui.renaming = None;
+                    ui.status = "rename cancelled".into();
+                }
+                KeyCode::Enter => {
+                    let new_text = buf.trim().to_string();
+                    ui.renaming = None;
+                    if !new_text.is_empty() {
+                        match client.call(&Request::RenameTask { id: rid, text: new_text }) {
+                            Ok(_) => {
+                                ui.status = "renamed".into();
+                                refresh(client, ui)?;
+                            }
+                            Err(e) => ui.status = format!("error: {e}"),
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    ui.renaming = Some((rid, buf));
+                }
+                KeyCode::Char(c) => {
+                    buf.push(c);
+                    ui.renaming = Some((rid, buf));
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+
+        // Hard-delete confirmation: y/Y confirms, anything else cancels.
+        if let Some(did) = ui.delete_confirm.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    ui.delete_confirm = None;
+                    match client.call(&Request::DeleteTask { id: did.clone(), hard: true }) {
+                        Ok(v) => {
+                            ui.status = format!(
+                                "hard-deleted {} ({} lines)",
+                                did,
+                                v["removed_lines"].as_u64().unwrap_or(0)
+                            );
+                            refresh(client, ui)?;
+                        }
+                        Err(e) => ui.status = format!("error: {e}"),
+                    }
+                }
+                _ => {
+                    ui.delete_confirm = None;
+                    ui.status = "hard delete cancelled".into();
+                }
             }
             return Ok(false);
         }
@@ -440,6 +506,9 @@ fn handle_key(
                 refresh(client, ui)?;
             }
             KeyCode::Char('e') => open_detail(client, ui)?,
+            KeyCode::Char('E') => start_rename(ui),
+            KeyCode::Char('d') => soft_delete_selected(client, ui)?,
+            KeyCode::Char('D') => start_hard_delete(ui),
             KeyCode::Char('c') => show_comments(client, ui)?,
             KeyCode::Char('a') => start_add(ui, false),
             KeyCode::Char('A') => start_add(ui, true),
@@ -479,6 +548,46 @@ fn start_add(ui: &mut Ui, as_child: bool) {
     } else {
         "new task — type title, Enter to add, Esc cancel".into()
     };
+}
+
+/// Begin renaming the selected node: input pre-filled with its current text.
+fn start_rename(ui: &mut Ui) {
+    let Some(row) = selected_row(ui).cloned() else { return };
+    let Some(id) = row.id.clone() else {
+        ui.status = "no id; press a state key first, then rename".into();
+        return;
+    };
+    let text = row.text.clone();
+    ui.renaming = Some((id, text));
+    ui.status = "rename — edit text, Enter save, Esc cancel".into();
+}
+
+/// Soft delete: mark the node [-] cancelled (recoverable).
+fn soft_delete_selected(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
+    let Some(id) = row.id.clone() else {
+        ui.status = "no id; press a state key first, then delete".into();
+        return Ok(());
+    };
+    match client.call(&Request::DeleteTask { id: id.clone(), hard: false }) {
+        Ok(_) => {
+            ui.status = format!("cancelled {id} (press x/- again or edit to restore)");
+            refresh(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+/// Ask for y confirmation before a hard (subtree-removing) delete.
+fn start_hard_delete(ui: &mut Ui) {
+    let Some(row) = selected_row(ui).cloned() else { return };
+    let Some(id) = row.id.clone() else {
+        ui.status = "no id; press a state key first, then delete".into();
+        return;
+    };
+    ui.delete_confirm = Some(id.clone());
+    ui.status = format!("HARD delete {id} and its children? press y to confirm, any other key cancels");
 }
 
 fn submit_add_task(client: &mut Client, ui: &mut Ui, title: String, as_child: bool) -> RoadResult<()> {
@@ -755,7 +864,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     let area = f.area();
     // Body + persistent legend + one-line status (+ composition line).
     let mut constraints = vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)];
-    if ui.composing.is_some() || ui.adding.is_some() {
+    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() {
         constraints.insert(2, Constraint::Length(1));
     }
     let chunks = ratatui::layout::Layout::default()
@@ -910,6 +1019,9 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 ("TASK ACTIONS", "", false),
                 ("a", "add a new sibling task after the selected node", false),
                 ("A", "add a new first child task under the selected node", false),
+                ("E", "rename the task text (inline id preserved)", false),
+                ("d", "soft-delete: mark [-] cancelled (recoverable)", false),
+                ("D", "hard-delete: remove node + children (asks y; blocked if running)", true),
                 ("e", "open/create the task detail note (in Obsidian / detail view)", false),
                 ("c", "comments view; press c there to add a comment", false),
                 ("Enter", "dispatch gate — bind a herdr workspace, then confirm", true),
@@ -948,7 +1060,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
 
     // Status sits above the legend; a composing/adding input gets its own row.
     let mut extra_idx: Option<usize> = None;
-    if ui.composing.is_some() || ui.adding.is_some() {
+    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() {
         extra_idx = Some(2);
     }
     let status_idx = 2 + extra_idx.map_or(0, |_| 1);
@@ -960,6 +1072,12 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                     Style::default().fg(Color::Black).bg(Color::Yellow)),
                 Span::raw(typed.clone()),
                 Span::styled("▏", Style::default().fg(Color::Yellow)),
+            ])
+        } else if let Some((_, typed)) = &ui.renaming {
+            Line::from(vec![
+                Span::styled(" rename: ", Style::default().fg(Color::Black).bg(Color::Magenta)),
+                Span::raw(typed.clone()),
+                Span::styled("▏", Style::default().fg(Color::Magenta)),
             ])
         } else {
             let typed = ui.composing.clone().unwrap_or_default();
@@ -982,7 +1100,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         "Enter add task · Esc cancel".to_string()
     } else {
         match ui.view {
-            View::Tree => "Space > / ! v x - =state  a task  A child  e detail  c comments  Enter run  ? help  q quit".to_string(),
+            View::Tree => "state:Space > / ! v x - | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
             View::Confirm => "y dispatch · b/Enter bind selected · j/k choose · e edit note · r reload · q cancel".to_string(),

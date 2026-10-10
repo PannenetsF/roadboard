@@ -74,6 +74,21 @@
           const i = op.line;
           if (i < 0 || i > lines.length) throw { name: "stale", message: "insert out of range " + i };
           lines.splice(i, 0, (op.indent || "") + op.text);
+        } else if (op.kind === "replace_text") {
+          const i = op.line;
+          const m = lines[i] && lines[i].match(BULLET);
+          if (!m) throw { name: "stale", message: "replace_text target moved at line " + i };
+          // m[1] = indent+"- [", m[2]=mark, m[3]="] <body incl inline id>"
+          // Preserve a trailing inline id wikilink if present.
+          const idm = m[3].match(/^(.*?)(\s*\[\[r\d+(?:\|[^\]]*)?\]\]\s*)$/s);
+          const tail = idm ? idm[2].replace(/\s+$/,"") : "";
+          lines[i] = m[1] + m[2] + "] " + op.text + (tail ? "  " + tail : "");
+        } else if (op.kind === "remove_lines") {
+          const want = (op.lines||[]).slice().sort((a,b)=>b-a);
+          for (const i of want) {
+            if (i < 0 || i >= lines.length) throw { name: "stale", message: "remove out of range " + i };
+            lines.splice(i, 1);
+          }
         } else if (op.kind === "add_anchor") {
           const i = op.line;
           const m = lines[i] && lines[i].match(/^(\s*)(- \[.\] .*?)\s*$/);
@@ -126,7 +141,8 @@
       const ed = view.editor;
       const before = Array.from({ length: ed.lineCount }, (_, i) => ed.getLine(i));
       // Build a delta: map of line index -> new full line, plus anchor inserts.
-      const inserts = []; // {after, text} applied descending so indices stay valid
+      const inserts = []; // {fromLine, text}
+      const removes = []; // {from,to} whole-line deletions
       const replace = new Map();
       const probe = before.slice();
       // Run the pure transform on a copy purely to validate CAS (throws → caught).
@@ -146,12 +162,21 @@
             throw { name: "stale", message: "id already attached" };
           replace.set(ln, before[ln].replace(/\s+$/, "") + "  [[" + op.id + "]]");
         } else if (op.kind === "insert_line") {
-          inserts.push({ at: op.line, text: (op.indent || "") + op.text });
-        } else if (op.kind === "add_anchor") {
-          const m = before[op.line].match(/^(\s*)(- \[.\] .*?)\s*$/);
-        } else if (op.kind === "insert_line") {
           // Insert a new line BEFORE original line op.line (0-based).
           inserts.push({ fromLine: op.line, text: (op.indent || "") + op.text + "\n" });
+        } else if (op.kind === "replace_text") {
+          const ln = op.line;
+          const m = before[ln] && before[ln].match(BULLET);
+          if (!m) throw { name: "stale", message: "replace_text target moved" };
+          const idm = m[3].match(/^(.*?)(\s*\[\[r\d+(?:\|[^\]]*)?\]\]\s*)$/s);
+          const tail = idm ? idm[2].replace(/\s+$/, "") : "";
+          replace.set(ln, m[1] + m[2] + "] " + op.text + (tail ? "  " + tail : ""));
+        } else if (op.kind === "remove_lines") {
+          for (const ln of (op.lines || [])) {
+            const toLine = (ln + 1 < before.length) ? ln + 1 : ln;
+            const toCh = (ln + 1 < before.length) ? 0 : (before[ln] ? before[ln].length : 0);
+            removes.push({ from: { line: ln, ch: 0 }, to: { line: toLine, ch: toCh } });
+          }
         } else if (op.kind === "add_anchor") {
           const m = before[op.line].match(/^(\s*)(- \[.\] .*?)\s*$/);
           // Legacy standalone anchor: insert after original line op.line.
@@ -171,6 +196,7 @@
             to: { line: it.fromLine, ch: 0 },
             text: it.text,
           })),
+          ...removes,
         ],
       });
       return { ok: true, via: "editor" };

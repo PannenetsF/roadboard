@@ -26,6 +26,12 @@ pub enum Edit {
     /// Insert a brand-new checkbox line (with its inline id) at source line
     /// `line` (0-based), e.g. "- [ ] text  [[rN]]". Batch in DESCENDING order.
     InsertLine { line: usize, text: String, indent: String },
+    /// Replace the visible body text of the checkbox on source `line`,
+    /// preserving indent, bracket mark, and trailing inline id wikilink.
+    ReplaceText { line: usize, text: String },
+    /// Remove whole source lines (inclusive, any content). Batch in
+    /// DESCENDING order; the caller computes the exact subtree range.
+    RemoveLines { lines: Vec<usize> },
     /// Legacy: insert a standalone `^anchor` line (still parsed for old files).
     AddAnchor { line: usize, anchor: String },
 }
@@ -288,6 +294,28 @@ impl Gateway {
                     }
                     lines.insert(*line, format!("{indent}{text}"));
                 }
+                Edit::ReplaceText { line, text } => {
+                    if *line >= lines.len() || !bullet_caps(&lines[*line]) {
+                        return Err(RoadError::Stale("replace_text target moved".into()));
+                    }
+                    if text.trim().is_empty() {
+                        return Err(RoadError::Gateway("replacement text is empty".into()));
+                    }
+                    lines[*line] = replace_body_text(&lines[*line], text);
+                }
+                Edit::RemoveLines { lines: targets } => {
+                    for &i in targets {
+                        if i >= lines.len() {
+                            return Err(RoadError::Stale("remove out of range".into()));
+                        }
+                    }
+                    let mut sorted = targets.clone();
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    for i in sorted.iter().rev() {
+                        lines.remove(*i);
+                    }
+                }
                 Edit::AddAnchor { line, anchor } => {
                     if !crate::parser::is_valid_id(anchor) {
                         return Err(RoadError::Gateway(format!("invalid anchor {anchor:?}")));
@@ -338,6 +366,18 @@ fn validate_edits(edits: &[Edit]) -> RoadResult<()> {
             Edit::InsertLine { text, .. } => {
                 if text.is_empty() || text.len() > 4096 {
                     return Err(RoadError::Gateway("insert line empty/too long".into()));
+                }
+                continue;
+            }
+            Edit::ReplaceText { text, .. } => {
+                if text.trim().is_empty() || text.len() > 4096 {
+                    return Err(RoadError::Gateway("replacement text empty/too long".into()));
+                }
+                continue;
+            }
+            Edit::RemoveLines { lines } => {
+                if lines.is_empty() {
+                    return Err(RoadError::Gateway("remove_lines empty".into()));
                 }
                 continue;
             }
@@ -402,6 +442,28 @@ fn bullet_caps(line: &str) -> bool {
     static BULLET: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^(\s*- \[)(.)(\] .*)$").unwrap());
     BULLET.is_match(line)
+}
+
+/// Replace the visible body of a checkbox line with `new_text`, keeping the
+/// indent/mark and any trailing inline id wikilink.
+fn replace_body_text(line: &str, new_text: &str) -> String {
+    use std::sync::LazyLock;
+    static BULLET: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^(\s*- \[)(.)(\] .*)$").unwrap());
+    static ID_TAIL: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\s*(\[\[r\d+(?:\|[^]]*)?\]])\s*$").unwrap());
+    let Some(c) = BULLET.captures(line) else { return line.to_string() };
+    let body = &c[3]; // starts with "] "
+    let id_tail = ID_TAIL
+        .captures(body)
+        .map(|cc| cc.get(1).map(|g| g.as_str().to_string()).unwrap_or_default())
+        .filter(|s| !s.is_empty());
+    let mut out = format!("{}{}] {}", &c[1], &c[2], new_text.trim());
+    if let Some(t) = id_tail {
+        out.push_str("  ");
+        out.push_str(&t);
+    }
+    out
 }
 
 /// Whether the line already carries the inline `[[id]]` wikilink.

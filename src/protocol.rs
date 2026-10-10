@@ -55,6 +55,11 @@ pub enum Request {
     AddTask { target_id: String, text: String, as_child: bool },
     /// Assign inline ids (+ detail notes) to every id-less task at once.
     EnsureAllIds,
+    /// Rename a node's visible text (inline id preserved).
+    RenameTask { id: String, text: String },
+    /// Soft (mark [-] cancelled, default) or hard (remove the subtree lines)
+    /// delete of a node.
+    DeleteTask { id: String, hard: bool },
     /// Phase B: dispatch a node into a real herdr agent pane.
     Dispatch(DispatchReq),
     /// Append a comment (agent or user).

@@ -198,6 +198,8 @@ fn frame_id(req: &Request) -> u64 {
         Request::BindCwd { .. } => 13,
         Request::AddTask { .. } => 14,
         Request::EnsureAllIds => 15,
+        Request::RenameTask { .. } => 16,
+        Request::DeleteTask { .. } => 17,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -460,6 +462,39 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             drop(store);
             let n = minted.len();
             Ok(serde_json::json!({"minted": minted, "count": n}))
+        }
+
+        Request::RenameTask { id, text } => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid id {id}")));
+            }
+            if text.trim().is_empty() {
+                return Err(crate::RoadError::Other("new text is empty".into()));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            crate::reconcile::rename_task(&app.gateway, &loaded, &app.cfg.path, id, text.trim())?;
+            Ok(serde_json::json!({"id": id, "renamed": text.trim()}))
+        }
+
+        Request::DeleteTask { id, hard } => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid id {id}")));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            if *hard {
+                let store = app.store.lock().unwrap();
+                let removed = crate::reconcile::hard_delete(
+                    &app.gateway,
+                    &store,
+                    &loaded,
+                    &app.cfg.path,
+                    id,
+                )?;
+                Ok(serde_json::json!({"id": id, "hard": true, "removed_lines": removed}))
+            } else {
+                crate::reconcile::soft_delete(&app.gateway, &loaded, id)?;
+                Ok(serde_json::json!({"id": id, "hard": false, "mark": "-"}))
+            }
         }
 
         Request::Dispatch(d) => {
