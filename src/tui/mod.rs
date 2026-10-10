@@ -95,6 +95,8 @@ enum View {
     Comments,
     /// Pre-dispatch confirmation / binding gate.
     Confirm,
+    /// Key/concept help.
+    Help,
 }
 
 struct Ui {
@@ -245,6 +247,11 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
             continue;
         }
 
+        // Help: any key returns to the tree.
+        if ui.view == View::Help {
+            ui.view = View::Tree;
+            continue;
+        }
         // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
         if ui.view != View::Tree {
             match key.code {
@@ -257,7 +264,7 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
                 KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
                     View::Detail => load_detail(client, ui)?,
                     View::Comments => load_comments(client, ui)?,
-                    View::Confirm | View::Tree => {}
+                    View::Confirm | View::Help | View::Tree => {}
                 },
                 KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
                 _ => {}
@@ -285,6 +292,10 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
             }
             KeyCode::Char('e') => open_detail(client, ui)?,
             KeyCode::Char('c') => show_comments(client, ui)?,
+            KeyCode::Char('?') => {
+                ui.view = View::Help;
+                ui.scroll = 0;
+            }
             KeyCode::Enter => activate(client, ui)?,
             KeyCode::Char(ch) => {
                 if let Some(mark) = Mark::from_key(ch) {
@@ -577,8 +588,8 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                     Span::styled(format!("{indent}• {}{fold}", r.text), Style::default().fg(Color::White))
                 } else {
                     let m = r.mark.clone().unwrap_or(Mark::Open);
-                    let badge = if matches!(m, Mark::Unknown(_)) { format!("[{}]", m.as_char()) } else { m.badge().to_string() };
-                    let id = r.id.as_deref().map(|v| format!(" {v} ")).unwrap_or_default();
+                    let badge = if matches!(m, Mark::Unknown(_)) { format!("[{}] ", m.as_char()) } else { format!("{} ", m.badge()) };
+                    let id = r.id.as_deref().map(|v| format!("{v} ")).unwrap_or_default();
                     let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
                     Span::styled(format!("{indent}{badge}{id}{}{fold}", r.text), mark_style(&m))
                 };
@@ -690,6 +701,54 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             }
             (title, body, (0, 0))
         }
+        View::Help => {
+            let title = " roadboard help (any key to close) ".to_string();
+            let lines_text = [
+                ("STATES", "", false),
+                ("Space / 0", "open [ ]", false),
+                ("> / 1", "ready [>]", false),
+                ("/ / 2", "started [/]", false),
+                ("! / 3", "blocked [!]", false),
+                ("v / 4", "review [?]  (agent stops here; human checks x)", false),
+                ("x / 5", "done [x]  (humans only)", false),
+                ("- / 6", "cancelled [-]", false),
+                ("", "", false),
+                ("TREE", "", false),
+                ("j / k  arrows", "move", false),
+                ("h / l", "fold / expand chain or group", false),
+                ("g / G", "first / last row", false),
+                ("r", "reload from file", false),
+                ("?", "this help", false),
+                ("", "", false),
+                ("TASK ACTIONS", "", false),
+                ("e", "open/create the task detail note (in Obsidian / detail view)", false),
+                ("c", "comments view; press c there to add a comment", false),
+                ("Enter", "dispatch gate — bind a herdr workspace, then confirm", true),
+                ("", "", false),
+                ("DISPATCH BINDING (where an agent runs)", "", true),
+                ("• resolution order", "task detail frontmatter -> ancestor -> chain config -> default", false),
+                ("• no cwd bound?", "Enter shows open herdr workspaces; pick one to bind it", false),
+                ("• bind writes", "a cwd line into work/roadmap-details/<id>.md", false),
+                ("• safe", "binding never launches an agent; only y on the gate dispatches", false),
+                ("", "", false),
+                ("CLI", "roadboard where <id> · roadboard bind <id> <cwd> · doctor", false),
+            ];
+            let mut body = Vec::new();
+            for (k, v, hot) in lines_text {
+                if k.is_empty() && v.is_empty() {
+                    body.push(Line::from(""));
+                } else if v.is_empty() {
+                    body.push(Line::from(Span::styled(k, Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD))));
+                } else {
+                    let st = if hot { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default() };
+                    body.push(Line::from(vec![
+                        Span::styled(format!("  {k:<14} "), Style::default().fg(Color::Cyan)),
+                        Span::styled(v, st),
+                    ]));
+                }
+            }
+            (title, body, (0, 0))
+        }
     };
 
     let body = Paragraph::new(body_lines)
@@ -719,10 +778,11 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         "Enter save comment · Esc cancel".to_string()
     } else {
         match ui.view {
-            View::Tree => "Space=open  >=ready  /=started  !=blocked  ?=review  x=done  -=cancel   |  e detail · c comments · Enter run · q quit".to_string(),
+            View::Tree => "Space > / ! v x - =state  e detail  c comments  Enter dispatch/bind  ? help  q quit".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
             View::Confirm => "y dispatch · b/Enter bind selected · j/k choose · e edit note · r reload · q cancel".to_string(),
+            View::Help => "any key closes help".to_string(),
         }
     };
     let legend = Paragraph::new(Line::from(Span::styled(legend_text, Style::default().fg(Color::DarkGray))));

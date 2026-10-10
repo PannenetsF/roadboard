@@ -84,7 +84,7 @@ impl Mark {
             '>' | '1' => Mark::Ready,
             '/' | '2' => Mark::Started,
             '!' | '3' => Mark::Blocked,
-            '?' | '4' => Mark::Review,
+            '?' | '4' | 'v' => Mark::Review,
             'x' | '5' => Mark::Done,
             '-' | '6' => Mark::Cancelled,
             _ => return None,
