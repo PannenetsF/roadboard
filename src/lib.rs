@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod details;
 pub mod dispatch;
 pub mod error;
+pub mod events;
 pub mod herdr_cli;
 pub mod model;
 pub mod obsidian;

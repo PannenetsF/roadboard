@@ -71,13 +71,18 @@ pub fn run() -> RoadResult<()> {
 
     let app = App { cfg, paths: Arc::new(paths), store, gateway, herdr };
 
-    // Phase C: warm the file watcher (refresh only).
+    // File watcher: reconcile the snapshot, then publish a tree_changed event
+    // so open TUIs re-render. Never dispatches.
     let watch_app = app.clone();
     let _ = crate::watcher::spawn(&app.cfg.path, move || {
         if let Ok(loaded) = crate::reconcile::load(&watch_app.cfg.path)
             && let Ok(s) = watch_app.store.lock()
+            && s.reconcile_tree(&loaded.tree).is_ok()
         {
-            let _ = s.reconcile_tree(&loaded.tree);
+            let frame = Frame::event("tree_changed");
+            if let Ok(line) = serde_json::to_string(&frame) {
+                crate::events::publish(line);
+            }
         }
     });
 
@@ -120,18 +125,35 @@ fn spawn_detached() -> RoadResult<()> {
 }
 
 fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
-    // Block on read: no read timeout, so an idle connection costs nothing
-    // (previously a 300ms timeout made this loop spin). The client closes the
-    // connection when done, which wakes us with EOF.
-    let mut out = stream.try_clone()?;
+    use std::sync::mpsc;
+    // One shared writer: request/response loop and the event-forwarder thread
+    // both send frames down the same socket.
+    let writer = std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone()?));
+
+    // Subscribe this connection to broadcast events (file changes).
+    let (tx, rx) = mpsc::channel::<String>();
+    let token = crate::events::subscribe(tx);
+    let w2 = writer.clone();
+    let ev_join = std::thread::spawn(move || {
+        while let Ok(frame_line) = rx.recv() {
+            let mut buf = frame_line;
+            buf.push('\n');
+            let mut w = w2.lock().unwrap();
+            use std::io::Write;
+            if w.write_all(buf.as_bytes()).is_err() {
+                break; // client gone
+            }
+        }
+    });
+
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) => return Ok(()),
+            Ok(0) => break,
             Ok(_) => {}
-            Err(_) => return Ok(()),
+            Err(_) => break,
         }
         if line.trim().is_empty() {
             continue;
@@ -141,25 +163,28 @@ fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
             Err(_) => continue,
         };
         if matches!(req, Request::Shutdown) {
-            // Echo the same id the client correlates on (frame_id(Shutdown)=10).
-            // The socket is owner-only (0600), so this is a same-user self-stop.
-            let _ = send_frame(&mut out, &Frame::ok(frame_id(&req), serde_json::json!({"shutting_down": true})));
+            let _ = send_frame(&mut *writer.lock().unwrap(), &Frame::ok(frame_id(&req), serde_json::json!({"shutting_down": true})));
             std::process::exit(0);
         }
         let id = frame_id(&req);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&app, &req)));
+        let mut out = writer.lock().unwrap();
         match result {
             Ok(Ok(v)) => {
-                let _ = send_frame(&mut out, &Frame::ok(id, v));
+                let _ = send_frame(&mut *out, &Frame::ok(id, v));
             }
             Ok(Err(e)) => {
-                let _ = send_frame(&mut out, &Frame::err(id, "failed", e.to_string()));
+                let _ = send_frame(&mut *out, &Frame::err(id, "failed", e.to_string()));
             }
             Err(_) => {
-                let _ = send_frame(&mut out, &Frame::err(id, "panic", "handler panicked"));
+                let _ = send_frame(&mut *out, &Frame::err(id, "panic", "handler panicked"));
             }
         }
     }
+    crate::events::unsubscribe(token);
+    // Dropping tx (when the connection closes) ends the event thread's recv.
+    let _ = ev_join.join();
+    Ok(())
 }
 
 fn frame_id(req: &Request) -> u64 {

@@ -171,20 +171,75 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
     };
     refresh(&mut client, &mut ui)?;
 
+    // Background event reader: a second socket connection receives broadcast
+    // frames (file changes); forward just the event name to the UI loop.
+    let (event_tx, event_rx) = std::sync::mpsc::channel::<String>();
+    let sock = paths.socket();
+    let _event_thread = std::thread::spawn(move || {
+        if let Ok(mut ev_client) = Client::connect(&sock) {
+            while let Ok(Some(line)) = ev_client.read_event() {
+                if line.contains("tree_changed")
+                    && event_tx.send("tree_changed".to_string()).is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
     let mut terminal = ratatui::init();
     // Always restore the terminal, even on error.
-    let result = loop_main(&mut terminal, &mut client, &mut ui);
+    let result = loop_main(&mut terminal, &mut client, &mut ui, &event_rx);
     ratatui::restore();
     result
 }
 
-fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+fn loop_main(
+    terminal: &mut ratatui::DefaultTerminal,
+    client: &mut Client,
+    ui: &mut Ui,
+    events: &std::sync::mpsc::Receiver<String>,
+) -> RoadResult<()> {
     loop {
         terminal.draw(|f| draw(f, ui))?;
-        let Event::Key(key) = event::read()? else { continue };
-        if key.kind != KeyEventKind::Press {
-            continue;
+        // Poll keyboard with a short timeout so broadcast events still refresh.
+        if event::poll(std::time::Duration::from_millis(200))?
+            && let Ok(Event::Key(key)) = event::read()
+        {
+            handle_key(terminal, client, ui, events, key)?;
         }
+        // Drain any pending file-change events; refresh the tree view only
+        // (never while composing/editing, and never on the dispatch gate).
+        let mut changed = false;
+        while let Ok(ev) = events.try_recv() {
+            if ev == "tree_changed" {
+                changed = true;
+            }
+        }
+        if changed
+            && ui.composing.is_none()
+            && matches!(ui.view, View::Tree)
+        {
+            let saved_cursor = ui.cursor;
+            if refresh(client, ui).is_ok() {
+                ui.cursor = saved_cursor.min(ui.rows.len().saturating_sub(1));
+                ui.status = "updated from file".into();
+            }
+        }
+    }
+}
+
+fn handle_key(
+    terminal: &mut ratatui::DefaultTerminal,
+    client: &mut Client,
+    ui: &mut Ui,
+    _events: &std::sync::mpsc::Receiver<String>,
+    key: crossterm::event::KeyEvent,
+) -> RoadResult<()> {
+    let _ = terminal;
+    if key.kind != KeyEventKind::Press {
+        return Ok(());
+    }
 
         // Comment composition captures text keys; Enter/Esc close it.
         if let Some(buf) = ui.composing.as_mut() {
@@ -207,7 +262,7 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
                 KeyCode::Char(c) => buf.push(c),
                 _ => {}
             }
-            continue;
+            return Ok(());
         }
 
         // Confirm gate has its own keys.
@@ -244,13 +299,13 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
                 KeyCode::Char('y') if !ui.confirm.needs_binding => do_dispatch(client, ui)?,
                 _ => {}
             }
-            continue;
+            return Ok(());
         }
 
         // Help: any key returns to the tree.
         if ui.view == View::Help {
             ui.view = View::Tree;
-            continue;
+            return Ok(());
         }
         // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
         if ui.view != View::Tree {
@@ -269,7 +324,7 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
                 KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
                 _ => {}
             }
-            continue;
+            return Ok(());
         }
 
         match key.code {
@@ -304,7 +359,8 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
             }
             _ => {}
         }
-    }
+
+        Ok(())
 }
 
 fn begin_compose(ui: &mut Ui) {
