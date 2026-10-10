@@ -53,6 +53,8 @@ pub enum Request {
     /// as the first child of the target; otherwise as the next sibling right
     /// after the target's subtree. The target may be any node id.
     AddTask { target_id: String, text: String, as_child: bool },
+    /// Assign inline ids (+ detail notes) to every id-less task at once.
+    EnsureAllIds,
     /// Phase B: dispatch a node into a real herdr agent pane.
     Dispatch(DispatchReq),
     /// Append a comment (agent or user).

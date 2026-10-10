@@ -114,6 +114,8 @@ struct Ui {
     composing: Option<String>,
     /// When Some, the user is typing a new task title; the bool = as_child.
     adding: Option<(String, bool)>,
+    /// Cold-start prompt: when Some(n), offer to assign ids to n id-less tasks.
+    id_prompt: Option<usize>,
     /// Pre-dispatch confirmation state.
     confirm: ConfirmView,
 }
@@ -170,9 +172,16 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         comments: Vec::new(),
         composing: None,
         adding: None,
+        id_prompt: None,
         confirm: ConfirmView::default(),
     };
     refresh(&mut client, &mut ui)?;
+
+    // Cold-start: if tasks lack ids, offer to assign them all now.
+    let unid = ui.rows.iter().filter(|r| r.kind == NodeKind::Task && r.id.is_none()).count();
+    if unid > 0 {
+        ui.id_prompt = Some(unid);
+    }
 
     // Background event reader: a second socket connection receives broadcast
     // frames (file changes); forward just the event name to the UI loop.
@@ -191,36 +200,60 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
     });
 
     let mut terminal = ratatui::init();
+
+    // Dedicated keyboard thread: blocking crossterm read off the UI loop, so key
+    // delivery never depends on poll timing and can't starve socket events.
+    let (key_tx, key_rx) = std::sync::mpsc::channel::<crossterm::event::KeyEvent>();
+    let _key_thread = std::thread::spawn(move || loop {
+        match event::read() {
+            Ok(Event::Key(k)) => {
+                if key_tx.send(k).is_err() {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    });
+
     // Always restore the terminal, even on error.
-    let result = loop_main(&mut terminal, &mut client, &mut ui, &event_rx);
+    let result = loop_main(&mut terminal, &mut client, &mut ui, &event_rx, &key_rx);
     ratatui::restore();
     result
+}
+
+/// A key press delivered by the dedicated reader thread.
+enum UiEvent {
+    Key(crossterm::event::KeyEvent),
 }
 
 fn loop_main(
     terminal: &mut ratatui::DefaultTerminal,
     client: &mut Client,
     ui: &mut Ui,
-    events: &std::sync::mpsc::Receiver<String>,
+    file_events: &std::sync::mpsc::Receiver<String>,
+    key_events: &std::sync::mpsc::Receiver<crossterm::event::KeyEvent>,
 ) -> RoadResult<()> {
     loop {
         terminal.draw(|f| draw(f, ui))?;
-        // Poll keyboard with a short timeout so broadcast events still refresh.
-        if event::poll(std::time::Duration::from_millis(200))?
-            && let Ok(Event::Key(key)) = event::read()
-        {
-            handle_key(terminal, client, ui, events, key)?;
-        }
-        // Drain any pending file-change events; refresh the tree view only
-        // (never while composing/editing, and never on the dispatch gate).
+        // Wait up to 200ms for a key; meanwhile fold any file events.
+        let mut ev: Option<UiEvent> = match key_events.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(k) => Some(UiEvent::Key(k)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+        };
         let mut changed = false;
-        while let Ok(ev) = events.try_recv() {
-            if ev == "tree_changed" {
+        while let Ok(fe) = file_events.try_recv() {
+            if fe == "tree_changed" {
                 changed = true;
             }
         }
+        if let Some(UiEvent::Key(k)) = ev.take() {
+            handle_key(terminal, client, ui, file_events, k)?;
+        }
         if changed
             && ui.composing.is_none()
+            && ui.adding.is_none()
             && matches!(ui.view, View::Tree)
         {
             let saved_cursor = ui.cursor;
@@ -241,6 +274,30 @@ fn handle_key(
 ) -> RoadResult<()> {
     let _ = terminal;
     if key.kind != KeyEventKind::Press {
+        return Ok(());
+    }
+
+    // Cold-start id-assignment prompt (modal).
+    if let Some(n) = ui.id_prompt {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                ui.id_prompt = None;
+                match client.call(&Request::EnsureAllIds) {
+                    Ok(v) => {
+                        let cnt = v["count"].as_u64().unwrap_or(0);
+                        refresh(client, ui)?;
+                        ui.status = format!("assigned ids to {cnt} tasks");
+                    }
+                    Err(e) => ui.status = format!("error: {e}"),
+                }
+            }
+            _ => {
+                // Any other key dismisses for this session.
+                ui.id_prompt = None;
+                ui.status = format!("skipped id assignment ({n} tasks unnumbered); use state keys or add to mint per task");
+            }
+        }
+        let _ = n;
         return Ok(());
     }
 
@@ -928,6 +985,45 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     };
     let legend = Paragraph::new(Line::from(Span::styled(legend_text, Style::default().fg(Color::DarkGray))));
     f.render_widget(legend, chunks[1]);
+
+    // Modal cold-start id prompt drawn over everything.
+    if let Some(n) = ui.id_prompt {
+        draw_id_prompt(f, area, n);
+    }
+}
+
+fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize) {
+    use ratatui::widgets::{Clear, Padding};
+    let w = (area.width.saturating_mul(7) / 10).clamp(46, 90);
+    let h = 7u16;
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 3;
+    let rect = ratatui::layout::Rect { x, y, width: w, height: h };
+    f.render_widget(Clear, rect);
+    let para = Paragraph::new(vec![
+        Line::from(Span::styled(
+            "Unnumbered tasks detected",
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!("{n} task(s) on this roadmap have no id yet.")),
+        Line::from("Assign an inline [[rN]] id and create a detail note for each,"),
+        Line::from("so you can add children / bind a workspace / dispatch them."),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" y ", Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::raw(" assign all   "),
+            Span::styled(" any other key ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
+            Span::raw(" skip (you can still mint one at a time)"),
+        ]),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow))
+            .padding(Padding::horizontal(1)),
+    );
+    f.render_widget(para, rect);
 }
 
 /// Naive width-aware wrap for comment bodies so long lines don't overflow.

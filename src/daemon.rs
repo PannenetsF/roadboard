@@ -197,6 +197,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::ResolveBinding { .. } => 12,
         Request::BindCwd { .. } => 13,
         Request::AddTask { .. } => 14,
+        Request::EnsureAllIds => 15,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -441,6 +442,24 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             )?;
             drop(store);
             Ok(serde_json::json!({"id": id, "as_child": as_child}))
+        }
+
+        Request::EnsureAllIds => {
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let count = crate::reconcile::unid_task_count(&loaded.tree);
+            if count == 0 {
+                return Ok(serde_json::json!({"minted": [], "count": 0}));
+            }
+            let store = app.store.lock().unwrap();
+            let minted = crate::reconcile::ensure_all_ids(
+                &app.gateway,
+                &store,
+                &loaded,
+                &app.cfg.path,
+            )?;
+            drop(store);
+            let n = minted.len();
+            Ok(serde_json::json!({"minted": minted, "count": n}))
         }
 
         Request::Dispatch(d) => {

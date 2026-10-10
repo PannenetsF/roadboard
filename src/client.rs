@@ -93,6 +93,7 @@ fn request_id(req: &Request) -> u64 {
         Request::ResolveBinding { .. } => 12,
         Request::BindCwd { .. } => 13,
         Request::AddTask { .. } => 14,
+        Request::EnsureAllIds => 15,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,

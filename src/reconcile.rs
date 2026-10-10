@@ -207,3 +207,57 @@ pub fn create_task(
     }
     Ok(id)
 }
+
+/// Count task nodes that carry no id yet (used for the cold-start prompt).
+pub fn unid_task_count(tree: &crate::model::Tree) -> usize {
+    tree.walk()
+        .filter(|r| r.node.kind == NodeKind::Task && r.node.id.is_none())
+        .count()
+}
+
+/// Assign inline ids (+ detail notes) to EVERY task that lacks one, in a single
+/// batched apply. Returns the ids minted. Attach only appends to existing
+/// lines, so line indices never move.
+pub fn ensure_all_ids(
+    gateway: &crate::obsidian::Gateway,
+    store: &Store,
+    loaded: &Loaded,
+    roadmap_path: &std::path::Path,
+) -> RoadResult<Vec<String>> {
+    let mut pending: Vec<(usize, String)> = Vec::new();
+    for r in loaded.tree.walk() {
+        if r.node.kind == NodeKind::Task && r.node.id.is_none() {
+            pending.push((r.node.line, r.node.text.clone()));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut max_file = 0u64;
+    for r in loaded.tree.walk() {
+        if let Some(id) = &r.node.id {
+            max_file = max_file.max(id.num().unwrap_or(0));
+        }
+    }
+    let base = max_file.max(store.max_node_num()?);
+
+    pending.sort_by_key(|(line, _)| *line);
+    let mut assigned: Vec<(usize, String)> = Vec::new(); // (line, id)
+    for (i, (line, text)) in pending.iter().enumerate() {
+        let id = format!("r{}", base + 1 + i as u64);
+        let _rel = crate::details::ensure(gateway, roadmap_path, &id, text)?;
+        assigned.push((*line, id));
+    }
+
+    let edits: Vec<crate::obsidian::Edit> = assigned
+        .iter()
+        .rev()
+        .map(|(line, id)| crate::obsidian::Edit::AttachId { line: *line, id: id.clone() })
+        .collect();
+    gateway.apply(&edits)?;
+
+    let after = load(roadmap_path)?;
+    store.reconcile_tree(&after.tree)?;
+    Ok(assigned.into_iter().map(|(_, id)| id).collect())
+}
