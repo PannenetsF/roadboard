@@ -51,14 +51,35 @@ impl<'a> Dispatcher<'a> {
             return Err(RoadError::Dispatch("node already has an open run".into()));
         }
 
-        let harness = stage.and_then(|s| s.harness.as_deref()).unwrap_or(&self.cfg.dispatch.harness);
-        // Explicit per-dispatch cwd (carried in the request body) wins over the
-        // configured default. A daemon-inherited env var is intentionally NOT
-        // consulted (it is fixed at spawn and silently ignored CLI overrides).
-        let cwd = cwd_override
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.cfg.dispatch.cwd.clone());
-        let timeout_min = stage.and_then(|s| s.timeout_minutes).unwrap_or(self.cfg.dispatch.default_timeout_minutes);
+        // Resolve execution location: own detail frontmatter → ancestor detail
+        // → chain config → global defaults. A per-dispatch CLI --cwd still wins
+        // (explicit operator override).
+        let roadmap = self.cfg.path.clone();
+        let resolved = crate::binding::resolve(tree, self.cfg, id, &|node_id| {
+            crate::paths::detail_path(&roadmap, node_id)
+        });
+        let cwd = match cwd_override {
+            Some(c) => PathBuf::from(c),
+            None => resolved
+                .cwd
+                .clone()
+                .ok_or_else(|| RoadError::Dispatch("no cwd resolved; bind one in the detail note/chain config or open the target workspace".into()))?,
+        };
+        if !cwd.is_dir() {
+            return Err(RoadError::Dispatch(format!(
+                "dispatch cwd does not exist: {} — bind a valid cwd in the detail note or chain config",
+                cwd.display()
+            )));
+        }
+        let harness_owned = stage
+            .and_then(|s| s.harness.clone())
+            .or_else(|| resolved.harness.clone())
+            .unwrap_or_else(|| self.cfg.dispatch.harness.clone());
+        let harness = harness_owned.as_str();
+        let timeout_min = stage
+            .and_then(|s| s.timeout_minutes)
+            .or(resolved.timeout_minutes)
+            .unwrap_or(self.cfg.dispatch.default_timeout_minutes);
         let timeout_ms = (timeout_min as i64) * 60_000;
 
         let detail_rel = self.store.lock().unwrap().detail_path(id)?;
@@ -88,12 +109,19 @@ impl<'a> Dispatcher<'a> {
             std::fs::write(&sys_file, sys)?;
         }
 
-        // Resolve workspace.
+        // Resolve workspace. Explicit client-provided id wins; otherwise reuse
+        // an already-open workspace that operates in the resolved cwd (pane cwd
+        // equals the dispatch cwd), so the agent lands in the right repo view.
+        // Phase M0 never creates a new workspace; if nothing matches, fall back
+        // to the focused workspace.
         let ws = match workspace_id.map(str::to_string) {
             Some(w) => w,
-            None => self.herdr.focused_workspace()?.ok_or_else(|| {
-                RoadError::Herdr("no focused herdr workspace; open one or pass --workspace".into())
-            })?,
+            None => self
+                .workspace_for_cwd(&cwd)?
+                .or_else(|| self.herdr.focused_workspace().ok().flatten())
+                .ok_or_else(|| {
+                    RoadError::Herdr("no herdr workspace matches the dispatch cwd and none is focused; open the target workspace".into())
+                })?,
         };
 
         // Reuse a live pane in this workspace whose terminal title holds the
@@ -187,5 +215,29 @@ impl<'a> Dispatcher<'a> {
         let (status, outcome) = if ok { ("done", "ok") } else { ("failed", "fail") };
         self.store.lock().unwrap().finish_run(run_id, status, Some(outcome), summary)?;
         Ok(())
+    }
+
+    /// Find an open workspace that already operates in `cwd`: prefer a pane
+    /// whose cwd equals it exactly; otherwise the workspace of the pane whose
+    /// cwd is the longest prefix (e.g. the repo root for a worktree target).
+    /// Returns None when no open workspace matches.
+    pub fn workspace_for_cwd(&self, cwd: &std::path::Path) -> RoadResult<Option<String>> {
+        let panes = self.herdr.panes(None)?;
+        // Exact match first.
+        if let Some(p) = panes.iter().find(|p| std::path::Path::new(&p.cwd) == cwd) {
+            return Ok(Some(p.workspace_id.clone()));
+        }
+        // Longest cwd-prefix match (dispatch cwd is inside that pane's tree).
+        let mut best: Option<(usize, String)> = None;
+        for p in &panes {
+            let pc = std::path::Path::new(&p.cwd);
+            if cwd.starts_with(pc) {
+                let len = p.cwd.len();
+                if best.as_ref().is_none_or(|(l, _)| len > *l) {
+                    best = Some((len, p.workspace_id.clone()));
+                }
+            }
+        }
+        Ok(best.map(|(_, ws)| ws))
     }
 }

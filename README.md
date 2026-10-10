@@ -102,6 +102,13 @@ harness = "claude"
 cwd = "/Users/you/Documents/workspace"
 default_timeout_minutes = 30
 
+# Chain-level defaults for every task under a `## heading` (optional)
+# [[chains]]
+# name = "Torch 2.10"
+# cwd = "~/Documents/workspace/lg-torch"
+# harness = "claude"
+# timeout_minutes = 45
+
 # Optional pipeline stages (phase C)
 [[stages]]
 name = "run"
@@ -111,6 +118,35 @@ require_children_done = false
 on_success = "?"
 on_fail = "!"
 ```
+
+## Execution bindings (where a task runs)
+
+A dispatched task needs a working directory (and optionally harness/timeout).
+Resolution order (highest first):
+
+1. the node's own detail note frontmatter (`work/roadmap-details/rN.md`):
+   ```yaml
+   ---
+   id: r12
+   cwd: ~/Documents/workspace/lg-torch   # ~ expands from $HOME
+   harness: claude                        # optional
+   timeout_minutes: 45                    # optional
+   ---
+   ```
+2. the nearest ancestor task/group that carries such a binding;
+3. a chain-level `[[chains]]` config whose `name` equals the `## heading`;
+4. the global `[dispatch]` defaults.
+
+Preview the resolved location without launching anything:
+
+```sh
+roadboard where r12
+```
+
+Dispatch refuses to start when the resolved cwd does not exist. For the
+workspace, M0 reuses an already-open workspace operating in that cwd (exact
+match, else the longest cwd prefix); it never creates a new workspace and falls
+back to the focused workspace only when nothing matches.
 
 ## Usage
 

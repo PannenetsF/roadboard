@@ -72,6 +72,9 @@ pub enum Cmd {
     },
     /// List runs for a node (JSON).
     Runs { id: String },
+    /// Show where a node would dispatch (cwd/harness/timeout/workspace) without
+    /// launching an agent — the pre-dispatch confirmation.
+    Where { id: String },
     /// List comments for a node (JSON).
     Comments { id: String },
     /// Print the agent skill (SKILL.md body).
@@ -198,6 +201,11 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{v}");
             Ok(())
         }),
+        Cmd::Where { id } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::ResolveBinding { id })?;
+            print_binding(&v);
+            Ok(())
+        }),
         Cmd::Comments { id } => with_daemon(&paths, |c| {
             let v = c.call(&Request::ListComments { id })?;
             println!("{v}");
@@ -296,6 +304,34 @@ where
     crate::daemon::kick(paths)?;
     let mut c = Client::connect(&paths.socket())?;
     f(&mut c)
+}
+
+/// Human-readable pre-dispatch resolution (from ResolveBinding).
+fn print_binding(v: &serde_json::Value) {
+    let cwd = v["cwd"].as_str().unwrap_or("<unset>");
+    let exists = v["cwd_exists"].as_bool().unwrap_or(false);
+    let harness = v["cwd"].as_str().map(|_| v["harness"].as_str().unwrap_or("-")).unwrap_or("-");
+    let timeout = v["timeout_minutes"].as_u64().unwrap_or(0);
+    println!("node:    {}", v["id"].as_str().unwrap_or("?"));
+    println!("cwd:     {cwd}{}", if exists { "" } else { "   ⚠ MISSING DIR" });
+    println!("harness: {harness}");
+    println!("timeout: {timeout} min");
+    if let Some(s) = v["sources"].as_object() {
+        for k in ["cwd", "harness", "timeout_minutes"] {
+            if let Some(src) = s.get(k).and_then(|x| x.as_str()) {
+                println!("  {k} <- {src}");
+            }
+        }
+    }
+    if let Some(ws) = v["workspace"].as_object() {
+        if let Some(m) = ws.get("matched").and_then(|x| x.as_str()) {
+            println!("workspace: {m} (matched by cwd)");
+        } else if let Some(f) = ws.get("focused").and_then(|x| x.as_str()) {
+            println!("workspace: {f} (no cwd match; will use focused)");
+        } else {
+            println!("workspace: ⚠ none matched/focused — open the target workspace");
+        }
+    }
 }
 
 /// Accept a raw bracket char or a state name.

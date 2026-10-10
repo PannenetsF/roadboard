@@ -324,17 +324,22 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert!(run_id > 0);
 
     let inv = read_invocations(&log);
-    assert_eq!(inv.len(), 6, "expected ws-list/list/split/rename/start/prompt: {inv:?}");
+    // cwd-match pane list (global), workspace list, scoped pane list, split,
+    // rename, agent start, prompt.
+    assert_eq!(inv.len(), 7, "unexpected argv: {inv:?}");
 
-    // 1. workspace list (resolving the focused workspace).
-    assert_eq!(inv[0], vec!["workspace", "list"]);
+    // 1. global pane list to match a workspace by the resolved cwd.
+    assert_eq!(inv[0], vec!["pane", "list"]);
 
-    // 2. pane list scoped to the focused workspace.
-    assert_eq!(inv[1], vec!["pane", "list", "--workspace", "ws1"]);
+    // 2. workspace list (resolving the focused workspace).
+    assert_eq!(inv[1], vec!["workspace", "list"]);
 
-    // 3. split: cwd + ROADBOARD_* env + no-focus. (env pair order is from a
+    // 3. pane list scoped to the resolved workspace.
+    assert_eq!(inv[2], vec!["pane", "list", "--workspace", "ws1"]);
+
+    // 4. split: cwd + ROADBOARD_* env + no-focus. (env pair order is from a
     //    HashMap, so assert membership, not position.)
-    let split = &inv[2];
+    let split = &inv[3];
     assert_eq!(split[0], "pane");
     assert_eq!(split[1], "split");
     assert_eq!(split[2], "p1");
@@ -348,11 +353,11 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert!(envs.iter().any(|e| e.starts_with("ROADBOARD_SOCKET=")), "{envs:?}");
     assert_eq!(split.last().map(String::as_str), Some("--no-focus"));
 
-    // 4. rename the fresh pane to the stable label.
-    assert_eq!(inv[3], vec!["pane", "rename", "p2", "road-1"]);
+    // 5. rename the fresh pane to the stable label.
+    assert_eq!(inv[4], vec!["pane", "rename", "p2", "road-1"]);
 
-    // 5. agent start with the system-prompt snapshot file.
-    let start = &inv[4];
+    // 6. agent start with the system-prompt snapshot file.
+    let start = &inv[5];
     assert_eq!(start[0], "agent");
     assert_eq!(start[1], "start");
     assert_eq!(start[2], "road-1");
@@ -363,8 +368,8 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert!(sys_snapshot.to_string_lossy().contains("prompts/run-"), "{sys_snapshot:?}");
     assert_eq!(std::fs::read_to_string(&sys_snapshot).unwrap(), "STAGE SYSTEM PROMPT");
 
-    // 6. agent prompt with the fully assembled text.
-    let prompt_call = &inv[5];
+    // 7. agent prompt with the fully assembled text.
+    let prompt_call = &inv[6];
     assert_eq!(prompt_call[0], "agent");
     assert_eq!(prompt_call[1], "prompt");
     assert_eq!(prompt_call[2], "p2");
@@ -422,14 +427,15 @@ fn reuses_existing_road_pane() {
     let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
 
     let inv = read_invocations(&log);
-    // ws-list, list, start, prompt — no split, no rename.
-    assert_eq!(inv.len(), 4, "{inv:?}");
-    assert_eq!(inv[0], vec!["workspace", "list"]);
-    assert_eq!(inv[1][0..2], ["pane", "list"]);
-    assert_eq!(inv[2][0..3], ["agent", "start", "road-1"]);
-    let pane_idx = inv[2].iter().position(|a| a == "--pane").unwrap();
-    assert_eq!(inv[2][pane_idx + 1], "p9");
-    assert_eq!(inv[3][0..3], ["agent", "prompt", "p9"]);
+    // global cwd-match list, ws-list, scoped list, start, prompt — no split/rename.
+    assert_eq!(inv.len(), 5, "{inv:?}");
+    assert_eq!(inv[0], vec!["pane", "list"]);
+    assert_eq!(inv[1], vec!["workspace", "list"]);
+    assert_eq!(inv[2][0..2], ["pane", "list"]);
+    assert_eq!(inv[3][0..3], ["agent", "start", "road-1"]);
+    let pane_idx = inv[3].iter().position(|a| a == "--pane").unwrap();
+    assert_eq!(inv[3][pane_idx + 1], "p9");
+    assert_eq!(inv[4][0..3], ["agent", "prompt", "p9"]);
 
     let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
     assert_eq!(row.id, run_id);

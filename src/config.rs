@@ -22,6 +22,24 @@ pub struct Config {
     /// Named pipeline stages. Empty in phase A/B (manual dispatch only).
     #[serde(default)]
     pub stages: Vec<Stage>,
+    /// Chain-level execution defaults, keyed by the exact `## chain` title.
+    /// A node inherits the first matching chain unless overridden by its own
+    /// detail-note frontmatter or an ancestor's.
+    #[serde(default)]
+    pub chains: Vec<ChainBinding>,
+}
+
+/// Execution defaults for every task under one `## chain` heading.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ChainBinding {
+    /// Must equal the chain title verbatim.
+    pub name: String,
+    /// Working directory for dispatched panes under this chain.
+    pub cwd: Option<PathBuf>,
+    /// Harness override (e.g. "claude"); falls back to dispatch.harness.
+    pub harness: Option<String>,
+    pub timeout_minutes: Option<u64>,
 }
 
 impl Default for Config {
@@ -33,6 +51,7 @@ impl Default for Config {
             herdr_bin: "herdr".into(),
             dispatch: DispatchConfig::default(),
             stages: Vec::new(),
+            chains: Vec::new(),
         }
     }
 }
@@ -121,5 +140,10 @@ impl Config {
 
     pub fn stage(&self, name: &str) -> Option<&Stage> {
         self.stages.iter().find(|s| s.name == name)
+    }
+
+    /// Chain execution binding whose `name` exactly matches the heading.
+    pub fn chain(&self, title: &str) -> Option<&ChainBinding> {
+        self.chains.iter().find(|c| c.name == title)
     }
 }

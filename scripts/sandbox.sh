@@ -77,7 +77,7 @@ build_if_needed() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   reset) reset ;;
-  doctor|show|tui|pane|set|detail|run|comment|done|runs|comments|skill|daemon)
+  doctor|show|tui|pane|set|detail|run|comment|done|runs|comments|where|skill|daemon)
     [ -d "$SB" ] || reset
     build_if_needed
     env_sandbox

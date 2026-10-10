@@ -90,6 +90,7 @@ fn request_id(req: &Request) -> u64 {
         Request::SetMark { .. } => 3,
         Request::OpenDetail { .. } => 4,
         Request::GetDetail { .. } => 11,
+        Request::ResolveBinding { .. } => 12,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,

@@ -169,6 +169,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::SetMark { .. } => 3,
         Request::OpenDetail { .. } => 4,
         Request::GetDetail { .. } => 11,
+        Request::ResolveBinding { .. } => 12,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -305,6 +306,48 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             }))
         }
 
+        Request::ResolveBinding { id } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            if loaded.tree.find(id.as_str()).is_none() {
+                return Err(crate::RoadError::NotFound(format!("node {id}")));
+            }
+            let roadmap = app.cfg.path.clone();
+            let resolved = crate::binding::resolve(&loaded.tree, &app.cfg, id.as_str(), &|node| {
+                crate::paths::detail_path(&roadmap, node)
+            });
+            // Which open workspace matches the resolved cwd (M0: reuse only).
+            // Workspace discovery is best-effort: a broken/absent herdr must not
+            // hide the cwd/harness resolution, so swallow lookup errors here.
+            let matched_ws = match resolved.cwd.as_ref() {
+                Some(c) => {
+                    let disp = crate::dispatch::Dispatcher {
+                        cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
+                        gateway: &app.gateway, store: &app.store,
+                    };
+                    let m = disp.workspace_for_cwd(c).ok().flatten();
+                    let focused = app.herdr.focused_workspace().ok().flatten();
+                    serde_json::json!({ "matched": m, "focused": focused })
+                }
+                None => serde_json::json!({ "matched": null, "focused": app.herdr.focused_workspace().ok().flatten() }),
+            };
+            Ok(serde_json::json!({
+                "id": id,
+                "cwd": resolved.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
+                "cwd_exists": resolved.cwd.as_ref().map(|p| p.is_dir()).unwrap_or(false),
+                "harness": resolved.harness,
+                "timeout_minutes": resolved.timeout_minutes,
+                "sources": {
+                    "cwd": resolved.sources.cwd.map(srclabel),
+                    "harness": resolved.sources.harness.map(srclabel),
+                    "timeout_minutes": resolved.sources.timeout_minutes.map(srclabel),
+                },
+                "workspace": matched_ws,
+            }))
+        }
+
         Request::Dispatch(d) => {
             // A dispatch must never mint or target an invalid token.
             if !crate::parser::is_valid_id(&d.id) {
@@ -426,8 +469,18 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
     }
 }
 
-/// Resolve a target to a stable `rN` id, minting one for a line target.
-/// Id targets are validated (`r<digits>`) so traversal/foreign tokens die here.
+/// Stable string label for a binding source (dry-run output).
+fn srclabel(s: crate::binding::BindingSource) -> String {
+    use crate::binding::BindingSource;
+    match s {
+        BindingSource::Detail(id) => format!("detail:{id}"),
+        BindingSource::Ancestor(id) => format!("ancestor:{id}"),
+        BindingSource::Chain => "chain".into(),
+        BindingSource::Defaults => "defaults".into(),
+    }
+}
+
+/// Resolve a target to a stable `rN` id, minting one for a line target./// Id targets are validated (`r<digits>`) so traversal/foreign tokens die here.
 fn resolve_id(app: &App, target: &NodeTarget) -> RoadResult<String> {
     match target {
         NodeTarget::Id(id) => {
