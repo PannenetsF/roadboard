@@ -26,7 +26,7 @@ ROADMAP_REL="$WORK/roadmap.md"
 
 reset() {
   rm -rf "$SB"
-  mkdir -p "$WORK" "$DATA" "$CFG" "$STUB"
+  mkdir -p "$WORK" "$DATA" "$CFG" "$STUB" "$SB/workspace-proj" "$SB/other-repo"
   cp "$ROOT/scripts/demo-roadmap.md" "$ROADMAP_REL"
 
   # Fake pgrep: always exit 1 (Obsidian absent) -> offline direct write, never spawns the app.
@@ -36,11 +36,38 @@ exit 1
 EOF
   chmod +x "$STUB/pgrep"
 
-  # Fake herdr: dispatch is disabled in the sandbox; print and fail to prevent accidents.
-  cat > "$STUB/herdr" <<'EOF'
+  # Fake herdr: answers read-only JSON (ping/workspace list/pane list) so the
+  # dispatch gate and `where` show bindable workspaces, but refuses any mutating
+  # dispatch command (split/rename/agent start/agent prompt) so no real agent
+  # can ever be launched from the sandbox.
+  cat > "$STUB/herdr" <<EOF
 #!/bin/sh
-echo "SANDBOX: herdr is stubbed; dispatch is disabled here" >&2
-exit 3
+# args: \$@
+read_json() {
+  cat <<JSON
+{"id":1,"result":{
+  "workspaces":[
+    {"workspace_id":"wsSand","label":"sandbox-proj","focused":true},
+    {"workspace_id":"wsOther","label":"other-repo","focused":false}
+  ],
+  "panes":[
+    {"pane_id":"p1","workspace_id":"wsSand","tab_id":"t1","cwd":"$SB/workspace-proj","agent":"","agent_status":"unknown","terminal_title":"sandbox-proj","focused":true,"agent_session":{"agent_session":{"value":""}}},
+    {"pane_id":"p2","workspace_id":"wsOther","tab_id":"t2","cwd":"$SB/other-repo","agent":"","agent_status":"unknown","terminal_title":"other-repo","focused":false,"agent_session":{"agent_session":{"value":""}}}
+  ]
+}}
+JSON
+}
+case "\$1" in
+  status|workspace|pane)
+    if [ "\$1" = "pane" ] && [ "\$2" = "split" ]; then
+      echo "SANDBOX REFUSED: pane split (dispatch disabled)" >&2; exit 3
+    fi
+    read_json ;;
+  agent)
+    echo "SANDBOX REFUSED: agent dispatch is disabled" >&2; exit 3 ;;
+  *)
+    read_json ;;
+esac
 EOF
   chmod +x "$STUB/herdr"
 
