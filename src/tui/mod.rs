@@ -216,14 +216,35 @@ fn loop_main(
     ui: &mut Ui,
     file_events: &std::sync::mpsc::Receiver<String>,
 ) -> RoadResult<()> {
+    let debug_keys = std::env::var("ROADBOARD_DEBUG_KEYS").is_ok();
+    let dlog = |msg: String| {
+        if debug_keys {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/roadboard-keys.log") {
+                let _ = writeln!(f, "{} {msg}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+            }
+        }
+    };
+    if debug_keys { dlog("loop start".into()); }
     loop {
         terminal.draw(|f| draw(f, ui))?;
         // Block briefly for a key on the main thread; broadcast file events are
         // folded in between polls.
-        if event::poll(std::time::Duration::from_millis(200))?
-            && let Ok(Event::Key(k)) = event::read()
-        {
-            handle_key(terminal, client, ui, file_events, k)?;
+        if event::poll(std::time::Duration::from_millis(200))? {
+            let mut should_quit = false;
+            match event::read() {
+                Ok(Event::Key(k)) => {
+                    if debug_keys { dlog(format!("KEY code={:?} kind={:?} mods={:?}", k.code, k.kind, k.modifiers)); }
+                    if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat {
+                        should_quit = handle_key(terminal, client, ui, file_events, k)?;
+                    }
+                }
+                Ok(other) => { if debug_keys { dlog(format!("OTHER EVENT {other:?}")); } }
+                Err(e) => { if debug_keys { dlog(format!("READ ERR {e}")); } }
+            }
+            if should_quit {
+                return Ok(());
+            }
         }
         let mut changed = false;
         while let Ok(fe) = file_events.try_recv() {
@@ -245,16 +266,17 @@ fn loop_main(
     }
 }
 
+/// Handle one key. Returns Ok(true) when the TUI should quit.
 fn handle_key(
     terminal: &mut ratatui::DefaultTerminal,
     client: &mut Client,
     ui: &mut Ui,
     _events: &std::sync::mpsc::Receiver<String>,
     key: crossterm::event::KeyEvent,
-) -> RoadResult<()> {
+) -> RoadResult<bool> {
     let _ = terminal;
-    if key.kind != KeyEventKind::Press {
-        return Ok(());
+    if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
+        return Ok(false);
     }
 
     // Cold-start id-assignment prompt (modal): strict y/n, anything else ignored.
@@ -278,11 +300,11 @@ fn handle_key(
             // q/Esc quits the whole TUI (always-available escape); other keys
             // are ignored so a stray keypress can't accidentally skip.
             KeyCode::Char('q') | KeyCode::Esc => {
-                return Ok(());
+                return Ok(true);
             }
             _ => {}
         }
-        return Ok(());
+        return Ok(false);
     }
 
         // New-task title composition: Enter creates, Esc cancels.
@@ -310,7 +332,7 @@ fn handle_key(
                 }
                 _ => {}
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Comment composition captures text keys; Enter/Esc close it.
@@ -334,7 +356,7 @@ fn handle_key(
                 KeyCode::Char(c) => buf.push(c),
                 _ => {}
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Confirm gate has its own keys.
@@ -371,13 +393,13 @@ fn handle_key(
                 KeyCode::Char('y') if !ui.confirm.needs_binding => do_dispatch(client, ui)?,
                 _ => {}
             }
-            return Ok(());
+            return Ok(false);
         }
 
         // Help: any key returns to the tree.
         if ui.view == View::Help {
             ui.view = View::Tree;
-            return Ok(());
+            return Ok(false);
         }
         // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
         if ui.view != View::Tree {
@@ -396,11 +418,11 @@ fn handle_key(
                 KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
                 _ => {}
             }
-            return Ok(());
+            return Ok(false);
         }
 
         match key.code {
-            KeyCode::Char('q') => return Ok(()),
+            KeyCode::Char('q') => return Ok(true),
             KeyCode::Char('j') | KeyCode::Down => ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor + 1),
             KeyCode::Char('k') | KeyCode::Up => ui.cursor = ui.cursor.saturating_sub(1),
             KeyCode::Char('g') => ui.cursor = 0,
@@ -434,7 +456,7 @@ fn handle_key(
             _ => {}
         }
 
-        Ok(())
+        Ok(false)
 }
 
 fn begin_compose(ui: &mut Ui) {
