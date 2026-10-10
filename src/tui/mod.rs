@@ -277,7 +277,7 @@ fn handle_key(
         return Ok(());
     }
 
-    // Cold-start id-assignment prompt (modal).
+    // Cold-start id-assignment prompt (modal): strict y/n, anything else ignored.
     if let Some(n) = ui.id_prompt {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -291,13 +291,13 @@ fn handle_key(
                     Err(e) => ui.status = format!("error: {e}"),
                 }
             }
-            _ => {
-                // Any other key dismisses for this session.
+            KeyCode::Char('n') | KeyCode::Char('N') => {
                 ui.id_prompt = None;
                 ui.status = format!("skipped id assignment ({n} tasks unnumbered); use state keys or add to mint per task");
             }
+            // Any other key: keep the prompt up (no accidental skip).
+            _ => {}
         }
-        let _ = n;
         return Ok(());
     }
 
@@ -1013,8 +1013,8 @@ fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize)
         Line::from(vec![
             Span::styled(" y ", Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::raw(" assign all   "),
-            Span::styled(" any other key ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
-            Span::raw(" skip (you can still mint one at a time)"),
+            Span::styled(" n ", Style::default().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::raw(" skip   (other keys ignored)"),
         ]),
     ])
     .block(
