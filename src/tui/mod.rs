@@ -201,30 +201,13 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
 
     let mut terminal = ratatui::init();
 
-    // Dedicated keyboard thread: blocking crossterm read off the UI loop, so key
-    // delivery never depends on poll timing and can't starve socket events.
-    let (key_tx, key_rx) = std::sync::mpsc::channel::<crossterm::event::KeyEvent>();
-    let _key_thread = std::thread::spawn(move || loop {
-        match event::read() {
-            Ok(Event::Key(k)) => {
-                if key_tx.send(k).is_err() {
-                    break;
-                }
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    });
-
-    // Always restore the terminal, even on error.
-    let result = loop_main(&mut terminal, &mut client, &mut ui, &event_rx, &key_rx);
+    // IMPORTANT: read crossterm on the MAIN thread. On macOS the tty input
+    // source is tied to the thread that entered raw mode; reading from a worker
+    // thread silently drops keys in real terminals (works in pty emulators).
+    // The socket event thread above never touches the tty.
+    let result = loop_main(&mut terminal, &mut client, &mut ui, &event_rx);
     ratatui::restore();
     result
-}
-
-/// A key press delivered by the dedicated reader thread.
-enum UiEvent {
-    Key(crossterm::event::KeyEvent),
 }
 
 fn loop_main(
@@ -232,24 +215,21 @@ fn loop_main(
     client: &mut Client,
     ui: &mut Ui,
     file_events: &std::sync::mpsc::Receiver<String>,
-    key_events: &std::sync::mpsc::Receiver<crossterm::event::KeyEvent>,
 ) -> RoadResult<()> {
     loop {
         terminal.draw(|f| draw(f, ui))?;
-        // Wait up to 200ms for a key; meanwhile fold any file events.
-        let mut ev: Option<UiEvent> = match key_events.recv_timeout(std::time::Duration::from_millis(200)) {
-            Ok(k) => Some(UiEvent::Key(k)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
-        };
+        // Block briefly for a key on the main thread; broadcast file events are
+        // folded in between polls.
+        if event::poll(std::time::Duration::from_millis(200))?
+            && let Ok(Event::Key(k)) = event::read()
+        {
+            handle_key(terminal, client, ui, file_events, k)?;
+        }
         let mut changed = false;
         while let Ok(fe) = file_events.try_recv() {
             if fe == "tree_changed" {
                 changed = true;
             }
-        }
-        if let Some(UiEvent::Key(k)) = ev.take() {
-            handle_key(terminal, client, ui, file_events, k)?;
         }
         if changed
             && ui.composing.is_none()
