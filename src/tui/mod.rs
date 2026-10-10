@@ -295,7 +295,11 @@ fn handle_key(
                 ui.id_prompt = None;
                 ui.status = format!("skipped id assignment ({n} tasks unnumbered); use state keys or add to mint per task");
             }
-            // Any other key: keep the prompt up (no accidental skip).
+            // q/Esc quits the whole TUI (always-available escape); other keys
+            // are ignored so a stray keypress can't accidentally skip.
+            KeyCode::Char('q') | KeyCode::Esc => {
+                return Ok(());
+            }
             _ => {}
         }
         return Ok(());
@@ -994,7 +998,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
 
 fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize) {
     use ratatui::widgets::{Clear, Padding};
-    let w = (area.width.saturating_mul(7) / 10).clamp(46, 90);
+    let w = (area.width.saturating_mul(8) / 10).clamp(52, 96);
     let h = 7u16;
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 3;
@@ -1014,7 +1018,9 @@ fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize)
             Span::styled(" y ", Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::raw(" assign all   "),
             Span::styled(" n ", Style::default().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD)),
-            Span::raw(" skip   (other keys ignored)"),
+            Span::raw(" skip   "),
+            Span::styled(" q/Esc ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
+            Span::raw(" quit   (other keys ignored)"),
         ]),
     ])
     .block(

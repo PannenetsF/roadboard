@@ -25,6 +25,15 @@ STUB="$SB/bin"
 ROADMAP_REL="$WORK/roadmap.md"
 
 reset() {
+  # Reap detached sandbox daemons left by earlier TUI runs. Identify them by
+  # the socket they listen on (the sandbox .sandbox data dir), not cwd — cwd is
+  # inherited from whatever kicked the daemon and is unreliable.
+  for pid in $(pgrep -f 'roadboard/target.*/roadboard daemon run' 2>/dev/null); do
+    if lsof -p "$pid" 2>/dev/null | grep -q "$SB/data/roadboard/roadboard.sock"; then
+      kill -9 "$pid" 2>/dev/null
+    fi
+  done
+  sleep 0.1
   rm -rf "$SB"
   mkdir -p "$WORK" "$DATA" "$CFG" "$STUB" "$SB/workspace-proj" "$SB/other-repo"
   cp "$ROOT/scripts/demo-roadmap.md" "$ROADMAP_REL"
