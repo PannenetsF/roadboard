@@ -137,11 +137,18 @@ Resolution order (highest first):
 3. a chain-level `[[chains]]` config whose `name` equals the `## heading`;
 4. the global `[dispatch]` defaults.
 
-Preview the resolved location without launching anything:
+''Preview the resolved location without launching anything:
 
 ```sh
-roadboard where r12
+roadboard where r12           # show cwd/harness/timeout + open workspaces + fix hints
+roadboard bind r12 /path/repo # write that cwd into the node's detail frontmatter
 ```
+
+When nothing resolves to a valid directory, `where` lists the open herdr
+workspaces you can bind and prints the exact fixes. In the TUI, pressing Enter
+on a task opens a confirmation gate: with no valid cwd it shows the open
+workspaces to pick (Enter binds the highlighted cwd into the note, `e` edits the
+note); with a valid cwd it shows the target and requires `y` to dispatch.
 
 Dispatch refuses to start when the resolved cwd does not exist. For the
 workspace, M0 reuses an already-open workspace operating in that cwd (exact

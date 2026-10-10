@@ -240,4 +240,33 @@ impl<'a> Dispatcher<'a> {
         }
         Ok(best.map(|(_, ws)| ws))
     }
+
+    /// Distinct open workspaces with one representative cwd each, for the
+    /// "pick a space to bind" prompt. Best-effort: returns [] when herdr is
+    /// unavailable.
+    pub fn open_workspaces(&self) -> Vec<OpenWorkspace> {
+        let panes = match self.herdr.panes(None) {
+            Ok(p) => p,
+            Err(_) => return Vec::new(),
+        };
+        let mut out: Vec<OpenWorkspace> = Vec::new();
+        for p in panes {
+            if p.cwd.is_empty() || out.iter().any(|w: &OpenWorkspace| w.workspace_id == p.workspace_id) {
+                continue;
+            }
+            let label = p.terminal_title.clone();
+            out.push(OpenWorkspace { workspace_id: p.workspace_id.clone(), cwd: p.cwd.clone(), focused: p.focused, label });
+        }
+        out.sort_by(|a, b| b.focused.cmp(&a.focused).then_with(|| a.workspace_id.cmp(&b.workspace_id)));
+        out
+    }
+}
+
+/// An open workspace offered as a bind target.
+#[derive(Clone, Debug)]
+pub struct OpenWorkspace {
+    pub workspace_id: String,
+    pub cwd: String,
+    pub focused: bool,
+    pub label: String,
 }

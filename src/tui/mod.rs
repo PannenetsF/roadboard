@@ -93,6 +93,8 @@ enum View {
     Tree,
     Detail,
     Comments,
+    /// Pre-dispatch confirmation / binding gate.
+    Confirm,
 }
 
 struct Ui {
@@ -108,6 +110,29 @@ struct Ui {
     comments: Vec<CommentView>,
     /// When Some, the user is typing a comment; keystrokes append here.
     composing: Option<String>,
+    /// Pre-dispatch confirmation state.
+    confirm: ConfirmView,
+}
+
+#[derive(Default, Clone)]
+struct ConfirmView {
+    id: String,
+    cwd: String,
+    cwd_exists: bool,
+    harness: String,
+    timeout: u64,
+    needs_binding: bool,
+    workspaces: Vec<WsItem>,
+    /// Selected row in the open-workspaces list (for `b`/Enter bind).
+    ws_cursor: usize,
+}
+
+#[derive(Default, Clone, serde::Deserialize)]
+struct WsItem {
+    workspace_id: String,
+    cwd: String,
+    focused: bool,
+    label: String,
 }
 
 #[derive(Default, Clone)]
@@ -140,6 +165,7 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         detail: DetailView::default(),
         comments: Vec::new(),
         composing: None,
+        confirm: ConfirmView::default(),
     };
     refresh(&mut client, &mut ui)?;
 
@@ -182,6 +208,43 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
             continue;
         }
 
+        // Confirm gate has its own keys.
+        if ui.view == View::Confirm {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+                    ui.view = View::Tree;
+                    ui.status.clear();
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !ui.confirm.workspaces.is_empty() {
+                        ui.confirm.ws_cursor =
+                            clamp_cursor(ui.confirm.workspaces.len(), ui.confirm.ws_cursor + 1);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    ui.confirm.ws_cursor = ui.confirm.ws_cursor.saturating_sub(1);
+                }
+                KeyCode::Char('r') => load_confirm(client, ui)?,
+                KeyCode::Char('e') => {
+                    // Open the detail note to hand-write a binding, then refresh.
+                    let id = ui.confirm.id.clone();
+                    let _ = client.call(&Request::OpenDetail { target: NodeTarget::Id(id) });
+                    ui.status = "detail note ensured in Obsidian; add a cwd: line, then r to reload".into();
+                }
+                KeyCode::Char('b') => bind_selected_workspace(client, ui)?,
+                KeyCode::Enter => {
+                    if ui.confirm.needs_binding {
+                        bind_selected_workspace(client, ui)?;
+                    } else {
+                        do_dispatch(client, ui)?;
+                    }
+                }
+                KeyCode::Char('y') if !ui.confirm.needs_binding => do_dispatch(client, ui)?,
+                _ => {}
+            }
+            continue;
+        }
+
         // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
         if ui.view != View::Tree {
             match key.code {
@@ -194,7 +257,7 @@ fn loop_main(terminal: &mut ratatui::DefaultTerminal, client: &mut Client, ui: &
                 KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
                     View::Detail => load_detail(client, ui)?,
                     View::Comments => load_comments(client, ui)?,
-                    View::Tree => {}
+                    View::Confirm | View::Tree => {}
                 },
                 KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
                 _ => {}
@@ -405,14 +468,72 @@ fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         ui.status = "no id yet — set a state first to mint one".into();
         return Ok(());
     };
-    match client.call(&Request::Dispatch(DispatchReq {
+    // Enter opens the confirmation/binding gate rather than dispatching.
+    ui.confirm = ConfirmView { id, ..Default::default() };
+    ui.view = View::Confirm;
+    ui.scroll = 0;
+    load_confirm(client, ui)
+}
+
+/// Populate the pre-dispatch gate from ResolveBinding.
+fn load_confirm(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let id = ui.confirm.id.clone();
+    match client.call(&Request::ResolveBinding { id: id.clone() }) {
+        Ok(v) => {
+            ui.confirm.cwd = v["cwd"].as_str().unwrap_or("").to_string();
+            ui.confirm.cwd_exists = v["cwd_exists"].as_bool().unwrap_or(false);
+            ui.confirm.harness = v["harness"].as_str().unwrap_or("-").to_string();
+            ui.confirm.timeout = v["timeout_minutes"].as_u64().unwrap_or(0);
+            ui.confirm.needs_binding = v["needs_binding"].as_bool().unwrap_or(false);
+            ui.confirm.workspaces = serde_json::from_value(v["open_workspaces"].clone())
+                .unwrap_or_default();
+            if ui.confirm.ws_cursor >= ui.confirm.workspaces.len() {
+                ui.confirm.ws_cursor = 0;
+            }
+            ui.status = if ui.confirm.needs_binding {
+                "no valid cwd — pick a workspace (j/k, Enter) to bind, or e to edit note".into()
+            } else {
+                "y/Enter dispatch · q cancel · b bind another workspace".into()
+            };
+        }
+        Err(e) => {
+            ui.view = View::Tree;
+            ui.status = format!("error: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Bind the highlighted open workspace's cwd into the node's detail note.
+fn bind_selected_workspace(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let Some(ws) = ui.confirm.workspaces.get(ui.confirm.ws_cursor).cloned() else {
+        ui.status = "no open workspaces to bind; open the target herdr workspace first".into();
+        return Ok(());
+    };
+    let id = ui.confirm.id.clone();
+    match client.call(&Request::BindCwd { id: id.clone(), cwd: ws.cwd.clone() }) {
+        Ok(_) => {
+            ui.status = format!("bound {id} -> {} ({})", ws.workspace_id, ws.cwd);
+            load_confirm(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+/// Actually dispatch after the user confirms a valid binding.
+fn do_dispatch(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let id = ui.confirm.id.clone();
+    let res = client.call(&Request::Dispatch(DispatchReq {
         id: id.clone(),
         stage: None,
         harness: None,
         cwd: None,
         resume: false,
         workspace: std::env::var("HERDR_WORKSPACE_ID").ok(),
-    })) {
+    }));
+    ui.view = View::Tree;
+    match res {
         Ok(v) => ui.status = format!("dispatch {id}: {v}"),
         Err(e) => ui.status = format!("error: {e}"),
     }
@@ -502,6 +623,73 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 (title, body, (ui.scroll, 0))
             }
         }
+        View::Confirm => {
+            let c = &ui.confirm;
+            let title = format!(" dispatch {} — confirm ", c.id);
+            let mut body: Vec<Line> = Vec::new();
+            let cwd_style = if c.cwd_exists {
+                Style::default().fg(Color::Green)
+            } else {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            };
+            body.push(Line::from(vec![
+                Span::styled("cwd:     ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(if c.cwd.is_empty() { "<unset>".into() } else { c.cwd.clone() }, cwd_style),
+            ]));
+            body.push(Line::from(format!("harness: {}", c.harness)));
+            body.push(Line::from(format!("timeout: {} min", c.timeout)));
+            body.push(Line::from(""));
+
+            if c.needs_binding {
+                body.push(Line::from(Span::styled(
+                    "⚠ no valid cwd bound. Choose an open workspace to bind it:",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+                body.push(Line::from(""));
+                if c.workspaces.is_empty() {
+                    body.push(Line::from(Span::styled(
+                        "(no open workspaces — open the target repo in herdr, then r to reload)",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                } else {
+                    for (i, w) in c.workspaces.iter().enumerate() {
+                        let marker = if i == c.ws_cursor { "▶" } else if w.focused { "*" } else { " " };
+                        let sty = if i == c.ws_cursor {
+                            Style::default().bg(Color::DarkGray).fg(Color::Black)
+                        } else if w.focused {
+                            Style::default().fg(Color::Cyan)
+                        } else {
+                            Style::default()
+                        };
+                        body.push(Line::from(Span::styled(
+                            format!(" {marker} {:<5} {:<20} {}", w.workspace_id, w.label, w.cwd),
+                            sty,
+                        )));
+                    }
+                    body.push(Line::from(""));
+                    body.push(Line::from(Span::styled(
+                        "j/k move · Enter/b bind selected cwd · e edit detail note · r reload · q cancel",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            } else {
+                body.push(Line::from(Span::styled(
+                    "press y or Enter to dispatch an agent to this cwd; q cancels; b rebinds",
+                    Style::default().fg(Color::Green),
+                )));
+                if !c.workspaces.is_empty() {
+                    body.push(Line::from(""));
+                    body.push(Line::from(Span::styled("open workspaces:", Style::default().fg(Color::DarkGray))));
+                    for w in c.workspaces.iter().take(8) {
+                        let mark = if w.focused { "*" } else { " " };
+                        body.push(Line::from(Span::raw(format!(
+                            " {mark} {:<5} {}", w.workspace_id, w.cwd
+                        ))));
+                    }
+                }
+            }
+            (title, body, (0, 0))
+        }
     };
 
     let body = Paragraph::new(body_lines)
@@ -534,6 +722,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             View::Tree => "Space=open  >=ready  /=started  !=blocked  ?=review  x=done  -=cancel   |  e detail · c comments · Enter run · q quit".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
+            View::Confirm => "y dispatch · b/Enter bind selected · j/k choose · e edit note · r reload · q cancel".to_string(),
         }
     };
     let legend = Paragraph::new(Line::from(Span::styled(legend_text, Style::default().fg(Color::DarkGray))));

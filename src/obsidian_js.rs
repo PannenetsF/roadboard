@@ -91,6 +91,13 @@ const TEMPLATE: &str = r#"
       await app.vault.create(cf.path, cf.content || "");
     }
 
+    // Overwrite files that already exist (detail note frontmatter edits).
+    for (const ow of (O.overwrite_files || [])) {
+      const ofile = app.vault.getAbstractFileByPath(ow.path);
+      if (!ofile) return fail("not_found", ow.path);
+      await app.vault.process(ofile, () => ow.content || "");
+    }
+
     if (!O.path) return fail("bad_op", "missing path");
     const file = app.vault.getAbstractFileByPath(O.path);
     if (!file) return fail("not_found", O.path);

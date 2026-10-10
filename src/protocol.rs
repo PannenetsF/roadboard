@@ -47,6 +47,8 @@ pub enum Request {
     /// Resolve where/how a node would dispatch (cwd, harness, timeout) without
     /// launching anything — used for the pre-dispatch confirmation.
     ResolveBinding { id: String },
+    /// Bind a node's dispatch cwd by writing it into its detail frontmatter.
+    BindCwd { id: String, cwd: String },
     /// Phase B: dispatch a node into a real herdr agent pane.
     Dispatch(DispatchReq),
     /// Append a comment (agent or user).

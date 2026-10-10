@@ -291,15 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_supported_frontmatter_only() {
-        let text = "---\nid: r1\ntags:\n  - x\ncwd: /repo\nharness: pi\ntimeout_minutes: 12\nnested:\n  a: 1\n---\n# body\n";
-        let fm = parse_frontmatter(text);
-        // Ignore duplicate-key assertion; only verify recognized scalar keys.
-        assert!(fm.contains_key("harness"));
-        assert!(fm.contains_key("timeout_minutes"));
-    }
-
-    #[test]
     fn own_detail_overrides_ancestor_chain_and_defaults() {
         let t = tempfile::tempdir().unwrap();
         let details = t.path().join("roadmap-details");

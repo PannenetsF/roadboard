@@ -75,6 +75,8 @@ pub enum Cmd {
     /// Show where a node would dispatch (cwd/harness/timeout/workspace) without
     /// launching an agent — the pre-dispatch confirmation.
     Where { id: String },
+    /// Bind a node's dispatch cwd (writes it into its detail frontmatter).
+    Bind { id: String, cwd: String },
     /// List comments for a node (JSON).
     Comments { id: String },
     /// Print the agent skill (SKILL.md body).
@@ -206,6 +208,11 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             print_binding(&v);
             Ok(())
         }),
+        Cmd::Bind { id, cwd } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::BindCwd { id, cwd })?;
+            println!("bound: {v}");
+            Ok(())
+        }),
         Cmd::Comments { id } => with_daemon(&paths, |c| {
             let v = c.call(&Request::ListComments { id })?;
             println!("{v}");
@@ -308,14 +315,16 @@ where
 
 /// Human-readable pre-dispatch resolution (from ResolveBinding).
 fn print_binding(v: &serde_json::Value) {
-    let cwd = v["cwd"].as_str().unwrap_or("<unset>");
-    let exists = v["cwd_exists"].as_bool().unwrap_or(false);
-    let harness = v["cwd"].as_str().map(|_| v["harness"].as_str().unwrap_or("-")).unwrap_or("-");
-    let timeout = v["timeout_minutes"].as_u64().unwrap_or(0);
-    println!("node:    {}", v["id"].as_str().unwrap_or("?"));
-    println!("cwd:     {cwd}{}", if exists { "" } else { "   ⚠ MISSING DIR" });
-    println!("harness: {harness}");
-    println!("timeout: {timeout} min");
+    let id = v["id"].as_str().unwrap_or("?");
+    let cwd_exists = v["cwd_exists"].as_bool().unwrap_or(false);
+    let needs_binding = v["needs_binding"].as_bool().unwrap_or(false);
+    println!("node:    {}", id);
+    match v["cwd"].as_str() {
+        Some(cwd) => println!("cwd:     {cwd}{}", if cwd_exists { "" } else { "   ⚠ MISSING DIR" }),
+        None => println!("cwd:     <unset>"),
+    }
+    println!("harness: {}", v["harness"].as_str().unwrap_or("-"));
+    println!("timeout: {} min", v["timeout_minutes"].as_u64().unwrap_or(0));
     if let Some(s) = v["sources"].as_object() {
         for k in ["cwd", "harness", "timeout_minutes"] {
             if let Some(src) = s.get(k).and_then(|x| x.as_str()) {
@@ -323,14 +332,35 @@ fn print_binding(v: &serde_json::Value) {
             }
         }
     }
-    if let Some(ws) = v["workspace"].as_object() {
-        if let Some(m) = ws.get("matched").and_then(|x| x.as_str()) {
-            println!("workspace: {m} (matched by cwd)");
-        } else if let Some(f) = ws.get("focused").and_then(|x| x.as_str()) {
-            println!("workspace: {f} (no cwd match; will use focused)");
-        } else {
-            println!("workspace: ⚠ none matched/focused — open the target workspace");
+
+    // Open workspaces the user could reuse / bind to.
+    if let Some(ws) = v["open_workspaces"].as_array()
+        && !ws.is_empty()
+    {
+        println!("open workspaces:");
+        for w in ws {
+            let mark = if w["focused"].as_bool().unwrap_or(false) { "*" } else { " " };
+            println!(
+                " {mark} {:<5} {:<24} {}",
+                w["workspace_id"].as_str().unwrap_or("?"),
+                w["label"].as_str().unwrap_or(""),
+                w["cwd"].as_str().unwrap_or(""),
+            );
         }
+    } else {
+        println!("open workspaces: (none reachable)");
+    }
+
+    if needs_binding {
+        println!();
+        println!("⚠ no valid cwd is bound to this node/ancestor/chain. Fix one of:");
+        println!("  • open the target herdr workspace, then bind it: roadboard bind {id} <cwd>");
+        println!("  • add a cwd line to the detail note frontmatter (roadboard detail {id})");
+        println!("  • set a [[chains]] cwd for this chain in ~/.config/roadboard/config.toml");
+    } else if let Some(m) = v["workspace"]["matched"].as_str() {
+        println!("dispatch will reuse workspace {m} (matched by cwd)");
+    } else if let Some(f) = v["focused_workspace"].as_str() {
+        println!("no workspace matches the cwd; dispatch would fall back to focused workspace {f}");
     }
 }
 

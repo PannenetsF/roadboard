@@ -170,6 +170,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::OpenDetail { .. } => 4,
         Request::GetDetail { .. } => 11,
         Request::ResolveBinding { .. } => 12,
+        Request::BindCwd { .. } => 13,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -318,34 +319,80 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             let resolved = crate::binding::resolve(&loaded.tree, &app.cfg, id.as_str(), &|node| {
                 crate::paths::detail_path(&roadmap, node)
             });
-            // Which open workspace matches the resolved cwd (M0: reuse only).
-            // Workspace discovery is best-effort: a broken/absent herdr must not
-            // hide the cwd/harness resolution, so swallow lookup errors here.
-            let matched_ws = match resolved.cwd.as_ref() {
-                Some(c) => {
-                    let disp = crate::dispatch::Dispatcher {
-                        cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
-                        gateway: &app.gateway, store: &app.store,
-                    };
-                    let m = disp.workspace_for_cwd(c).ok().flatten();
-                    let focused = app.herdr.focused_workspace().ok().flatten();
-                    serde_json::json!({ "matched": m, "focused": focused })
-                }
-                None => serde_json::json!({ "matched": null, "focused": app.herdr.focused_workspace().ok().flatten() }),
+            // Which open workspace matches the resolved cwd (M0: reuse only),
+            // plus the full list of open workspaces to offer as bind targets.
+            // Best-effort: a broken/absent herdr must not hide resolution.
+            let (matched_ws, open_ws, focused) = {
+                let disp = crate::dispatch::Dispatcher {
+                    cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
+                    gateway: &app.gateway, store: &app.store,
+                };
+                let open = disp.open_workspaces();
+                let focused = open.iter().find(|w| w.focused).map(|w| w.workspace_id.clone());
+                let matched = resolved
+                    .cwd
+                    .as_ref()
+                    .and_then(|c| disp.workspace_for_cwd(c).ok().flatten());
+                let list = open
+                    .iter()
+                    .map(|w| serde_json::json!({
+                        "workspace_id": w.workspace_id,
+                        "cwd": w.cwd,
+                        "focused": w.focused,
+                        "label": w.label,
+                    }))
+                    .collect::<Vec<_>>();
+                (serde_json::json!({ "matched": matched, "focused": focused }), list, focused)
             };
+            let needs_binding = resolved
+                .cwd
+                .as_ref()
+                .map(|c| !c.is_dir())
+                .unwrap_or(true);
             Ok(serde_json::json!({
                 "id": id,
                 "cwd": resolved.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
                 "cwd_exists": resolved.cwd.as_ref().map(|p| p.is_dir()).unwrap_or(false),
                 "harness": resolved.harness,
                 "timeout_minutes": resolved.timeout_minutes,
+                "needs_binding": needs_binding,
                 "sources": {
                     "cwd": resolved.sources.cwd.map(srclabel),
                     "harness": resolved.sources.harness.map(srclabel),
                     "timeout_minutes": resolved.sources.timeout_minutes.map(srclabel),
                 },
                 "workspace": matched_ws,
+                "focused_workspace": focused,
+                "open_workspaces": open_ws,
             }))
+        }
+
+        Request::BindCwd { id, cwd } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            let cwd = std::path::PathBuf::from(cwd);
+            if !cwd.is_dir() {
+                return Err(crate::RoadError::Other(format!(
+                    "cwd does not exist: {} — open that workspace first",
+                    cwd.display()
+                )));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let title = loaded
+                .tree
+                .find(id.as_str())
+                .map(|r| r.node.text.clone())
+                .unwrap_or_else(|| id.clone());
+            crate::details::set_binding(
+                &app.gateway,
+                &app.cfg.path,
+                id.as_str(),
+                &title,
+                "cwd",
+                &cwd.to_string_lossy(),
+            )?;
+            Ok(serde_json::json!({"id": id, "cwd": cwd.to_string_lossy()}))
         }
 
         Request::Dispatch(d) => {
