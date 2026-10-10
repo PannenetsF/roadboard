@@ -148,6 +148,13 @@ impl Store {
     /// Replace the full snapshot set atomically: the whole reconcile runs in
     /// one transaction so a failure midway can never leave a partial snapshot.
     /// Vanished rows are kept (tombstones; they may reappear).
+    /// Remove a node row (and its detail path binding) after a hard delete.
+    /// Comments/runs history is intentionally retained as an audit trail.
+    pub fn delete_node_if_present(&self, id: &str) -> RoadResult<()> {
+        self.conn.execute("DELETE FROM nodes WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     pub fn reconcile_tree(&self, tree: &Tree) -> RoadResult<()> {
         struct Snap {
             id: String,

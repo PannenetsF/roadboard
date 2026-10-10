@@ -114,10 +114,26 @@ fn find_by_line(nodes: &[crate::model::Node], line: usize) -> Option<&crate::mod
 /// and all descendants), computed from the raw line slice. `indent` is the
 /// node's own indent string. Subtree ends just before the next line whose
 /// indent is <= the node's and that is a bullet/heading (not fence/prose).
-fn subtree_end_line(raw: &[String], node: &crate::model::Node) -> usize {    let depth = node.indent.chars().count();
+/// First source line strictly after a node's entire subtree (its own line and
+/// all descendants), computed from the raw line slice. Like the parser this is
+/// fence-aware: bullets/headings inside a ``` block never terminate the range,
+/// and a fence-open line inside the subtree is part of it (so deleting the node
+/// can't leave an unmatched fence that swallows the rest of the file).
+fn subtree_end_line(raw: &[String], node: &crate::model::Node) -> usize {
+    let depth = node.indent.chars().count();
+    let mut in_fence = false;
     let mut i = node.line + 1;
     while i < raw.len() {
         let l = raw[i].as_str();
+        if l.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            i += 1;
+            continue;
+        }
+        if in_fence {
+            i += 1;
+            continue;
+        }
         let trimmed = l.trim_start();
         if trimmed.starts_with("## ") {
             break;
@@ -189,13 +205,34 @@ pub fn create_task(
 
     let bullet = format!("- [ ] {}  [[{}]]", text, id);
 
+    // Legacy-anchor migration: when adding a child under a node whose id lives
+    // ONLY on a standalone `^id` line, attaching the child between the bullet and
+    // that anchor would break id attachment. Inline-ize the parent first so its
+    // id follows the bullet regardless of inserted children.
+    let mut pre_edits: Vec<crate::obsidian::Edit> = Vec::new();
+    if as_child {
+        let parent_line = raw.get(target.line).map(String::as_str).unwrap_or("");
+        let inline_re = regex::Regex::new(&format!(r"\[\[{}(?:\|[^]]*)?\]\]", regex::escape(target_id))).unwrap();
+        if !inline_re.is_match(parent_line) {
+            pre_edits.push(crate::obsidian::Edit::AttachId {
+                line: target.line,
+                id: target_id.to_string(),
+            });
+        }
+    }
+
     // Detail note first (so the inline link resolves once the line lands).
     let rel = crate::details::ensure(gateway, roadmap_path, &id, text)?;
-    gateway.apply(&[crate::obsidian::Edit::InsertLine {
+    let mut edits = pre_edits;
+    edits.push(crate::obsidian::Edit::InsertLine {
         line: insert_line,
         text: bullet,
         indent,
-    }])?;
+    });
+    // AttachId (parent line) and InsertLine target different lines; apply in
+    // one batch (InsertLine index is against the pre-attach file layout, and
+    // attach modifies a different line than the insertion point).
+    gateway.apply(&edits)?;
 
     // Confirm the new node parses with its id.
     let after = load(roadmap_path)?;
@@ -274,13 +311,10 @@ pub fn rename_task(
     if text.is_empty() {
         return Err(crate::RoadError::Other("new text is empty".into()));
     }
-    let node = loaded
-        .tree
-        .find(id)
-        .ok_or_else(|| crate::RoadError::NotFound(format!("node {id}")))?
-        .node
-        .clone();
-    gateway.apply(&[crate::obsidian::Edit::ReplaceText { line: node.line, text: text.to_string() }])?;
+    if loaded.tree.find(id).is_none() {
+        return Err(crate::RoadError::NotFound(format!("node {id}")));
+    }
+    gateway.apply(&[crate::obsidian::Edit::ReplaceText { anchor: id.to_string(), text: text.to_string() }])?;
     let after = load(roadmap_path)?;
     let ok = after.tree.find(id).map(|r| r.node.text == text).unwrap_or(false);
     if !ok {
@@ -309,7 +343,7 @@ pub fn soft_delete(
 }
 
 /// Hard-delete: remove the node's bullet line and all descendant lines.
-/// Refuses when the node has an open run in the ledger.
+/// Refuses when the node OR ANY descendant has an open run in the ledger.
 pub fn hard_delete(
     gateway: &crate::obsidian::Gateway,
     store: &Store,
@@ -317,24 +351,64 @@ pub fn hard_delete(
     roadmap_path: &std::path::Path,
     id: &str,
 ) -> RoadResult<usize> {
-    if store.open_run(id)?.is_some() {
-        return Err(crate::RoadError::Dispatch(
-            "node has an open run; wait for it to finish before hard delete".into(),
-        ));
-    }
     let node = loaded
         .tree
         .find(id)
         .ok_or_else(|| crate::RoadError::NotFound(format!("node {id}")))?
         .node
         .clone();
+
+    // Re-read the raw file under the caller-held snapshot and compute the range;
+    // check open runs for every node that will be removed.
     let raw: Vec<String> = std::fs::read_to_string(roadmap_path)?
         .split('\n')
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
     let end = subtree_end_line(&raw, &node);
-    let targets: Vec<usize> = (node.line..end).collect();
+    let range = node.line..end;
+
+    // Collect ids of any node whose bullet line falls inside the removal range
+    // (target + descendants) and refuse if any has an open run.
+    for r in loaded.tree.walk() {
+        if let Some(nid) = &r.node.id
+            && range.contains(&r.node.line)
+            && store.open_run(nid.as_str())?.is_some()
+        {
+            return Err(crate::RoadError::Dispatch(format!(
+                "cannot hard-delete {id}: subtree node {nid_str} has an open run",
+                nid_str = nid.as_str()
+            )));
+        }
+    }
+
+    // Remember removed ids so we can unregister them afterward.
+    let removed_ids: Vec<String> = loaded
+        .tree
+        .walk()
+        .filter(|r| range.contains(&r.node.line))
+        .filter_map(|r| r.node.id.as_ref().map(|i| i.as_str().to_string()))
+        .collect();
+
+    let targets: Vec<usize> = range.clone().collect();
     let n = targets.len();
     gateway.apply(&[crate::obsidian::Edit::RemoveLines { lines: targets }])?;
+
+    // Confirm the target id is gone from the re-parsed file.
+    let after = load(roadmap_path)?;
+    if after.tree.find(id).is_some() {
+        return Err(crate::RoadError::Stale(format!(
+            "hard delete of {id} did not complete; refresh and retry"
+        )));
+    }
+
+    // Unregister removed nodes from the ledger so their ids can be reused safely
+    // and stale detail notes are removed from the vault.
+    for nid in &removed_ids {
+        let _ = store.delete_node_if_present(nid);
+        if let Ok(rel) = crate::details::rel_path(roadmap_path, nid) {
+            let abs = gateway.vault_root.join(&rel);
+            let _ = std::fs::remove_file(abs);
+        }
+    }
     Ok(n)
 }

@@ -493,3 +493,164 @@ fn comment_done_bind_to_open_run_node_only() {
         .unwrap_err();
     assert!(err.to_string().contains("no open run"), "{err}");
 }
+
+// ---- RenameTask / DeleteTask ----------------------------------------------
+
+/// Recursively find a node by id inside a `chains` JSON array.
+fn find_in_children<'a>(nodes: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+    for n in nodes.as_array().unwrap() {
+        if n["id"] == serde_json::json!(id) {
+            return Some(n);
+        }
+        if let Some(found) = find_in_children(&n["children"], id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_node<'a>(chains: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+    for chain in chains.as_array().unwrap() {
+        if let Some(found) = find_in_children(&chain["children"], id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn rename_task_preserves_id_and_reparses() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    let roadmap = s.vault.join("work/roadmap.md");
+
+    let v = client
+        .call(&Request::RenameTask { id: "r1".into(), text: "renamed task one".into() })
+        .unwrap();
+    assert_eq!(v["id"], "r1");
+    assert_eq!(v["renamed"], "renamed task one");
+
+    // File: body renamed; bracket mark and the legacy ^r1 anchor untouched.
+    let after = std::fs::read_to_string(&roadmap).unwrap();
+    assert!(after.contains("- [ ] renamed task one\n\t^r1\n"), "file:\n{after}");
+    assert!(!after.contains("- [ ] task one\n"));
+
+    // Re-parse via GetTree: same stable id, new text.
+    let tree = client.call(&Request::GetTree).unwrap();
+    let node = find_node(&tree["tree"]["chains"], "r1").expect("r1 should still resolve");
+    assert_eq!(node["text"], "renamed task one");
+    assert_eq!(node["id"], "r1");
+}
+
+#[test]
+fn delete_task_soft_sets_cancelled_mark() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    let roadmap = s.vault.join("work/roadmap.md");
+
+    let v = client
+        .call(&Request::DeleteTask { id: "r1".into(), hard: false })
+        .unwrap();
+    assert_eq!(v["hard"], false);
+    assert_eq!(v["mark"], "-");
+
+    // Structure preserved; only the bracket char changed to cancelled.
+    let after = std::fs::read_to_string(&roadmap).unwrap();
+    assert!(after.contains("- [-] task one\n\t^r1\n"), "file:\n{after}");
+    assert!(!after.contains("- [ ] task one\n"));
+}
+
+#[test]
+fn delete_task_hard_removes_leaf_and_parent_subtree() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    let roadmap = s.vault.join("work/roadmap.md");
+
+    // Modernize to inline ids (no legacy ^anchor lines) so subtree line counts
+    // are exact: "task two" -> r3, "task three" -> r4.
+    let v = client.call(&Request::EnsureAllIds).unwrap();
+    assert_eq!(v["count"], 2);
+
+    // Build a parent-with-children subtree under r3 ("task two").
+    let child = client
+        .call(&Request::AddTask { target_id: "r3".into(), text: "child task".into(), as_child: true })
+        .unwrap();
+    let child_id = child["id"].as_str().unwrap().to_string();
+    assert_eq!(child_id, "r5");
+
+    // Hard-delete the LEAF: exactly 1 line.
+    let v = client
+        .call(&Request::DeleteTask { id: child_id.clone(), hard: true })
+        .unwrap();
+    assert_eq!(v["removed_lines"], 1);
+
+    // Re-add a child, then hard-delete the PARENT: bullet + child = 2 lines.
+    // The hard-deleted r5 id is reused (it was removed from the file and is
+    // not registered in the store), so the second child is also r5.
+    let child2 = client
+        .call(&Request::AddTask { target_id: "r3".into(), text: "child task two".into(), as_child: true })
+        .unwrap();
+    assert_eq!(child2["id"], "r5");
+
+    let before = std::fs::read_to_string(&roadmap).unwrap();
+    assert!(
+        before.contains("- [ ] task two  [[r3]]\n\t- [ ] child task two  [[r5]]\n"),
+        "file:\n{before}"
+    );
+
+    let v = client
+        .call(&Request::DeleteTask { id: "r3".into(), hard: true })
+        .unwrap();
+    assert_eq!(v["removed_lines"], 2);
+
+    // File: the whole subtree is gone; surrounding nodes are intact.
+    let after = std::fs::read_to_string(&roadmap).unwrap();
+    assert!(!after.contains("task two"), "file:\n{after}");
+    assert!(!after.contains("child task two"));
+    assert!(after.contains("task three  [[r4]]"));
+    assert!(after.contains("ready task"));
+
+    // Surrounding nodes still resolve by id afterward; r3 is gone.
+    let tree = client.call(&Request::GetTree).unwrap();
+    let chains = &tree["tree"]["chains"];
+    assert!(find_node(chains, "r1").is_some());
+    assert!(find_node(chains, "r2").is_some());
+    assert!(find_node(chains, "r4").is_some());
+    assert!(find_node(chains, "r3").is_none());
+}
+
+#[test]
+fn delete_task_hard_refused_when_open_run_exists() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    client.call(&Request::GetTree).unwrap();
+
+    // Create an OPEN run for r1 directly in the store.
+    let db = s._tmp.path().join("data/roadboard/roadboard.db");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot) \
+             VALUES(11,'r1','claude','/tmp','{}','p')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Hard delete is refused while the run is open; the file is untouched.
+    let roadmap = s.vault.join("work/roadmap.md");
+    let before = std::fs::read_to_string(&roadmap).unwrap();
+    let err = client
+        .call(&Request::DeleteTask { id: "r1".into(), hard: true })
+        .unwrap_err();
+    assert!(err.to_string().contains("open run"), "{err}");
+    assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+}

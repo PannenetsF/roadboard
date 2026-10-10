@@ -103,16 +103,15 @@ const TEMPLATE: &str = r#"
           if (i < 0 || i > lines.length) throw { name: "stale", message: "insert out of range " + i };
           lines.splice(i, 0, (op.indent || "") + op.text);
         } else if (op.kind === "replace_text") {
-          const i = op.line;
-          const m = lines[i] && lines[i].match(BULLET);
-          if (!m) throw { name: "stale", message: "replace_text target moved at line " + i };
-          // m[1] = indent+"- [", m[2]=mark, m[3]="] <body incl inline id>"
-          // Preserve a trailing inline id wikilink if present.
-          const idm = m[3].match(/^(.*?)(\s*\[\[r\d+(?:\|[^\]]*)?\]\]\s*)$/s);
-          const tail = idm ? idm[2].replace(/\s+$/,"") : "";
-          lines[i] = m[1] + m[2] + "] " + op.text + (tail ? "  " + tail : "");
+          const f = findBullet(lines, op.anchor);
+          if (!f) throw { name: "stale", message: "replace_text bullet for " + op.anchor };
+          // m[1]=indent+"- [", m[2]=mark, m[3]="] <body incl inline id>".
+          // Preserve a trailing inline id wikilink (group 2 = link only, ws outside).
+          const idm = f.m[3].match(/^(.*?)\s*(\[\[r\d+(?:\|[^\]]*)?\]\])\s*$/s);
+          const tail = idm ? idm[2] : "";
+          lines[f.b] = f.m[1] + f.m[2] + "] " + op.text + (tail ? "  " + tail : "");
         } else if (op.kind === "remove_lines") {
-          const want = (op.lines||[]).slice().sort((a,b)=>b-a);
+          const want = [...new Set(op.lines || [])].sort((a,b)=>b-a);
           for (const i of want) {
             if (i < 0 || i >= lines.length) throw { name: "stale", message: "remove out of range " + i };
             lines.splice(i, 1);
@@ -193,14 +192,13 @@ const TEMPLATE: &str = r#"
           // Insert a new line BEFORE original line op.line (0-based).
           inserts.push({ fromLine: op.line, text: (op.indent || "") + op.text + "\n" });
         } else if (op.kind === "replace_text") {
-          const ln = op.line;
-          const m = before[ln] && before[ln].match(BULLET);
-          if (!m) throw { name: "stale", message: "replace_text target moved" };
-          const idm = m[3].match(/^(.*?)(\s*\[\[r\d+(?:\|[^\]]*)?\]\]\s*)$/s);
-          const tail = idm ? idm[2].replace(/\s+$/, "") : "";
-          replace.set(ln, m[1] + m[2] + "] " + op.text + (tail ? "  " + tail : ""));
+          const rf = findBullet(before, op.anchor);
+          if (!rf) throw { name: "stale", message: "replace_text bullet for " + op.anchor };
+          const idm = rf.m[3].match(/^(.*?)\s*(\[\[r\d+(?:\|[^\]]*)?\]\])\s*$/s);
+          const tail = idm ? idm[2] : "";
+          replace.set(rf.b, rf.m[1] + rf.m[2] + "] " + op.text + (tail ? "  " + tail : ""));
         } else if (op.kind === "remove_lines") {
-          for (const ln of (op.lines || [])) {
+          for (const ln of [...new Set(op.lines || [])]) {
             const toLine = (ln + 1 < before.length) ? ln + 1 : ln;
             const toCh = (ln + 1 < before.length) ? 0 : (before[ln] ? before[ln].length : 0);
             removes.push({ from: { line: ln, ch: 0 }, to: { line: toLine, ch: toCh } });

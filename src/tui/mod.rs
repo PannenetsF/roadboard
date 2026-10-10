@@ -262,6 +262,7 @@ fn loop_main(
             && ui.composing.is_none()
             && ui.adding.is_none()
             && ui.renaming.is_none()
+            && ui.delete_confirm.is_none()
             && matches!(ui.view, View::Tree)
         {
             let saved_cursor = ui.cursor;
@@ -388,6 +389,9 @@ fn handle_key(
                                 did,
                                 v["removed_lines"].as_u64().unwrap_or(0)
                             );
+                            // Fold keys are chain:line and shift after a removal;
+                            // reset them to avoid stale folds pointing at rows.
+                            ui.collapsed.clear();
                             refresh(client, ui)?;
                         }
                         Err(e) => ui.status = format!("error: {e}"),
@@ -557,6 +561,10 @@ fn start_rename(ui: &mut Ui) {
         ui.status = "no id; press a state key first, then rename".into();
         return;
     };
+    if row.kind != NodeKind::Task {
+        ui.status = "only checkbox tasks can be renamed".into();
+        return;
+    }
     let text = row.text.clone();
     ui.renaming = Some((id, text));
     ui.status = "rename — edit text, Enter save, Esc cancel".into();
@@ -1098,6 +1106,10 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         "Enter save comment · Esc cancel".to_string()
     } else if ui.adding.is_some() {
         "Enter add task · Esc cancel".to_string()
+    } else if ui.renaming.is_some() {
+        "Enter save rename · Esc cancel".to_string()
+    } else if ui.delete_confirm.is_some() {
+        "y confirm hard delete · any other key cancels".to_string()
     } else {
         match ui.view {
             View::Tree => "state:Space > / ! v x - | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),

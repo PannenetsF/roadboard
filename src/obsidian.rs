@@ -26,9 +26,10 @@ pub enum Edit {
     /// Insert a brand-new checkbox line (with its inline id) at source line
     /// `line` (0-based), e.g. "- [ ] text  [[rN]]". Batch in DESCENDING order.
     InsertLine { line: usize, text: String, indent: String },
-    /// Replace the visible body text of the checkbox on source `line`,
-    /// preserving indent, bracket mark, and trailing inline id wikilink.
-    ReplaceText { line: usize, text: String },
+    /// Replace the visible body text of the node carrying inline/legacy `anchor`,
+    /// preserving indent, bracket mark, and trailing inline id. Id-based so a
+    /// line shift can't make it hit the wrong bullet.
+    ReplaceText { anchor: String, text: String },
     /// Remove whole source lines (inclusive, any content). Batch in
     /// DESCENDING order; the caller computes the exact subtree range.
     RemoveLines { lines: Vec<usize> },
@@ -294,14 +295,13 @@ impl Gateway {
                     }
                     lines.insert(*line, format!("{indent}{text}"));
                 }
-                Edit::ReplaceText { line, text } => {
-                    if *line >= lines.len() || !bullet_caps(&lines[*line]) {
-                        return Err(RoadError::Stale("replace_text target moved".into()));
-                    }
+                Edit::ReplaceText { anchor, text } => {
                     if text.trim().is_empty() {
                         return Err(RoadError::Gateway("replacement text is empty".into()));
                     }
-                    lines[*line] = replace_body_text(&lines[*line], text);
+                    let idx = find_bullet_by_id(&lines, anchor.as_str())
+                        .ok_or_else(|| RoadError::Stale(format!("replace_text bullet for {anchor}")))?;
+                    lines[idx] = replace_body_text(&lines[idx], text);
                 }
                 Edit::RemoveLines { lines: targets } => {
                     for &i in targets {
@@ -369,7 +369,10 @@ fn validate_edits(edits: &[Edit]) -> RoadResult<()> {
                 }
                 continue;
             }
-            Edit::ReplaceText { text, .. } => {
+            Edit::ReplaceText { anchor, text } => {
+                if !crate::parser::is_valid_id(anchor) {
+                    return Err(RoadError::Gateway(format!("invalid replace anchor {anchor:?}")));
+                }
                 if text.trim().is_empty() || text.len() > 4096 {
                     return Err(RoadError::Gateway("replacement text empty/too long".into()));
                 }
@@ -649,6 +652,40 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&path, perms).unwrap();
         path
+    }
+
+    #[test]
+    fn replace_body_text_table() {
+        for (line, new_text, expected) in [
+            // Plain bullet, no inline id.
+            ("- [ ] old", "new", "- [ ] new"),
+            // Indent + non-space mark preserved; inline id kept.
+            (
+                "\t- [/] old body  [[r1]]",
+                "new body",
+                "\t- [/] new body  [[r1]]",
+            ),
+            // Aliased inline id [[rN|alias]] kept verbatim.
+            (
+                "- [x] old  [[r2|note]]",
+                "brand new",
+                "- [x] brand new  [[r2|note]]",
+            ),
+            // CJK body, no id.
+            ("- [ ] 日本語タスク", "中文任务", "- [ ] 中文任务"),
+            // CJK rename with a trailing inline id.
+            (
+                "- [ ] 旧い名前  [[r3]]",
+                "新しい名前",
+                "- [ ] 新しい名前  [[r3]]",
+            ),
+            // Surrounding whitespace on the new text is trimmed.
+            ("- [ ] old", "  spaced  ", "- [ ] spaced"),
+            // Non-bullet lines pass through untouched.
+            ("not a bullet", "x", "not a bullet"),
+        ] {
+            assert_eq!(replace_body_text(line, new_text), expected, "line={line:?}");
+        }
     }
 
     #[test]

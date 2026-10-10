@@ -328,3 +328,113 @@ fn ensure_detail_offline_does_not_overwrite_existing_file() {
     gw.ensure_detail(DETAIL_REL, "NEW CONTENT\n").unwrap();
     assert_eq!(std::fs::read_to_string(&abs).unwrap(), "ORIGINAL\n");
 }
+
+// ---- ReplaceText / RemoveLines (offline direct path) ----------------------
+
+const RENAME_ROADMAP: &str = "\
+- [/] item one
+\t^r1
+\t- [ ] indented item  [[r5]]
+\t- [ ] aliased item  [[r6|note]]
+";
+
+#[test]
+fn replace_text_offline_preserves_indent_bracket_and_inline_id() {
+    let _g = env_lock();
+    let root = tempfile::tempdir().unwrap();
+    // Private PATH with NO pgrep -> obsidian_running() is false.
+    let bin = root.path().join("bin-offline");
+    std::fs::create_dir_all(&bin).unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let roadmap = work.join("roadmap.md");
+    std::fs::write(&roadmap, RENAME_ROADMAP).unwrap();
+    let _p = EnvGuard::set("PATH", bin.to_str().unwrap());
+
+    let gw = Gateway::new("obsidian", "testvault", &roadmap).unwrap();
+    // Lines 2 and 3 carry inline ids (plain and aliased). ReplaceText never
+    // moves lines, so batching both is order-independent.
+    let via = gw
+        .apply(&[
+            Edit::ReplaceText { anchor: "r5".into(), text: "renamed indented".into() },
+            Edit::ReplaceText { anchor: "r6".into(), text: "renamed aliased".into() },
+        ])
+        .unwrap();
+    assert_eq!(via, "direct");
+    assert_eq!(
+        std::fs::read_to_string(&roadmap).unwrap(),
+        "- [/] item one\n\t^r1\n\t- [ ] renamed indented  [[r5]]\n\t- [ ] renamed aliased  [[r6|note]]\n"
+    );
+
+    // Empty / whitespace-only replacement text is rejected before any write.
+    let before = std::fs::read_to_string(&roadmap).unwrap();
+    let err = gw
+        .apply(&[Edit::ReplaceText { anchor: "r5".into(), text: "   ".into() }])
+        .unwrap_err();
+    assert!(matches!(err, RoadError::Gateway(ref m) if m.contains("empty")), "got {err:?}");
+    assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+}
+
+#[test]
+fn replace_text_offline_legacy_anchor_file_anchor_untouched() {
+    let _g = env_lock();
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin-offline");
+    std::fs::create_dir_all(&bin).unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let roadmap = work.join("roadmap.md");
+    // Legacy file: the id lives on a separate ^r1 line below the bullet.
+    std::fs::write(&roadmap, "- [ ] old body\n\t^r1\n").unwrap();
+    let _p = EnvGuard::set("PATH", bin.to_str().unwrap());
+
+    let gw = Gateway::new("obsidian", "testvault", &roadmap).unwrap();
+    let via = gw
+        .apply(&[Edit::ReplaceText { anchor: "r1".into(), text: "new body".into() }])
+        .unwrap();
+    assert_eq!(via, "direct");
+    // Bullet body renamed; the standalone anchor line is byte-for-byte intact.
+    assert_eq!(
+        std::fs::read_to_string(&roadmap).unwrap(),
+        "- [ ] new body\n\t^r1\n"
+    );
+}
+
+const REMOVE_ROADMAP: &str = "\
+- [ ] keep me
+- [ ] remove me
+\t^r7
+- [ ] also keep
+";
+
+#[test]
+fn remove_lines_offline_descending_range_with_anchor_and_oob() {
+    let _g = env_lock();
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin-offline");
+    std::fs::create_dir_all(&bin).unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let roadmap = work.join("roadmap.md");
+    std::fs::write(&roadmap, REMOVE_ROADMAP).unwrap();
+    let _p = EnvGuard::set("PATH", bin.to_str().unwrap());
+
+    let gw = Gateway::new("obsidian", "testvault", &roadmap).unwrap();
+    // Descending removal of the contiguous range 1..=2 (bullet + its anchor).
+    let via = gw
+        .apply(&[Edit::RemoveLines { lines: vec![2, 1] }])
+        .unwrap();
+    assert_eq!(via, "direct");
+    assert_eq!(
+        std::fs::read_to_string(&roadmap).unwrap(),
+        "- [ ] keep me\n- [ ] also keep\n"
+    );
+
+    // Out-of-range target -> Stale, file untouched.
+    let before = std::fs::read_to_string(&roadmap).unwrap();
+    let err = gw
+        .apply(&[Edit::RemoveLines { lines: vec![99] }])
+        .unwrap_err();
+    assert!(matches!(err, RoadError::Stale(ref m) if m.contains("out of range")), "got {err:?}");
+    assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+}
