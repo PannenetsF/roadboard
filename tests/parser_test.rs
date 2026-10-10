@@ -236,16 +236,16 @@ fn ensure_id_mints_offline_then_reparse_attaches() {
         let id = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", bullet_line).unwrap();
         assert_eq!(id, "r1");
 
-        // The file now carries a standalone anchor right after the bullet and
-        // before its children; the anchor indent matches the bullet indent
-        // (column 0 for this top-level bullet).
+        // The id is appended inline to the bullet line (no extra line), and a
+        // paired detail note is created. Child stays on the next line un-id'd.
         let new_text = std::fs::read_to_string(&roadmap).unwrap();
         let new_lines: Vec<_> = new_text.lines().collect();
-        assert_eq!(new_lines[1], "- [ ] mint me");
-        assert_eq!(new_lines[2], "^r1");
-        assert_eq!(new_lines[3], "\t- [ ] child");
+        assert_eq!(new_lines[1], "- [ ] mint me  [[r1]]");
+        assert_eq!(new_lines[2], "\t- [ ] child");
+        assert!(std::path::Path::new(&new_lines[1]).is_relative()); // sanity: no line inserted
+        assert!(_dir.path().join("work/roadmap-details/r1.md").exists(), "detail note created");
 
-        // Re-parse attaches the anchor; the child stays un-id'd.
+        // Re-parse attaches the inline id; the child stays un-id'd.
         let re_tree = parse(&new_text);
         let node = re_tree
             .walk()
@@ -253,6 +253,7 @@ fn ensure_id_mints_offline_then_reparse_attaches() {
             .find(|n| n.line == bullet_line)
             .unwrap();
         assert_eq!(node.id.as_ref().unwrap().as_str(), "r1");
+        assert_eq!(node.text, "mint me");
         assert!(node.children[0].id.is_none());
 
         // The minted node is registered in the store.

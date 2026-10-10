@@ -20,11 +20,13 @@ const EVAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Edit {
     /// Set the bracket char of the node carrying `anchor` (e.g. "r12").
     SetMark { anchor: String, expected: Option<char>, mark: char },
-    /// Insert a standalone `^anchor` line directly after source line `line`
-    /// (0-based), indented to match the bullet content. When batching several
-    /// `AddAnchor` ops in one `apply`, list them in DESCENDING line order: an
-    /// insert shifts all later line indices, so a higher line done first keeps
-    /// every target valid.
+    /// Append an inline id wikilink `  [[rN]]` to an existing source line
+    /// (0-based). Used to mint an id for a line that currently has none.
+    AttachId { line: usize, id: String },
+    /// Insert a brand-new checkbox line (with its inline id) at source line
+    /// `line` (0-based), e.g. "- [ ] text  [[rN]]". Batch in DESCENDING order.
+    InsertLine { line: usize, text: String, indent: String },
+    /// Legacy: insert a standalone `^anchor` line (still parsed for old files).
     AddAnchor { line: usize, anchor: String },
 }
 
@@ -256,10 +258,9 @@ impl Gateway {
         for ed in edits {
             match ed {
                 Edit::SetMark { anchor, expected, mark } => {
-                    let id_idx = lines.iter().position(|l| is_anchor(l, anchor)).ok_or_else(|| {
-                        RoadError::Stale(format!("anchor missing: {anchor}"))
+                    let b = find_bullet_by_id(&lines, anchor).ok_or_else(|| {
+                        RoadError::Stale(format!("bullet for {anchor}"))
                     })?;
-                    let b = bullet_for(&lines, id_idx).ok_or_else(|| RoadError::Stale(format!("bullet for {anchor}")))?;
                     let cur = current_mark(&lines[b])
                         .ok_or_else(|| RoadError::Stale("bracket gone".into()))?;
                     if let Some(exp) = expected
@@ -268,6 +269,24 @@ impl Gateway {
                         return Err(RoadError::Stale(format!("mark mismatch: {cur} != {exp}")));
                     }
                     lines[b] = replace_mark_char(&lines[b], *mark);
+                }
+                Edit::AttachId { line, id } => {
+                    if !crate::parser::is_valid_id(id) {
+                        return Err(RoadError::Gateway(format!("invalid id {id:?}")));
+                    }
+                    if *line >= lines.len() || !bullet_caps(&lines[*line]) {
+                        return Err(RoadError::Stale("attach_id target moved".into()));
+                    }
+                    if inline_id_present(&lines[*line], id) {
+                        return Err(RoadError::Stale("id already attached".into()));
+                    }
+                    lines[*line] = format!("{}  [[{}]]", lines[*line].trim_end(), id);
+                }
+                Edit::InsertLine { line, text, indent } => {
+                    if *line > lines.len() {
+                        return Err(RoadError::Stale("insert out of range".into()));
+                    }
+                    lines.insert(*line, format!("{indent}{text}"));
                 }
                 Edit::AddAnchor { line, anchor } => {
                     if !crate::parser::is_valid_id(anchor) {
@@ -313,6 +332,15 @@ fn validate_edits(edits: &[Edit]) -> RoadResult<()> {
         let anchor = match e {
             Edit::SetMark { anchor, .. } => anchor,
             Edit::AddAnchor { anchor, .. } => anchor,
+            Edit::AttachId { id, .. } => id,
+            // InsertLine carries a whole new line; its id (if any) is validated
+            // separately by the caller; here just sanity-cap its length.
+            Edit::InsertLine { text, .. } => {
+                if text.is_empty() || text.len() > 4096 {
+                    return Err(RoadError::Gateway("insert line empty/too long".into()));
+                }
+                continue;
+            }
         };
         if !crate::parser::is_valid_id(anchor) {
             return Err(RoadError::Gateway(format!("invalid anchor {anchor:?}")));
@@ -374,6 +402,22 @@ fn bullet_caps(line: &str) -> bool {
     static BULLET: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^(\s*- \[)(.)(\] .*)$").unwrap());
     BULLET.is_match(line)
+}
+
+/// Whether the line already carries the inline `[[id]]` wikilink.
+fn inline_id_present(line: &str, id: &str) -> bool {
+    let re = regex::Regex::new(&format!(r"\[\[{}(?:\|[^\]]*)?\]\]", regex::escape(id))).unwrap();
+    re.is_match(line)
+}
+
+/// Index of the bullet line that owns `id`: inline `[[id]]` on the bullet
+/// itself, else the legacy standalone `^id` line (bullet above / ancestor).
+fn find_bullet_by_id(lines: &[String], id: &str) -> Option<usize> {
+    if let Some(i) = lines.iter().position(|l| bullet_caps(l) && inline_id_present(l, id)) {
+        return Some(i);
+    }
+    let id_idx = lines.iter().position(|l| is_anchor(l, id))?;
+    bullet_for(lines, id_idx)
 }
 
 /// Replace the single bracket character of the first checkbox on the line.
@@ -561,5 +605,18 @@ mod tests {
         let mut cmd = Command::new(&slow);
         let err = eval_output(&mut cmd, Duration::from_millis(200)).unwrap_err();
         assert!(matches!(err, RoadError::Gateway(ref m) if m.contains("timed out")), "got {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod real_line_tests {
+    use super::*;
+    #[test]
+    fn real_inline_line_found_by_rust() {
+        let l = "\t- [x] 验证 neek 的 pytorch MR + 可跑通的 hints  [[r1]]";
+        assert!(bullet_caps(l), "bullet_caps");
+        assert!(inline_id_present(l, "r1"), "inline_id_present");
+        let lines = vec![l.to_string()];
+        assert_eq!(find_bullet_by_id(&lines, "r1"), Some(0));
     }
 }

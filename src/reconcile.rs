@@ -35,9 +35,10 @@ pub fn snapshot(store: &Store, tree: &Tree) -> RoadResult<()> {
     store.reconcile_tree(tree)
 }
 
-/// Ensure a node has an id, minting one when absent. The id is BOTH inserted
-/// into the file (anchor line right after the bullet, before children) and
-/// registered in the store. This is the ONLY place new ids originate.
+/// Ensure a node has an id, minting one when absent. The id is appended to the
+/// task line as an inline `[[rN]]` wikilink (which is also the human-clickable
+/// detail link) AND its detail note is created immediately. Registered in the
+/// store. This is the ONLY place new ids originate.
 pub fn ensure_id(
     gateway: &Gateway,
     store: &Store,
@@ -69,26 +70,22 @@ pub fn ensure_id(
     let next = max_file.max(store.max_node_num()?) + 1;
     let id = format!("r{next}");
 
-    // Insert the anchor line using the 0-based source line from THIS parse.
-    gateway.apply(&[Edit::AddAnchor { line: target_line, anchor: id.clone() }])?;
+    // Append the inline wikilink to the task line and create its detail note
+    // together (a node is born with both). The detail note must exist for the
+    // inline link to resolve in Obsidian.
+    let rel = crate::details::ensure(gateway, roadmap_path, &id, &node.text)?;
+    gateway.apply(&[Edit::AttachId { line: target_line, id: id.clone() }])?;
 
-    // Re-read the file and confirm the freshly minted id attached to the node
-    // we intended (by its chain + original line text). If the file changed under
-    // us so the anchor landed elsewhere, surface it rather than mis-register.
+    // Re-read and confirm the id landed on the intended node (match by text).
     let after = load(roadmap_path)?;
     let attached_ok = after
         .tree
-        .chains
-        .iter()
-        .find(|c| c.title == target_chain)
-        .and_then(|_| after.tree.find(&id).map(|r| r.node))
-        .map(|n| n.text == node.text)
+        .find(&id)
+        .map(|r| r.node.text == node.text)
         .unwrap_or(false);
     if !attached_ok {
-        // The anchor may still have been written; leave the file untouched and
-        // report a stale condition so the caller refreshes and retries.
         return Err(crate::RoadError::Stale(format!(
-            "anchor {id} did not attach to the intended node; refresh and retry"
+            "id {id} did not attach to the intended node; refresh and retry (detail note at {rel})"
         )));
     }
 
@@ -97,6 +94,7 @@ pub fn ensure_id(
     let mark = node.mark.as_ref().map(Mark::as_char).unwrap_or(' ');
     let kind = if node.kind == NodeKind::Task { "task" } else { "group" };
     store.upsert_node(&id, kind, target_chain, parent.as_deref(), target_line as i64, target_line as i64 + 1, &node.indent, mark, &node.text)?;
+    store.set_detail_path(&id, &rel)?;
     Ok(id)
 }
 

@@ -278,8 +278,16 @@ fn setmark_line_target_mints_anchor() {
     assert!(minted.starts_with('r'), "got: {minted}");
 
     let after = std::fs::read_to_string(&roadmap).unwrap();
-    assert!(after.contains(&format!("^{minted}")), "no anchor minted:\n{after}");
-    assert!(after.contains("- [>] task two"), "mark not applied:\n{after}");
+    assert!(after.contains(&format!("[[{minted}]]")), "no inline id minted");
+    assert!(
+        after.contains(&format!("- [>] task two  [[{minted}]]")),
+        "mark/id not applied:\n{after}"
+    );
+    // Minting an id also creates the paired detail note immediately.
+    assert!(
+        s.vault.join(format!("work/roadmap-details/{minted}.md")).exists(),
+        "detail note should be created when the id is minted"
+    );
 }
 
 #[test]

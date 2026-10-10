@@ -25,6 +25,25 @@ static GROUP_RE: LazyLock<Regex> =
     // task regex is tried first and bodies starting with '[' are rejected).
     LazyLock::new(|| Regex::new(r"^(?P<indent>[ \t]*)- (?P<body>.+)$").unwrap());
 
+/// Trailing inline id wikilink: `  [[r12]]` or `  [[r12|alias]]`.
+/// Captures just the digits-bearing token `r12`; the visible text excludes it.
+static INLINE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s*\[\[r(?P<num>\d+)(?:\|[^\]]*)?\]\]\s*$").unwrap()
+});
+
+/// Split a task/group body into (display text, optional inline id). The id is
+/// the stable node identity carried by a trailing `[[rN]]` wikilink; it is
+/// stripped from what the user sees.
+pub(crate) fn split_inline_id(body: &str) -> (String, Option<String>) {
+    if let Some(m) = INLINE_ID_RE.captures(body) {
+        let num = m.name("num").unwrap().as_str();
+        let text = body[..m.get(0).unwrap().start()].trim_end().to_string();
+        (text, Some(format!("r{num}")))
+    } else {
+        (body.trim_end().to_string(), None)
+    }
+}
+
 /// Parse the full roadmap document.
 ///
 /// Rules (byte-compatible with the Python reference):
@@ -114,19 +133,36 @@ pub fn parse(text: &str) -> Tree {
         if let Some(c) = TASK_RE.captures(raw) {
             let indent = c.name("indent").unwrap().as_str();
             let mark = Mark::from_char(c.name("mark").unwrap().as_str().chars().next().unwrap());
-            let body = c.name("body").unwrap().as_str().trim().to_string();
+            let body_raw = c.name("body").unwrap().as_str().trim();
+            let (body, inline_id) = split_inline_id(body_raw);
             push_node(&mut tree.chains[ci].children, &mut stack, idx, indent, body, Some(mark));
+            if let Some(id) = inline_id
+                && let Some((_, path)) = stack.last()
+            {
+                let node = navigate_mut(&mut tree.chains[ci].children, path);
+                if node.id.is_none() {
+                    node.id = Some(crate::model::NodeId(id));
+                }
+            }
             continue;
         }
         if let Some(c) = GROUP_RE.captures(raw) {
             let indent = c.name("indent").unwrap().as_str();
-            let body = c.name("body").unwrap().as_str().trim().to_string();
+            let (body, inline_id) = split_inline_id(c.name("body").unwrap().as_str().trim());
             // Reject a checkbox body (task regex should have consumed it; this
             // guards the malformed `- [x]` shape so it is never a "group").
             if body.starts_with('[') {
                 continue;
             }
- push_node(&mut tree.chains[ci].children, &mut stack, idx, indent, body, None);
+            push_node(&mut tree.chains[ci].children, &mut stack, idx, indent, body, None);
+            if let Some(id) = inline_id
+                && let Some((_, path)) = stack.last()
+            {
+                let node = navigate_mut(&mut tree.chains[ci].children, path);
+                if node.kind == NodeKind::Group && node.id.is_none() {
+                    node.id = Some(crate::model::NodeId(id));
+                }
+            }
             continue;
         }
     }
@@ -135,8 +171,7 @@ pub fn parse(text: &str) -> Tree {
     tree
 }
 
-/// Match a standalone block-id anchor line `^r12` (leading indent allowed).
-/// Returns the LITERAL id token, preserving any leading zeros (a hand-typed
+/// Match a standalone block-id anchor line `^r12` (leading indent allowed). Returns the LITERAL id token, preserving any leading zeros (a hand-typed
 /// `^r007` yields "r007", not "r7"). This is the ONLY anchor syntax recognized.
 pub(crate) fn anchor_token(raw: &str) -> Option<String> {
     let token = raw.trim_start().strip_prefix('^')?.trim_end();
@@ -310,5 +345,18 @@ mod tests {
         assert_eq!(t.chains.len(), 1);
         let texts: Vec<_> = marks(&t).into_iter().map(|(x, _)| x).collect();
         assert_eq!(texts, vec!["real".to_string(), "also real".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+    #[test]
+    fn inline_wikilink_id_on_single_chain() {
+        let t = parse("## C\n- [x] hello  [[r1]]\n");
+        let n = t.walk().next().unwrap();
+        assert_eq!(n.node.id.as_ref().unwrap().as_str(), "r1");
+        assert_eq!(n.node.text, "hello");
+        assert_eq!(n.node.mark, Some(Mark::Done));
     }
 }

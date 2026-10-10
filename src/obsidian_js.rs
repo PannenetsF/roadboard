@@ -36,15 +36,39 @@ const TEMPLATE: &str = r#"
 
     const BULLET = /^(\s*- \[)(.)(\] .*)$/s;
     const ANCHOR_OF = id => new RegExp("^\\s*\\^" + id + "\\s*$");
+    // Inline id wikilink carried at the end of the bullet itself: [[rN]] or [[rN|..]]
+    const INLINE_OF = id => new RegExp("\\[\\[" + id + "(?:\\|[^\\]]*)?\\]\\]");
 
-    // Index of the standalone anchor line for `id`, or -1.
+    // Locate the bullet line for `id`: prefer a bullet whose own text carries
+    // the inline [[id]] wikilink; fall back to the legacy standalone ^id line
+    // (bullet directly above / nearest ancestor).
+    function findBullet(lines, id) {
+      const inl = INLINE_OF(id);
+      for (let i = 0; i < lines.length; i++) {
+        if (BULLET.test(lines[i]) && inl.test(lines[i])) {
+          return { b: i, m: lines[i].match(BULLET) };
+        }
+      }
+      const re = ANCHOR_OF(id);
+      const idIdx = lines.findIndex(l => re.test(l));
+      if (idIdx < 0) return null;
+      if (idIdx - 1 >= 0 && BULLET.test(lines[idIdx - 1])) {
+        return { b: idIdx - 1, m: lines[idIdx - 1].match(BULLET) };
+      }
+      for (let i = idIdx - 1; i >= 0; i--) {
+        const mm = lines[i].match(BULLET);
+        if (mm) return { b: i, m: mm };
+      }
+      return null;
+    }
+
+    // Index of the standalone anchor line for `id`, or -1 (legacy only).
     function anchorIndex(lines, id) {
       const re = ANCHOR_OF(id);
       return lines.findIndex(l => re.test(l));
     }
 
-    // The bullet an anchor line belongs to: the line directly above when it is
-    // a checkbox, otherwise scan upward for the nearest shallower/equal bullet.
+    // The bullet an anchor line belongs to.
     function bulletFor(lines, idIdx) {
       let b = idIdx - 1;
       if (b >= 0 && BULLET.test(lines[b])) {
@@ -62,13 +86,22 @@ const TEMPLATE: &str = r#"
     function applyEdits(lines) {
       for (const op of (O.edits || [])) {
         if (op.kind === "set_mark") {
-          const idIdx = anchorIndex(lines, op.anchor);
-          if (idIdx < 0) throw { name: "stale", message: "anchor missing: " + op.anchor };
-          const found = bulletFor(lines, idIdx);
+          const found = findBullet(lines, op.anchor);
           if (!found) throw { name: "stale", message: "bullet for " + op.anchor };
           if (op.expected && found.m[2] !== op.expected)
             throw { name: "stale", message: "mark mismatch: " + found.m[2] + " != " + op.expected };
           lines[found.b] = found.m[1] + op.mark + found.m[3];
+        } else if (op.kind === "attach_id") {
+          const i = op.line;
+          if (!lines[i] || !BULLET.test(lines[i]))
+            throw { name: "stale", message: "attach_id target moved at line " + i };
+          if (INLINE_OF(op.id).test(lines[i]))
+            throw { name: "stale", message: "id already attached" };
+          lines[i] = lines[i].replace(/\s+$/, "") + "  [[" + op.id + "]]";
+        } else if (op.kind === "insert_line") {
+          const i = op.line;
+          if (i < 0 || i > lines.length) throw { name: "stale", message: "insert out of range " + i };
+          lines.splice(i, 0, (op.indent || "") + op.text);
         } else if (op.kind === "add_anchor") {
           const i = op.line;
           const m = lines[i] && lines[i].match(/^(\s*)(- \[.\] .*?)\s*$/);
@@ -108,8 +141,14 @@ const TEMPLATE: &str = r#"
     const leaves = app.workspace.getLeavesOfType("markdown").filter(same);
     const src = leaves.find(l => l.view.getMode && l.view.getMode() === "source" && l.view.editor);
     if (src) view = src.view;
+    // activeEditor also exposes a CM while the leaf is in PREVIEW mode; only
+    // accept it when that editor is actually in source (editable) mode.
     const ae = app.workspace.activeEditor;
-    if (!view && ae && ae.file && ae.file.path === O.path && ae.editor) view = ae;
+    if (!view
+        && ae && ae.file && ae.file.path === O.path && ae.editor
+        && ae.getMode && ae.getMode() === "source") {
+        view = ae;
+    }
 
     if (view && view.editor) {
       const ed = view.editor;
@@ -123,26 +162,42 @@ const TEMPLATE: &str = r#"
       // Translate ops into editor edits against the ORIGINAL line indices.
       for (const op of (O.edits || [])) {
         if (op.kind === "set_mark") {
-          const idIdx = anchorIndex(before, op.anchor);
-          const found = bulletFor(before, idIdx);
+          const found = findBullet(before, op.anchor);
+          if (!found) throw { name: "stale", message: "bullet for " + op.anchor };
           const mm = before[found.b].match(BULLET);
           replace.set(found.b, mm[1] + op.mark + mm[3]);
+        } else if (op.kind === "attach_id") {
+          const ln = op.line;
+          if (!before[ln] || !BULLET.test(before[ln]))
+            throw { name: "stale", message: "attach_id target moved" };
+          if (INLINE_OF(op.id).test(before[ln]))
+            throw { name: "stale", message: "id already attached" };
+          replace.set(ln, before[ln].replace(/\s+$/, "") + "  [[" + op.id + "]]");
+        } else if (op.kind === "insert_line") {
+          inserts.push({ at: op.line, text: (op.indent || "") + op.text });
         } else if (op.kind === "add_anchor") {
           const m = before[op.line].match(/^(\s*)(- \[.\] .*?)\s*$/);
-          inserts.push({ after: op.line, text: m[1] + "^" + op.anchor });
+        } else if (op.kind === "insert_line") {
+          // Insert a new line BEFORE original line op.line (0-based).
+          inserts.push({ fromLine: op.line, text: (op.indent || "") + op.text + "\n" });
+        } else if (op.kind === "add_anchor") {
+          const m = before[op.line].match(/^(\s*)(- \[.\] .*?)\s*$/);
+          // Legacy standalone anchor: insert after original line op.line.
+          inserts.push({ fromLine: op.line + 1, text: m[1] + "^" + op.anchor + "\n" });
         }
       }
-      // Apply inserts bottom-up, then replacements (replacements target original
-      // indices and are single-character-ish, so do them first to be safe).
+      // CodeMirror applies changes by document position; replacements and
+      // inserts on distinct positions coexist. Insertion text already carries
+      // its trailing newline and anchors at the start of the target line.
       ed.transaction({
         changes: [
           ...[...replace.entries()].map(([ln, text]) => ({
             from: { line: ln, ch: 0 }, to: { line: ln, ch: before[ln].length }, text,
           })),
-          ...inserts.sort((a, b) => b.after - a.after).map(it => ({
-            from: { line: it.after, ch: before[it.after].length },
-            to: { line: it.after, ch: before[it.after].length },
-            text: "\n" + it.text,
+          ...inserts.map(it => ({
+            from: { line: it.fromLine, ch: 0 },
+            to: { line: it.fromLine, ch: 0 },
+            text: it.text,
           })),
         ],
       });
