@@ -1131,7 +1131,9 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
 fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize) {
     use ratatui::widgets::{Clear, Padding};
     let w = (area.width.saturating_mul(8) / 10).clamp(52, 96);
-    let h = 7u16;
+    // 7 content lines (title, blank, 3 explanation, blank, buttons) + 2 borders.
+    let content_lines = 7u16;
+    let h = (content_lines + 2).min(area.height.saturating_sub(2));
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 3;
     let rect = ratatui::layout::Rect { x, y, width: w, height: h };
@@ -1143,16 +1145,16 @@ fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize)
         )),
         Line::from(""),
         Line::from(format!("{n} task(s) on this roadmap have no id yet.")),
-        Line::from("Assign an inline [[rN]] id and create a detail note for each,"),
-        Line::from("so you can add children / bind a workspace / dispatch them."),
+        Line::from("Add an inline [[rN]] id + detail note to each, so you can"),
+        Line::from("add children, bind a workspace, or dispatch them."),
         Line::from(""),
         Line::from(vec![
             Span::styled(" y ", Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw(" assign all   "),
+            Span::raw(" assign  "),
             Span::styled(" n ", Style::default().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD)),
-            Span::raw(" skip   "),
-            Span::styled(" q/Esc ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
-            Span::raw(" quit   (other keys ignored)"),
+            Span::raw(" skip  "),
+            Span::styled(" q ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
+            Span::raw(" quit"),
         ]),
     ])
     .block(
