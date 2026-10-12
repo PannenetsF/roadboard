@@ -115,12 +115,25 @@ pub fn kick(paths: &Paths) -> RoadResult<()> {
 
 #[cfg(unix)]
 fn spawn_detached() -> RoadResult<()> {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe()?;
-    Command::new(exe)
-        .arg("daemon").arg("run")
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn()?;
+    // setsid in the child: become a new session/p-group leader so the daemon
+    // survives the parent CLI exiting and any terminal process-group cleanup.
+    // Safety: between fork and exec the child only calls setsid(), which is
+    // async-signal-safe and touches no inherited Rust state.
+    unsafe {
+        Command::new(exe)
+            .arg("daemon").arg("run")
+            .pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn()?;
+    }
     Ok(())
 }
 
@@ -511,6 +524,12 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     Ok(l) => l,
                     Err(e) => { eprintln!("dispatch load: {e}"); return; }
                 };
+                // Make sure the node (and its id FK) exists before create_run,
+                // even if GetTree was never called on this daemon/db.
+                if let Err(e) = app.store.lock().unwrap().reconcile_tree(&loaded.tree) {
+                    eprintln!("dispatch reconcile: {e}");
+                    return;
+                }
                 let stage = req.stage.as_deref().and_then(|n| app.cfg.stage(n));
                 // Workspace comes from the REQUEST BODY (captured by the TUI/CLI
                 // client from its env), never from this daemon's own env.
@@ -525,8 +544,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                         req.cwd.as_deref(), req.resume,
                     )
                 }));
-                if let Err(p) = run {
-                    eprintln!("dispatch {} panicked: {p:?}", req.id);
+                match run {
+                    Err(p) => eprintln!("dispatch {} panicked: {p:?}", req.id),
+                    Ok(Err(e)) => eprintln!("dispatch {} failed: {e:?}", req.id),
+                    Ok(Ok(_)) => {}
                 }
             });
             Ok(serde_json::json!({"spawned": true, "id": d.id}))
@@ -534,17 +555,28 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
 
         Request::Comment(c) => {
             // Identity: an agent supplies run_id; the daemon binds it to that
-            // OPEN run's node. It cannot name a node or another run. A human
-            // CLI (no run_id) may name the node directly.
-            let (node_id, author) = match c.run_id {
+            // run's node. On a REUSED pane the injected RUN_ID can point at a
+            // previous (closed) run, so when it is not open we fall back to the
+            // node's currently-open run. A human CLI (no run_id) names the node.
+            let (node_id, author, eff_run) = match c.run_id {
                 Some(run) => {
-                    let node = {
-                        let store = app.store.lock().unwrap();
-                        store
-                            .open_run_node(run)?
-                            .ok_or_else(|| crate::RoadError::Other("no open run for this agent".into()))?
-                    };
-                    (node, format!("agent:{run}"))
+                    let store = app.store.lock().unwrap();
+                    if let Some(node) = store.open_run_node(run)? {
+                        (node, format!("agent:{run}"), Some(run))
+                    } else if let Some(node) = store.node_for_run(run)? {
+                        let open = store.open_run(&node)?;
+                        match open {
+                            Some(r) => (node, format!("agent:{}", r.id), Some(r.id)),
+                            None => {
+                                return Err(crate::RoadError::Other(
+                                    "no open run for this agent (the previous run already ended)"
+                                        .into()
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(crate::RoadError::Other("no open run for this agent".into()));
+                    }
                 }
                 None => {
                     let node = c
@@ -554,7 +586,7 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     if !crate::parser::is_valid_id(&node) {
                         return Err(crate::RoadError::Other(format!("invalid node id {node}")));
                     }
-                    (node, "user".to_string())
+                    (node, "user".to_string(), None)
                 }
             };
             // Comments FK to nodes; make sure the node row exists by refreshing
@@ -569,21 +601,30 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     )));
                 }
             }
-            let id = app.store.lock().unwrap().add_comment(&node_id, c.run_id, &author, &c.body)?;
+            let id = app.store.lock().unwrap().add_comment(&node_id, eff_run, &author, &c.body)?;
             Ok(serde_json::json!({"comment_id": id}))
         }
 
         Request::Done(DoneReq { run_id, outcome, summary }) => {
-            // Resolve the node from the OPEN run, never from a request/env
-            // supplied node. A closed or foreign run is refused.
-            let run_id = run_id.ok_or_else(|| {
+            // Resolve the node from the run. A reused pane may carry a stale,
+            // already-closed RUN_ID; fall back to that node's currently open run.
+            let supplied = run_id.ok_or_else(|| {
                 crate::RoadError::Other("done requires an agent run id (ROADBOARD_RUN_ID)".into())
             })?;
-            let node_id = {
+            let (node_id, run_id) = {
                 let store = app.store.lock().unwrap();
-                store
-                    .open_run_node(run_id)?
-                    .ok_or_else(|| crate::RoadError::Other("no open run for this agent; cannot mark done".into()))?
+                if let Some(node) = store.open_run_node(supplied)? {
+                    (node, supplied)
+                } else if let Some(node) = store.node_for_run(supplied)? {
+                    match store.open_run(&node)? {
+                        Some(open) => (node, open.id),
+                        None => return Err(crate::RoadError::Other(
+                            "no open run for this agent (the previous run already ended)".into()
+                        )),
+                    }
+                } else {
+                    return Err(crate::RoadError::Other("no open run for this agent (run id not found)".into()));
+                }
             };
             let stage_name = app.store.lock().unwrap().current_stage(&node_id)?;
             let require = stage_name

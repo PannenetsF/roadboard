@@ -73,6 +73,7 @@ printf '%s\\n' '{\"ok\":false,\"kind\":\"Error\",\"message\":\"stub obsidian: ne
 ///   STUB_PANE_TITLE   pane list returns one pane with this title (reuse path)
 ///   STUB_PROMPT_STATE agent prompt result carries this state (default idle)
 ///   STUB_PROMPT_ERROR agent prompt returns an error envelope
+///   STUB_START_ERROR  agent start returns agent_name_taken
 const STUB_HERDR: &str = r#"#!/bin/bash
 if [ -n "${STUB_LOG:-}" ]; then
   for a in "$@"; do
@@ -96,7 +97,9 @@ case "$cmd" in
     case "$sub" in
       list)
         if [ -n "${STUB_PANE_TITLE:-}" ]; then
-          printf '{"id":2,"result":{"panes":[{"pane_id":"p9","workspace_id":"ws1","terminal_title":"%s","cwd":"/tmp","agent":"","agent_status":"","focused":true}]}}\n' "$STUB_PANE_TITLE"
+          agent="${STUB_PANE_AGENT:-}"; status="${STUB_PANE_STATUS:-}"
+          sid=""; [ -n "$agent" ] && sid='"agent_session":{"value":"22222222-3333-4444-5555-666666666666"},'
+          printf '{"id":2,"result":{"panes":[{"pane_id":"p9","workspace_id":"ws1","terminal_title":"%s","cwd":"/tmp","agent":"%s","agent_status":"%s",%s"focused":true}]}}\n' "$STUB_PANE_TITLE" "$agent" "$status" "$sid"
         else
           printf '%s\n' '{"id":2,"result":{"panes":[{"pane_id":"p1","workspace_id":"ws1","terminal_title":"shell","cwd":"/tmp","agent":"","agent_status":"","focused":true}]}}'
         fi
@@ -112,7 +115,11 @@ case "$cmd" in
   agent)
     case "$sub" in
       start)
-        printf '%s\n' '{"id":5,"result":{"agent":{"agent_session":{"value":"11111111-2222-3333-4444-555555555555"}}}}'
+        if [ -n "${STUB_START_ERROR:-}" ]; then
+          printf '%s\n' '{"id":5,"error":{"code":"agent_name_taken","message":"agent name road-1 is already used; status=Done"}}'
+        else
+          printf '%s\n' '{"id":5,"result":{"agent":{"agent_session":{"value":"11111111-2222-3333-4444-555555555555"}}}}'
+        fi
         ;;
       prompt)
         if [ -n "${STUB_PROMPT_ERROR:-}" ]; then
@@ -437,7 +444,7 @@ fn reuses_existing_road_pane() {
     assert_eq!(inv[0], vec!["pane", "list"]);
     assert_eq!(inv[1], vec!["workspace", "list"]);
     assert_eq!(inv[2][0..2], ["pane", "list"]);
-    assert_eq!(inv[3][0..3], ["agent", "start", "road-1"]);
+    assert_eq!(inv[3][0..3], ["agent", "start", "road-1-2"]);
     let pane_idx = inv[3].iter().position(|a| a == "--pane").unwrap();
     assert_eq!(inv[3][pane_idx + 1], "p9");
     assert_eq!(inv[4][0..3], ["agent", "prompt", "p9"]);
@@ -445,6 +452,49 @@ fn reuses_existing_road_pane() {
     let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
     assert_eq!(row.id, run_id);
     assert_eq!(row.pane_id.as_deref(), Some("p9"));
+}
+
+#[test]
+fn continues_idle_agent_pane_without_restarting_agent() {
+    // Regression for real herdr `agent_pane_busy: ... not an available shell`:
+    // a live reused pane that already hosts our idle agent is continued with
+    // another `agent prompt` — we must NOT call `agent start` on it.
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    env_guard.set("STUB_PANE_TITLE", "road-1");
+    env_guard.set("STUB_PANE_AGENT", "claude");
+    env_guard.set("STUB_PANE_STATUS", "idle");
+    {
+        env.store
+            .lock()
+            .unwrap()
+            .create_run("r1", "run", "claude", "/tmp", "{}", "old", None, None, Some("ws1"), Some(60_000))
+            .unwrap();
+        env.store.lock().unwrap().attach_pane(1, "p9", "road-1", None).unwrap();
+        env.store.lock().unwrap().finish_run(1, "done", Some("ok"), None).unwrap();
+    }
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
+
+    let inv = read_invocations(&log);
+    let starts = inv.iter().filter(|a| a.first().map(String::as_str) == Some("agent") && a.get(1).map(String::as_str) == Some("start")).count();
+    assert_eq!(starts, 0, "must not restart an agent already on the pane: {inv:?}");
+    let prompt = inv
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("agent") && a.get(1).map(String::as_str) == Some("prompt"))
+        .expect("must send a prompt to the idle pane");
+    assert_eq!(prompt[2], "p9");
+
+    // New run attaches to the same pane and captures the pane's live session.
+    let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
+    assert_eq!(row.id, run_id);
+    assert_eq!(row.pane_id.as_deref(), Some("p9"));
+    assert_eq!(row.session_id.as_deref(), Some("22222222-3333-4444-5555-666666666666"));
 }
 
 #[test]
@@ -517,4 +567,32 @@ fn wait_error_marks_run_lost() {
         comments.iter().any(|c| c.author == "system" && c.body.contains("wait ended")),
         "{comments:?}"
     );
+}
+
+#[test]
+fn agent_start_failure_cancels_run_instead_of_leaking_open_run() {
+    // Regression: agent_name_taken (or any launch error) used to leave a row
+    // open, which wedged the node against every future dispatch. The run must
+    // be cancelled and the node left retryable.
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    env_guard.set("STUB_START_ERROR", "1");
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let err = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false)
+        .expect_err("agent_start error must propagate");
+    assert!(err.to_string().contains("agent_name_taken"), "{err}");
+
+    // No open run remains — the node can be dispatched again immediately.
+    assert!(env.store.lock().unwrap().open_run("r1").unwrap().is_none());
+    // The row is retained as an audit trail, marked cancelled.
+    let runs = env.store.lock().unwrap().list_runs("r1").unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "cancelled");
+    assert_eq!(runs[0].outcome.as_deref(), Some("cancelled"));
 }

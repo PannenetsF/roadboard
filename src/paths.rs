@@ -37,6 +37,16 @@ impl Paths {
     pub fn socket(&self) -> PathBuf {
         self.data_dir.join("roadboard.sock")
     }
+    /// Socket a CLIENT should dial: the `ROADBOARD_SOCKET` injected into a
+    /// dispatched agent's environment wins, so `roadboard comment/done` inside a
+    /// pane reaches the exact daemon/run even when XDG points elsewhere. The
+    /// daemon itself always binds [`socket`](Self::socket).
+    pub fn client_socket(&self) -> PathBuf {
+        std::env::var_os("ROADBOARD_SOCKET")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.socket())
+    }
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
     }

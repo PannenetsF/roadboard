@@ -124,66 +124,129 @@ impl<'a> Dispatcher<'a> {
             std::fs::write(&sys_file, sys)?;
         }
 
-        // Resolve workspace. Explicit client-provided id wins; otherwise reuse
-        // an already-open workspace that operates in the resolved cwd (pane cwd
-        // equals the dispatch cwd), so the agent lands in the right repo view.
-        // Phase M0 never creates a new workspace; if nothing matches, fall back
-        // to the focused workspace.
-        let ws = match workspace_id.map(str::to_string) {
-            Some(w) => w,
-            None => self
-                .workspace_for_cwd(&cwd)?
-                .or_else(|| self.herdr.focused_workspace().ok().flatten())
-                .ok_or_else(|| {
-                    RoadError::Herdr("no herdr workspace matches the dispatch cwd and none is focused; open the target workspace".into())
-                })?,
-        };
+        // Everything after the run row exists can fail against herdr. Run that
+        // launch in a closure so ANY failure (workspace resolve, split, or
+        // agent_start — notably agent_name_taken) cancels the run instead of
+        // leaking an open row that would wedge the node against future dispatch.
+        let launch: RoadResult<(String, String, Option<String>)> = (|| {
+            // Resolve workspace. Explicit client-provided id wins; otherwise reuse
+            // an already-open workspace that operates in the resolved cwd (pane cwd
+            // equals the dispatch cwd), so the agent lands in the right repo view.
+            // Phase M0 never creates a new workspace; if nothing matches, fall back
+            // to the focused workspace.
+            let ws = match workspace_id.map(str::to_string) {
+                Some(w) => w,
+                None => self
+                    .workspace_for_cwd(&cwd)?
+                    .or_else(|| self.herdr.focused_workspace().ok().flatten())
+                    .ok_or_else(|| {
+                        RoadError::Herdr("no herdr workspace matches the dispatch cwd and none is focused; open the target workspace".into())
+                    })?,
+            };
 
-        // Reuse a live pane in this workspace whose terminal title holds the
-        // label, else split a fresh one.
-        let label = format!("{PANE_PREFIX}{}", id.trim_start_matches('r'));
-        let panes = self.herdr.panes(Some(&ws))?;
+            // Reuse a live pane in this workspace whose terminal title holds the
+            // label, else split a fresh one.
+            let label = format!("{PANE_PREFIX}{}", id.trim_start_matches('r'));
+            let panes = self.herdr.panes(Some(&ws))?;
 
-        // Reuse ONLY a pane we previously recorded for THIS node and that is
-        // still alive. Matching by an exact stored pane_id avoids the
-        // road-1 ⊂ road-10 substring collision; we never infer ownership from a
-        // terminal title.
-        let prior_pane = self.store.lock().unwrap().last_pane_id(id)?;
-        let existing = prior_pane
-            .and_then(|pid| panes.iter().find(|p| p.pane_id == pid).map(|p| p.pane_id.clone()));
-        let pane_id = match existing {
-            Some(p) => p,
-            None => {
-                let anchor = panes
-                    .first()
-                    .map(|p| p.pane_id.clone())
-                    .ok_or_else(|| RoadError::Herdr("workspace has no anchor pane".into()))?;
-                let mut envs = HashMap::new();
-                envs.insert("ROADBOARD_NODE_ID".into(), id.to_string());
-                envs.insert("ROADBOARD_RUN_ID".into(), run_id.to_string());
-                envs.insert("ROADBOARD_SOCKET".into(), self.paths.socket_string());
-                let newpane = self.herdr.split(&anchor, "right", Some(&cwd), &envs, false)?;
-                let _ = self.herdr.rename_pane(&newpane, &label);
-                newpane
+            // Reuse ONLY a pane we previously recorded for THIS node and that is
+            // still alive. Matching by an exact stored pane_id avoids the
+            // road-1 ⊂ road-10 substring collision; we never infer ownership from
+            // a terminal title.
+            let prior_pane = self.store.lock().unwrap().last_pane_id(id)?;
+            let had_prior_pane = prior_pane.is_some();
+            // A matched live pane that ALREADY hosts one of our agents is an idle
+            // conversation: we continue it with another `agent prompt` and must
+            // NOT `agent start` (herdr rejects that with agent_pane_busy). Only a
+            // bare shell needs a fresh `agent start`.
+            let matched = prior_pane.and_then(|pid| {
+                panes
+                    .iter()
+                    .find(|p| p.pane_id == pid)
+                    .map(|p| (p.pane_id.clone(), !p.agent.is_empty(), p.session_id().map(str::to_string)))
+            });
+            let (pane_id, reuse_agent_session) = match matched {
+                // Alive pane with an attached agent → continue that session.
+                Some((pid, true, sess)) => (pid, sess),
+                // Alive pane but a bare shell → fall through to start below.
+                Some((pid, false, _)) => (pid, None),
+                None => {
+                    let anchor = panes
+                        .first()
+                        .map(|p| p.pane_id.clone())
+                        .ok_or_else(|| RoadError::Herdr("workspace has no anchor pane".into()))?;
+                    let mut envs = HashMap::new();
+                    envs.insert("ROADBOARD_NODE_ID".into(), id.to_string());
+                    envs.insert("ROADBOARD_RUN_ID".into(), run_id.to_string());
+                    envs.insert("ROADBOARD_SOCKET".into(), self.paths.socket_string());
+                    // Ensure the agent can invoke bare `roadboard ...`: prepend the
+                    // directory holding the running binary to the pane's PATH.
+                    if let Ok(exe) = std::env::current_exe()
+                        && let Some(dir) = exe.parent()
+                    {
+                        let cur = std::env::var("PATH").unwrap_or_default();
+                        let path = if cur.is_empty() {
+                            dir.to_string_lossy().into_owned()
+                        } else {
+                            format!("{}:{}", dir.display(), cur)
+                        };
+                        envs.insert("PATH".into(), path);
+                    }
+                    let newpane = self.herdr.split(&anchor, "right", Some(&cwd), &envs, false)?;
+                    let _ = self.herdr.rename_pane(&newpane, &label);
+                    (newpane, None)
+                }
+            };
+
+            // Start the harness. Resume from the last PERSISTED conversation id
+            // (captured on a prior run), so a closed pane continues the same
+            // session; never borrow another node's pane/session.
+            let mut agent_args = self.cfg.dispatch.extra_agent_args.clone();
+            if built.system.is_some() {
+                agent_args.push("--append-system-prompt-file".into());
+                agent_args.push(sys_file.to_string_lossy().into_owned());
+            }
+            if resume
+                && let Some(sid) = self.store.lock().unwrap().last_session_id(id)?
+            {
+                agent_args.push("--resume".into());
+                agent_args.push(sid);
+            }
+
+            // Continue the existing idle agent conversation (no `agent start`);
+            // record the session it already holds.
+            if let Some(sess) = reuse_agent_session {
+                return Ok((pane_id, label, Some(sess.to_string())));
+            }
+
+            // herdr rejects a duplicate agent NAME globally — even the prior run's
+            // agent, once it has finished (status=Done), keeps owning the name. So a
+            // node's FIRST run takes the plain label; every later run on a fresh
+            // shell/pane gets a per-run unique name. The pane TAB title stays
+            // node-based (`rename` above), so the UI is unaffected.
+            let agent_name = if had_prior_pane {
+                format!("{label}-{run_id}")
+            } else {
+                label.clone()
+            };
+
+            let session = self.herdr.agent_start(&agent_name, harness, &pane_id, &agent_args)?;
+            Ok((pane_id, label, session))
+        })();
+
+        let (pane_id, label, session) = match launch {
+            Ok(v) => v,
+            Err(e) => {
+                // Cancel the just-created run so the node is free to retry.
+                let _ = self.store.lock().unwrap().finish_run(
+                    run_id,
+                    "cancelled",
+                    Some("cancelled"),
+                    Some(&format!("launch failed: {e}")),
+                );
+                return Err(e);
             }
         };
-
-        // Start the harness. Resume from the last PERSISTED conversation id
-        // (captured on a prior run), so a closed pane continues the same
-        // session; never borrow another node's pane/session.
-        let mut agent_args = self.cfg.dispatch.extra_agent_args.clone();
-        if built.system.is_some() {
-            agent_args.push("--append-system-prompt-file".into());
-            agent_args.push(sys_file.to_string_lossy().into_owned());
-        }
-        if resume
-            && let Some(sid) = self.store.lock().unwrap().last_session_id(id)?
-        {
-            agent_args.push("--resume".into());
-            agent_args.push(sid);
-        }
-
-        let session = self.herdr.agent_start(&label, harness, &pane_id, &agent_args)?;
         self.store.lock().unwrap().attach_pane(run_id, &pane_id, &label, session.as_deref())?;
 
         // Submit and wait. A wait timeout does NOT kill the agent: mark the run

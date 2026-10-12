@@ -154,7 +154,7 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             DaemonCmd::Kick => crate::daemon::kick(&paths),
             DaemonCmd::Run => crate::daemon::run(),
             DaemonCmd::Stop => {
-                let mut c = Client::connect(&paths.socket())?;
+                let mut c = Client::connect(&paths.client_socket())?;
                 let v = c.call(&Request::Shutdown)?;
                 println!("{v}");
                 Ok(())
@@ -200,6 +200,9 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             Ok(())
         }),
         Cmd::Comment { body, node, run } => with_daemon(&paths, |c| {
+            // In a dispatched pane, default node/run from the injected environment.
+            let node = node.or_else(|| std::env::var("ROADBOARD_NODE_ID").ok());
+            let run = run.or_else(|| std::env::var("ROADBOARD_RUN_ID").ok().and_then(|v| v.parse().ok()));
             let v = c.call(&Request::Comment(CommentReq { run_id: run, node_id: node, body }))?;
             println!("{v}");
             Ok(())
@@ -209,6 +212,7 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
                 OutcomeArg::Ok => Outcome::Ok,
                 OutcomeArg::Fail => Outcome::Fail,
             };
+            let run = run.or_else(|| std::env::var("ROADBOARD_RUN_ID").ok().and_then(|v| v.parse().ok()));
             let v = c.call(&Request::Done(DoneReq { run_id: run, outcome: out, summary }))?;
             println!("{v}");
             Ok(())
@@ -339,7 +343,7 @@ where
     F: FnOnce(&mut Client) -> RoadResult<()>,
 {
     crate::daemon::kick(paths)?;
-    let mut c = Client::connect(&paths.socket())?;
+    let mut c = Client::connect(&paths.client_socket())?;
     f(&mut c)
 }
 
@@ -429,7 +433,7 @@ fn doctor(paths: &Paths) -> RoadResult<()> {
         let state = if details.is_dir() { "exists" } else { "not created yet" };
         println!("details:  {} ({state})", details.display());
     }
-    match Client::connect(&paths.socket()) {
+    match Client::connect(&paths.client_socket()) {
         Ok(mut c) => match c.call(&Request::Ping) {
             Ok(v) => println!("daemon:   up ({v})"),
             Err(e) => println!("daemon:   error ({e})"),

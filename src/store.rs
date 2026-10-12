@@ -299,6 +299,17 @@ impl Store {
             .optional()?)
     }
 
+    /// Node id for ANY run (open or closed) — maps a reused pane's stale run id
+    /// back to the node, then to its current open run.
+    pub fn node_for_run(&self, run_id: i64) -> RoadResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT node_id FROM runs WHERE id=?1", params![run_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?)
+    }
+
     /// The pane id most recently captured for a node, for exact-liveness reuse.
     pub fn last_pane_id(&self, node_id: &str) -> RoadResult<Option<String>> {
         Ok(self
