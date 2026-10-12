@@ -226,6 +226,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::DeleteTask { .. } => 17,
         Request::SetDescription { .. } => 18,
         Request::PreviewPrompt { .. } => 19,
+        Request::BindWorkspace { .. } => 20,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -417,10 +418,12 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 "needs_binding": needs_binding,
                 "has_description": has_description,
                 "description": description,
+                "bound_workspace": resolved.workspace,
                 "sources": {
                     "cwd": resolved.sources.cwd.map(srclabel),
                     "harness": resolved.sources.harness.map(srclabel),
                     "timeout_minutes": resolved.sources.timeout_minutes.map(srclabel),
+                    "workspace": resolved.sources.workspace.map(srclabel),
                 },
                 "workspace": matched_ws,
                 "focused_workspace": focused,
@@ -454,6 +457,39 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 &cwd.to_string_lossy(),
             )?;
             Ok(serde_json::json!({"id": id, "cwd": cwd.to_string_lossy()}))
+        }
+
+        Request::BindWorkspace { id, workspace } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            // Must reference a workspace herdr actually has open.
+            let known: Vec<String> = app
+                .herdr
+                .workspaces()
+                .map(|ws| ws.into_iter().map(|w| w.workspace_id).collect())
+                .unwrap_or_default();
+            if !known.iter().any(|w| w == workspace.trim()) {
+                return Err(crate::RoadError::Other(format!(
+                    "no open herdr workspace {workspace:?}; open ones: {}",
+                    known.join(", ")
+                )));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let title = loaded
+                .tree
+                .find(id.as_str())
+                .map(|r| r.node.text.clone())
+                .unwrap_or_else(|| id.clone());
+            crate::details::set_binding(
+                &app.gateway,
+                &app.cfg.path,
+                id.as_str(),
+                &title,
+                "workspace",
+                workspace.trim(),
+            )?;
+            Ok(serde_json::json!({"id": id, "workspace": workspace.trim()}))
         }
 
         Request::AddTask { target_id, text, as_child } => {

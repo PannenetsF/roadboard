@@ -88,6 +88,8 @@ pub enum Cmd {
     Where { id: String },
     /// Bind a node's dispatch cwd (writes it into its detail frontmatter).
     Bind { id: String, cwd: String },
+    /// Pin a node's herdr workspace id (wins over the current workspace).
+    BindSpace { id: String, workspace: String },
     /// Create a new task next to (--sibling, default) or under (--child) a node.
     Add {
         id: String,
@@ -265,6 +267,11 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("bound: {v}");
             Ok(())
         }),
+        Cmd::BindSpace { id, workspace } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::BindWorkspace { id, workspace })?;
+            println!("bound: {v}");
+            Ok(())
+        }),
         Cmd::Add { id, text, child } => with_daemon(&paths, |c| {
             let v = c.call(&Request::AddTask { target_id: id, text, as_child: child })?;
             println!("added: {v}");
@@ -392,8 +399,12 @@ fn print_binding(v: &serde_json::Value) {
     }
     println!("harness: {}", v["harness"].as_str().unwrap_or("-"));
     println!("timeout: {} min", v["timeout_minutes"].as_u64().unwrap_or(0));
+    match v["bound_workspace"].as_str() {
+        Some(ws) => println!("space:   {ws}  (pinned — beats your current workspace)"),
+        None => println!("space:   <not pinned; falls back to current workspace, then cwd match>"),
+    }
     if let Some(s) = v["sources"].as_object() {
-        for k in ["cwd", "harness", "timeout_minutes"] {
+        for k in ["cwd", "harness", "timeout_minutes", "workspace"] {
             if let Some(src) = s.get(k).and_then(|x| x.as_str()) {
                 println!("  {k} <- {src}");
             }

@@ -45,8 +45,10 @@ build_if_needed() {
 }
 
 reap_daemons() {
+  # Match by the data DIRECTORY (not the socket file) so daemons whose socket
+  # or lock file was rm'd by a previous reset are still reaped.
   for pid in $(pgrep -f 'roadboard/target.*/roadboard daemon run' 2>/dev/null); do
-    if lsof -p "$pid" 2>/dev/null | grep -q "$SM/data/roadboard/roadboard.sock"; then
+    if lsof -p "$pid" 2>/dev/null | grep -q "$SM/data/roadboard"; then
       kill -9 "$pid" 2>/dev/null || true
     fi
   done

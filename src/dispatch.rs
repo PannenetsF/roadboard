@@ -116,18 +116,20 @@ impl<'a> Dispatcher<'a> {
         // agent_start — notably agent_name_taken) cancels the run instead of
         // leaking an open row that would wedge the node against future dispatch.
         let launch: RoadResult<(String, String, Option<String>)> = (|| {
-            // Resolve workspace. Explicit client-provided id wins; otherwise reuse
-            // an already-open workspace that operates in the resolved cwd (pane cwd
-            // equals the dispatch cwd), so the agent lands in the right repo view.
-            // Phase M0 never creates a new workspace; if nothing matches, fall back
-            // to the focused workspace.
-            let ws = match workspace_id.map(str::to_string) {
+            // Resolve workspace, highest precedence first:
+            //   1. a workspace PINNED on the node/ancestor/chain binding
+            //      (detail frontmatter `workspace:` or [[chains]] config) —
+            //      binding wins over wherever the client happens to run;
+            //   2. the dispatching client's own pane (HERDR_WORKSPACE_ID);
+            //   3. an already-open workspace whose pane cwd matches this cwd;
+            //   4. herdr's focused workspace.
+            let ws = match resolved.workspace.clone().or_else(|| workspace_id.map(str::to_string)) {
                 Some(w) => w,
                 None => self
                     .workspace_for_cwd(&cwd)?
                     .or_else(|| self.herdr.focused_workspace().ok().flatten())
                     .ok_or_else(|| {
-                        RoadError::Herdr("no herdr workspace matches the dispatch cwd and none is focused; open the target workspace".into())
+                        RoadError::Herdr("no herdr workspace is bound or focused; pin one in the detail note or open a target workspace".into())
                     })?,
             };
 

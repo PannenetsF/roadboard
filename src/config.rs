@@ -40,6 +40,9 @@ pub struct ChainBinding {
     /// Harness override (e.g. "claude"); falls back to dispatch.harness.
     pub harness: Option<String>,
     pub timeout_minutes: Option<u64>,
+    /// Pinned herdr workspace id for tasks under this chain; beats the
+    /// workspace the TUI/client happens to run in.
+    pub workspace: Option<String>,
 }
 
 impl Default for Config {

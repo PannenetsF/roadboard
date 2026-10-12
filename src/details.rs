@@ -204,7 +204,7 @@ pub fn set_binding(
     key: &str,
     value: &str,
 ) -> RoadResult<()> {
-    if !matches!(key, "cwd" | "harness" | "timeout_minutes") {
+    if !matches!(key, "cwd" | "harness" | "timeout_minutes" | "workspace") {
         return Err(RoadError::Other(format!("unknown binding key {key}")));
     }
     let rel = rel_path(roadmap_abs, id)?;

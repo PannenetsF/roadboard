@@ -25,11 +25,11 @@ STUB="$SB/bin"
 ROADMAP_REL="$WORK/roadmap.md"
 
 reset() {
-  # Reap detached sandbox daemons left by earlier TUI runs. Identify them by
-  # the socket they listen on (the sandbox .sandbox data dir), not cwd — cwd is
-  # inherited from whatever kicked the daemon and is unreliable.
+  # Reap detached sandbox daemons left by earlier TUI runs. Match by the data
+  # DIRECTORY (not the socket file) so daemons whose socket/lock was rm'd by a
+  # previous reset are still caught; cwd is inherited and unreliable.
   for pid in $(pgrep -f 'roadboard/target.*/roadboard daemon run' 2>/dev/null); do
-    if lsof -p "$pid" 2>/dev/null | grep -q "$SB/data/roadboard/roadboard.sock"; then
+    if lsof -p "$pid" 2>/dev/null | grep -q "$SB/data/roadboard"; then
       kill -9 "$pid" 2>/dev/null
     fi
   done
@@ -113,7 +113,7 @@ build_if_needed() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   reset) reset ;;
-  doctor|show|tui|pane|set|detail|run|comment|done|runs|comments|where|bind|add|rename|delete|desc|preview|skill|daemon)
+  doctor|show|tui|pane|set|detail|run|comment|done|runs|comments|where|bind|bind-space|add|rename|delete|desc|preview|skill|daemon)
     [ -d "$SB" ] || reset
     build_if_needed
     env_sandbox

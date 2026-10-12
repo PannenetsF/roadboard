@@ -171,7 +171,9 @@ impl Gateway {
             if !self.vault_name.is_empty() {
                 cmd.arg(format!("vault={}", self.vault_name));
             }
-            cmd.arg(format!("code={script}"));
+            // Must include the `eval` subcommand, exactly like run_eval — without
+            // it Obsidian treats the script as a command id ("Command … not found").
+            cmd.arg("eval").arg(format!("code={script}"));
             let out = eval_output(&mut cmd, EVAL_TIMEOUT)?;
             let body = if !out.stdout.is_empty() {
                 String::from_utf8_lossy(&out.stdout).into_owned()

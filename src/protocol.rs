@@ -49,6 +49,8 @@ pub enum Request {
     ResolveBinding { id: String },
     /// Bind a node's dispatch cwd by writing it into its detail frontmatter.
     BindCwd { id: String, cwd: String },
+    /// Pin a node's herdr workspace (wins over the client's current space).
+    BindWorkspace { id: String, workspace: String },
     /// Create a new task (line + inline id + detail note). `as_child` inserts it
     /// as the first child of the target; otherwise as the next sibling right
     /// after the target's subtree. The target may be any node id.

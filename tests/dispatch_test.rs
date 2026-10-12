@@ -668,3 +668,26 @@ fn preview_builds_prompt_without_creating_a_run_or_touching_herdr() {
     assert!(env.store.lock().unwrap().list_runs("r1").unwrap().is_empty());
     assert!(!log.exists(), "herdr must not be called (stub log {log:?} absent)");
 }
+
+#[test]
+fn bound_workspace_beats_the_clients_current_workspace() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    // The note pins ws1 even though the caller reports being in wsZZ.
+    let detail_dir = env.roadmap.parent().unwrap().join("roadmap-details");
+    std::fs::create_dir_all(&detail_dir).unwrap();
+    std::fs::write(detail_dir.join("r1.md"), "---\nid: r1\nworkspace: ws1\n---\n").unwrap();
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, Some("wsZZ"), None, false, None)
+        .unwrap();
+
+    let inv = read_invocations(&log);
+    assert!(inv.iter().any(|a| a == &vec!["pane", "list", "--workspace", "ws1"]), "{inv:?}");
+    assert!(!inv.iter().any(|a| a.iter().any(|x| x == "wsZZ")), "client ws must be ignored: {inv:?}");
+}

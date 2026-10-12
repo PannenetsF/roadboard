@@ -27,6 +27,9 @@ pub struct ResolvedBinding {
     pub cwd: Option<PathBuf>,
     pub harness: Option<String>,
     pub timeout_minutes: Option<u64>,
+    /// Pinned herdr workspace id (detail/ancestor/chain). When set it beats the
+    /// workspace the dispatching client runs in.
+    pub workspace: Option<String>,
     /// Where each field came from, for the dry-run preview/debugging.
     pub sources: Sources,
 }
@@ -36,6 +39,7 @@ pub struct Sources {
     pub cwd: Option<BindingSource>,
     pub harness: Option<BindingSource>,
     pub timeout_minutes: Option<BindingSource>,
+    pub workspace: Option<BindingSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,7 +88,7 @@ pub fn parse_frontmatter(text: &str) -> HashMap<String, String> {
         // Only read scalar `key: value`; nested maps/lists are ignored.
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
-            if matches!(key, "cwd" | "harness" | "timeout_minutes") {
+            if matches!(key, "cwd" | "harness" | "timeout_minutes" | "workspace") {
                 out.insert(key.to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string());
             }
         }
@@ -161,6 +165,13 @@ where
                 out.timeout_minutes = Some(t);
                 out.sources.timeout_minutes = Some(BindingSource::Chain);
             }
+            if out.workspace.is_none()
+                && let Some(w) = &ch.workspace
+                && !w.trim().is_empty()
+            {
+                out.workspace = Some(w.trim().to_string());
+                out.sources.workspace = Some(BindingSource::Chain);
+            }
         }
     }
 
@@ -210,7 +221,14 @@ fn apply_detail(out: &mut ResolvedBinding, detail_abs: PathBuf, id: &str, ancest
         && let Ok(n) = t.trim().parse::<u64>()
     {
         out.timeout_minutes = Some(n);
-        out.sources.timeout_minutes = Some(src);
+        out.sources.timeout_minutes = Some(src.clone());
+    }
+    if out.workspace.is_none()
+        && let Some(w) = fm.get("workspace")
+        && !w.trim().is_empty()
+    {
+        out.workspace = Some(w.trim().to_string());
+        out.sources.workspace = Some(src);
     }
 }
 
@@ -228,6 +246,9 @@ impl ResolvedBinding {
         }
         if let Some(t) = self.timeout_minutes {
             v.push(format!("timeout {} min  ({})", t, src(&self.sources.timeout_minutes)));
+        }
+        if let Some(w) = &self.workspace {
+            v.push(format!("workspace {}  ({})", w, src(&self.sources.workspace)));
         }
         v
     }
@@ -318,6 +339,7 @@ mod tests {
             cwd: Some("/chain".into()),
             harness: Some("codex".into()),
             timeout_minutes: Some(9),
+            workspace: None,
         };
         let c = cfg("/default", Some(chain));
         let r2 = resolve(&tree, &c, "r2", &|id: &str| details.join(format!("{id}.md")));
@@ -330,6 +352,61 @@ mod tests {
         assert_eq!(r1.cwd.unwrap(), std::path::PathBuf::from("/parent"));
         assert_eq!(r1.harness.as_deref(), Some("pi"));
         assert_eq!(r1.timeout_minutes, Some(9));
+    }
+
+    #[test]
+    fn own_detail_pins_workspace_over_chain() {
+        let t = tempfile::tempdir().unwrap();
+        let details = t.path().join("roadmap-details");
+        fs::create_dir_all(&details).unwrap();
+        fs::write(details.join("r7.md"), "---\nid: r7\nworkspace: wS\n---\n").unwrap();
+        let tree = Tree {
+            title: None,
+            line_count: 0,
+            chains: vec![Chain {
+                title: "C".into(),
+                line: 0,
+                children: vec![task(Some("r7"), "t", vec![])],
+            }],
+        };
+        let chain = ChainBinding {
+            name: "C".into(),
+            cwd: None,
+            harness: None,
+            timeout_minutes: None,
+            workspace: Some("wR".into()),
+        };
+        let c = cfg("/default", Some(chain));
+        let r = resolve(&tree, &c, "r7", &|id: &str| details.join(format!("{id}.md")));
+        assert_eq!(r.workspace.as_deref(), Some("wS"));
+        assert!(matches!(r.sources.workspace, Some(BindingSource::Detail(_))));
+    }
+
+    #[test]
+    fn workspace_falls_back_to_chain_when_unbound() {
+        let t = tempfile::tempdir().unwrap();
+        let details = t.path().join("roadmap-details");
+        fs::create_dir_all(&details).unwrap();
+        let tree = Tree {
+            title: None,
+            line_count: 0,
+            chains: vec![Chain {
+                title: "C".into(),
+                line: 0,
+                children: vec![task(Some("r8"), "t", vec![])],
+            }],
+        };
+        let chain = ChainBinding {
+            name: "C".into(),
+            cwd: None,
+            harness: None,
+            timeout_minutes: None,
+            workspace: Some("wR".into()),
+        };
+        let c = cfg("/default", Some(chain));
+        let r = resolve(&tree, &c, "r8", &|id: &str| details.join(format!("{id}.md")));
+        assert_eq!(r.workspace.as_deref(), Some("wR"));
+        assert!(matches!(r.sources.workspace, Some(BindingSource::Chain)));
     }
 
     #[test]
@@ -351,6 +428,7 @@ mod tests {
             cwd: Some("/chain".into()),
             harness: None,
             timeout_minutes: None,
+            workspace: None,
         };
         let c = cfg("/default", Some(chain));
         let r = resolve(&tree, &c, "r9", &|id: &str| details.join(format!("{id}.md")));

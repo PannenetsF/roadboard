@@ -147,6 +147,8 @@ struct ConfirmView {
     harness: String,
     timeout: u64,
     needs_binding: bool,
+    /// Workspace pinned by the node/ancestor/chain binding (beats current).
+    bound_workspace: String,
     /// The detail note currently has a non-empty `## Description` section.
     has_description: bool,
     /// The extracted description body, shown in the gate.
@@ -515,6 +517,19 @@ fn handle_key(
                     ui.status = "detail note ensured in Obsidian; add a cwd: line, then r to reload".into();
                 }
                 KeyCode::Char('b') => bind_selected_workspace(client, ui)?,
+                KeyCode::Char('w') => {
+                    // Pin the selected open workspace (beats the current space).
+                    if let Some(w) = ui.confirm.workspaces.get(ui.confirm.ws_cursor).cloned() {
+                        let id = ui.confirm.id.clone();
+                        match client.call(&Request::BindWorkspace { id, workspace: w.workspace_id.clone() }) {
+                            Ok(_) => {
+                                ui.status = format!("pinned workspace {} for this node", w.workspace_id);
+                                load_confirm(client, ui)?;
+                            }
+                            Err(e) => ui.status = format!("error: {e}"),
+                        }
+                    }
+                }
                 KeyCode::Char('a') => {
                     ui.gate_input = Some(GateInput::Description(String::new()));
                     ui.status = "write the ## Description (persistent in the note); Enter saves · Esc cancels".into();
@@ -897,6 +912,7 @@ fn load_confirm(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
             ui.confirm.harness = v["harness"].as_str().unwrap_or("-").to_string();
             ui.confirm.timeout = v["timeout_minutes"].as_u64().unwrap_or(0);
             ui.confirm.needs_binding = v["needs_binding"].as_bool().unwrap_or(false);
+            ui.confirm.bound_workspace = v["bound_workspace"].as_str().unwrap_or("").to_string();
             ui.confirm.has_description = v["has_description"].as_bool().unwrap_or(false);
             ui.confirm.description = v["description"].as_str().unwrap_or("").to_string();
             ui.confirm.workspaces = serde_json::from_value(v["open_workspaces"].clone())
@@ -1131,6 +1147,18 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             ]));
             body.push(Line::from(format!("harness: {}", c.harness)));
             body.push(Line::from(format!("timeout: {} min", c.timeout)));
+            if c.bound_workspace.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "space:   <not pinned — uses this workspace; j/k + w pins one>",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                body.push(Line::from(vec![
+                    Span::styled("space:   ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(c.bound_workspace.clone(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled("  pinned (j/k + w changes)", Style::default().fg(Color::DarkGray)),
+                ]));
+            }
             if c.has_description {
                 body.push(Line::from(Span::styled(
                     "description (## Description, inlined into prompt):",
@@ -1209,12 +1237,18 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 )));
                 if !c.workspaces.is_empty() {
                     body.push(Line::from(""));
-                    body.push(Line::from(Span::styled("open workspaces:", Style::default().fg(Color::DarkGray))));
-                    for w in c.workspaces.iter().take(8) {
-                        let mark = if w.focused { "*" } else { " " };
-                        body.push(Line::from(Span::raw(format!(
-                            " {mark} {:<5} {}", w.workspace_id, w.cwd
-                        ))));
+                    body.push(Line::from(Span::styled("open workspaces (j/k choose, w pins space):", Style::default().fg(Color::DarkGray))));
+                    for (i, w) in c.workspaces.iter().take(8).enumerate() {
+                        let mark = if i == c.ws_cursor { "▶" } else if w.focused { "*" } else { " " };
+                        let sty = if i == c.ws_cursor {
+                            Style::default().bg(Color::DarkGray).fg(Color::Black)
+                        } else {
+                            Style::default()
+                        };
+                        body.push(Line::from(Span::styled(
+                            format!(" {mark} {:<5} {}", w.workspace_id, w.cwd),
+                            sty,
+                        )));
                     }
                 }
             }
@@ -1340,7 +1374,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             View::Tree => "state:Space > / ! v x - | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
-            View::Confirm => "y review prompt · a description · i note · b bind · j/k · e edit · r reload · q cancel".to_string(),
+            View::Confirm => "y review prompt · a description · i note · j/k choose · w pin space · b bind cwd · e edit · r reload · q cancel".to_string(),
             View::Prompt => "y/Enter DISPATCH · i note · a description · j/k scroll · r reload · q/h back".to_string(),
             View::Help => "any key closes help".to_string(),
         }
