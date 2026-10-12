@@ -134,9 +134,9 @@ struct Ui {
 enum GateInput {
     /// Writing the detail note's persistent `## Description` section.
     Description(String),
-    /// Writing this run's one-shot operator note; `dispatch_on_submit` sends the
-    /// Dispatch request on Enter (the final "anything to add?" step).
-    Note { buf: String, dispatch_on_submit: bool },
+    /// Writing this run's one-shot operator note. Opened from either the gate
+    /// or the prompt preview; Enter returns to that screen.
+    Note(String),
 }
 
 #[derive(Default, Clone)]
@@ -462,20 +462,16 @@ fn handle_key(
 
         // Dispatch-gate one-line entry: writing the description (persistent) or
         // the run's one-shot operator note. Same Enter-submit/Esc-cancel shape
-        // as the other composers.
+        // as the other composers. The underlying screen (gate or prompt
+        // preview) stays put while typing; Enter returns to it.
         if let Some(gate) = ui.gate_input.take() {
-            let is_note = matches!(gate, GateInput::Note { .. });
-            let dispatch = matches!(gate, GateInput::Note { dispatch_on_submit: true, .. });
+            let is_note = matches!(gate, GateInput::Note(_));
             let mut buf = match &gate {
                 GateInput::Description(b) => b.clone(),
-                GateInput::Note { buf, .. } => buf.clone(),
+                GateInput::Note(b) => b.clone(),
             };
             let rebuild = |buf: String| -> GateInput {
-                if is_note {
-                    GateInput::Note { buf, dispatch_on_submit: dispatch }
-                } else {
-                    GateInput::Description(buf)
-                }
+                if is_note { GateInput::Note(buf) } else { GateInput::Description(buf) }
             };
             match key.code {
                 KeyCode::Esc => {
@@ -489,7 +485,7 @@ fn handle_key(
                     buf.push(c);
                     ui.gate_input = Some(rebuild(buf));
                 }
-                KeyCode::Enter => submit_gate_input(client, ui, is_note, buf, dispatch)?,
+                KeyCode::Enter => submit_gate_input(client, ui, is_note, buf)?,
                 _ => ui.gate_input = Some(rebuild(buf)),
             }
             return Ok(false);
@@ -524,20 +520,17 @@ fn handle_key(
                     ui.status = "write the ## Description (persistent in the note); Enter saves · Esc cancels".into();
                 }
                 KeyCode::Char('i') if !ui.confirm.needs_binding => {
-                    let buf = ui.confirm.note.clone();
-                    ui.gate_input = Some(GateInput::Note { buf, dispatch_on_submit: false });
+                    ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
                     ui.status = "operator note for this run only; Enter saves · Esc cancels".into();
                 }
-                KeyCode::Char('p') => load_preview(client, ui)?,
                 KeyCode::Enter if ui.confirm.needs_binding => {
                     bind_selected_workspace(client, ui)?;
                 }
+                KeyCode::Char('p') => load_preview(client, ui)?,
                 KeyCode::Enter | KeyCode::Char('y') => {
-                    // Final step: ask "anything to add?" — Enter on the (possibly
-                    // pre-filled) buffer dispatches.
-                    let buf = ui.confirm.note.clone();
-                    ui.gate_input = Some(GateInput::Note { buf, dispatch_on_submit: true });
-                    ui.status = "extra instructions for this run? (Enter dispatches now; Esc back)".into();
+                    // Default final step: show the exact prompt; dispatch is a
+                    // deliberate second confirmation ON the preview.
+                    load_preview(client, ui)?;
                 }
                 _ => {}
             }
@@ -549,15 +542,27 @@ fn handle_key(
             ui.view = View::Tree;
             return Ok(false);
         }
-        // Prompt preview: q/Esc/h returns to the gate; j/k scroll; r reloads.
+        // Prompt preview is the DEFAULT final confirmation: review the exact
+        // prompt here, then y/Enter actually dispatches. q/Esc/h returns to the
+        // gate; i edits the one-shot note in place; a edits the description.
         if ui.view == View::Prompt {
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
                     ui.view = View::Confirm;
+                    ui.status.clear();
                 }
                 KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
                 KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
                 KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => load_preview(client, ui)?,
+                KeyCode::Char('i') => {
+                    ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
+                    ui.status = "operator note for this run only; Enter returns to the preview · Esc cancels".into();
+                }
+                KeyCode::Char('a') => {
+                    ui.gate_input = Some(GateInput::Description(String::new()));
+                    ui.status = "write the ## Description (persistent); Enter returns to the preview · Esc cancels".into();
+                }
+                KeyCode::Enter | KeyCode::Char('y') => do_dispatch(client, ui)?,
                 _ => {}
             }
             return Ok(false);
@@ -977,21 +982,17 @@ fn load_preview(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 
 /// Submit the gate's one-line entry: a persistent description write, or a
 /// one-shot operator note (optionally dispatching immediately).
-fn submit_gate_input(
-    client: &mut Client,
-    ui: &mut Ui,
-    is_note: bool,
-    buf: String,
-    dispatch: bool,
-) -> RoadResult<()> {
+fn submit_gate_input(client: &mut Client, ui: &mut Ui, is_note: bool, buf: String) -> RoadResult<()> {
     let buf = buf.trim().to_string();
     ui.gate_input = None;
     if is_note {
         ui.confirm.note = buf;
-        if dispatch {
-            do_dispatch(client, ui)?;
+        // Return to the screen we were on; refresh the preview if that's where
+        // the note was edited, so the new text shows immediately.
+        if ui.view == View::Prompt {
+            load_preview(client, ui)?;
         } else {
-            ui.status = "operator note saved for this run; y/Enter to dispatch".into();
+            ui.status = "operator note saved for this run; y/Enter to review the prompt".into();
         }
         return Ok(());
     }
@@ -1003,7 +1004,11 @@ fn submit_gate_input(
     match client.call(&Request::SetDescription { id: id.clone(), text: buf }) {
         Ok(_) => {
             ui.status = format!("{id}: ## Description saved to detail note");
-            load_confirm(client, ui)?;
+            if ui.view == View::Prompt {
+                load_preview(client, ui)?;
+            } else {
+                load_confirm(client, ui)?;
+            }
         }
         Err(e) => ui.status = format!("error: {e}"),
     }
@@ -1063,19 +1068,21 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             (format!(" roadboard — {} ", ui.path), out, (tree_scroll, 0))
         }
         View::Prompt => {
-            let title = format!(" prompt preview {} — NOT sent yet (q back to gate) ", ui.preview.id);
+            let title = format!(" review prompt {} — y/Enter dispatches · q back ", ui.preview.id);
             let mut body: Vec<Line> = Vec::new();
+            // System first: it is the fixed framework the harness applies to
+            // every message; the user turn below is this specific task.
             body.push(Line::from(Span::styled(
-                "===== USER PROMPT (positional to `herdr agent prompt`) =====",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )));
-            body.extend(ui.preview.prompt.lines().map(Line::from));
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(
-                "===== SYSTEM PROMPT (--append-system-prompt-file) =====",
+                "===== SYSTEM (--append-system-prompt-file) =====",
                 Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
             )));
             body.extend(ui.preview.system.lines().map(Line::from));
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "===== USER (positional to `herdr agent prompt`) =====",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            body.extend(ui.preview.prompt.lines().map(Line::from));
             (title, body, (ui.scroll, 0))
         }
         View::Detail => {
@@ -1197,7 +1204,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 }
             } else {
                 body.push(Line::from(Span::styled(
-                    "y/Enter to add a final note then dispatch · p preview exact prompt · q cancel · a description · i note · b rebinds",
+                    "y/Enter to review the exact prompt before dispatching · q cancel · a description · i note · b rebinds",
                     Style::default().fg(Color::Green),
                 )));
                 if !c.workspaces.is_empty() {
@@ -1285,7 +1292,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         let line = if let Some(gate) = &ui.gate_input {
             let (label, typed, color) = match gate {
                 GateInput::Description(b) => (" description: ", b.as_str(), Color::Cyan),
-                GateInput::Note { buf, .. } => (" note: ", buf.as_str(), Color::Blue),
+                GateInput::Note(buf) => (" note: ", buf.as_str(), Color::Blue),
             };
             Line::from(vec![
                 Span::styled(label, Style::default().fg(Color::Black).bg(color)),
@@ -1333,8 +1340,8 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             View::Tree => "state:Space > / ! v x - | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
-            View::Confirm => "y dispatch (adds a final note) · p preview prompt · a description · i note · b bind · j/k · e edit · r reload · q cancel".to_string(),
-            View::Prompt => "j/k scroll · r reload · q/h back to gate".to_string(),
+            View::Confirm => "y review prompt · a description · i note · b bind · j/k · e edit · r reload · q cancel".to_string(),
+            View::Prompt => "y/Enter DISPATCH · i note · a description · j/k scroll · r reload · q/h back".to_string(),
             View::Help => "any key closes help".to_string(),
         }
     };
