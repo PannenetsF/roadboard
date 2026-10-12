@@ -3,3 +3,7 @@
 .DS_Store
 .sandbox/
 .smoke/
+
+# Obsidian plugin
+obsidian/node_modules/
+obsidian/main.js.map
