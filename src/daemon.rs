@@ -393,9 +393,9 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 .map(|c| !c.is_dir())
                 .unwrap_or(true);
             // Whether the detail note has a non-empty `## Description` to inline.
-            let has_description =
-                crate::details::read_description(&crate::paths::detail_path(&app.cfg.path, id))
-                    .is_some();
+            let description =
+                crate::details::read_description(&crate::paths::detail_path(&app.cfg.path, id));
+            let has_description = description.is_some();
             Ok(serde_json::json!({
                 "id": id,
                 "cwd": resolved.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -404,6 +404,7 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 "timeout_minutes": resolved.timeout_minutes,
                 "needs_binding": needs_binding,
                 "has_description": has_description,
+                "description": description,
                 "sources": {
                     "cwd": resolved.sources.cwd.map(srclabel),
                     "harness": resolved.sources.harness.map(srclabel),

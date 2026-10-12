@@ -145,6 +145,8 @@ struct ConfirmView {
     needs_binding: bool,
     /// The detail note currently has a non-empty `## Description` section.
     has_description: bool,
+    /// The extracted description body, shown in the gate.
+    description: String,
     /// One-shot operator note staged for the upcoming run.
     note: String,
     workspaces: Vec<WsItem>,
@@ -863,6 +865,7 @@ fn load_confirm(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
             ui.confirm.timeout = v["timeout_minutes"].as_u64().unwrap_or(0);
             ui.confirm.needs_binding = v["needs_binding"].as_bool().unwrap_or(false);
             ui.confirm.has_description = v["has_description"].as_bool().unwrap_or(false);
+            ui.confirm.description = v["description"].as_str().unwrap_or("").to_string();
             ui.confirm.workspaces = serde_json::from_value(v["open_workspaces"].clone())
                 .unwrap_or_default();
             if ui.confirm.ws_cursor >= ui.confirm.workspaces.len() {
@@ -1056,9 +1059,23 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             body.push(Line::from(format!("timeout: {} min", c.timeout)));
             if c.has_description {
                 body.push(Line::from(Span::styled(
-                    "description: ## Description present (inlined into prompt)",
-                    Style::default().fg(Color::Green),
+                    "description (## Description, inlined into prompt):",
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
                 )));
+                // Show the actual body (wrapped by the Paragraph), capped so a
+                // long note doesn't push the gate controls off-screen.
+                const MAX_DESC_LINES: usize = 10;
+                let desc_lines: Vec<&str> = c.description.lines().collect();
+                let shown = desc_lines.len().min(MAX_DESC_LINES);
+                for dl in &desc_lines[..shown] {
+                    body.push(Line::from(Span::styled(format!("  {dl}"), Style::default().fg(Color::Green))));
+                }
+                if desc_lines.len() > MAX_DESC_LINES {
+                    body.push(Line::from(Span::styled(
+                        format!("  …({} more lines — e to open the full note)", desc_lines.len() - MAX_DESC_LINES),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
             } else {
                 body.push(Line::from(Span::styled(
                     "description: MISSING — only this section is sent to the agent (a to write, e to edit note)",
