@@ -46,7 +46,18 @@ pub fn run() -> RoadResult<()> {
     let cfg = Arc::new(Config::load(&paths.config_file())?);
     let store = Arc::new(Mutex::new(Store::open(&paths.db())?));
     let gateway = Arc::new(Gateway::new(cfg.obsidian_bin.clone(), cfg.vault_name.clone(), &cfg.path)?);
-    let herdr = Arc::new(HerdrCli::new(cfg.herdr_bin.clone()));
+    // Pin the herdr server this daemon was kicked from. The CLI otherwise
+    // derives its socket from XDG_CONFIG_HOME (which a roadboard instance may
+    // override independently of herdr's config), and HerdrCli scrubs an
+    // inherited socket var when unpinned. The pane/workspace still come per
+    // dispatch from the request body, not from this daemon's environment.
+    let mut herdr_cli = HerdrCli::new(cfg.herdr_bin.clone());
+    if let Ok(sock) = std::env::var("HERDR_SOCKET_PATH")
+        && !sock.is_empty()
+    {
+        herdr_cli = herdr_cli.with_socket(sock);
+    }
+    let herdr = Arc::new(herdr_cli);
 
     // Single-instance lock; a second daemon exits quietly.
     let _guard = match FileGuard::try_lock(paths.lock().as_path()) {
