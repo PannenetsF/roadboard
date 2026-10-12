@@ -1,34 +1,53 @@
-//! Assemble the prompt sent to a dispatched agent. Five sections, in order:
-//!   1. chain title + ancestor path
-//!   2. node line text + id
-//!   3. pointer to read the detail note (if present)
-//!   4. unfinished descendant checklist
-//!   5. stage system prompt + the reporting contract
+//! Assemble the prompt sent to a dispatched agent.
+//!
+//! Mirrors herdr-board's two-layer shape:
+//! - USER prompt: chain path, task, detail pointer, open subtasks, recent
+//!   comments (so retries/later runs see prior results), and a closeout line
+//!   at the very end (the strongest instruction-following position).
+//! - SYSTEM prompt: the stage's system-prompt file (if any) followed by an
+//!   unconditional reporting-protocol trailer.
 
 use crate::config::Stage;
 use crate::model::{Mark, NodeKind, Tree};
+
+/// Number of trailing comments folded into a run prompt (herdr-board uses 20).
+pub const MAX_PROMPT_COMMENTS: usize = 20;
 
 pub struct PromptInputs<'a> {
     pub tree: &'a Tree,
     pub id: &'a str,
     pub detail_rel: Option<&'a str>,
     pub stage: Option<&'a Stage>,
+    /// Prior comments on this node (author, body), oldest first. Only the last
+    /// [`MAX_PROMPT_COMMENTS`] are included.
+    pub comments: &'a [(String, String)],
 }
 
 pub struct BuiltPrompt {
     /// The user-facing task prompt (positional arg to `herdr agent prompt`).
     pub prompt: String,
-    /// Stage system-prompt text (written to a snapshot file, passed via
-    /// `--append-system-prompt-file`); None when the stage has none.
+    /// System prompt: stage file (if any) + the unconditional protocol trailer.
     pub system: Option<String>,
 }
 
-const CONTRACT: &str = "Reporting rules (follow exactly):\n\
-- Report progress ONLY through `roadboard comment`; when finished call `roadboard done --outcome ok|fail --summary \"…\"`.\n\
-- Always comment before done; ok/fail is a semantic verdict, not a recovered tool error.\n\
-- Never move/cancel/retry the node yourself, and never edit roadmap.md or roadmap-details/.\n\
-- If blocked on a human decision: explain it in a comment, then `roadboard done --outcome fail`.\n\
-- You may advance the node at most to review; the human checks the final box.";
+/// Appended to every run's system prompt, regardless of stage config.
+const PROTOCOL_TRAILER: &str = "## roadboard protocol\n\
+You are running a roadboard task ($ROADBOARD_NODE_ID is preset). When the task's \
+goal is met you MUST finish with exactly two commands: first \
+`roadboard comment \"<your results, files touched, findings>\"`, then \
+`roadboard done --outcome ok`. If the goal was NOT met — something failed or you \
+got stuck — use `roadboard done --outcome fail --summary \"<why>\"`. Always comment \
+before done. Never move/cancel/retry the node yourself, and never edit roadmap.md \
+or roadmap-details/. Finishing or going idle WITHOUT `roadboard done` leaves the \
+node unreviewed — a run is never auto-completed; the human checks the final box.";
+
+/// One-line close-out reminder placed at the END of the user prompt. The system
+/// trailer alone is not enough: weaker models drift after a few turns, and the
+/// end of the user prompt is where instruction following is strongest.
+const CLOSEOUT: &str = "(When the task goal is met, finish with \
+`roadboard comment \"<results>\"` then `roadboard done --outcome ok` — or \
+`--outcome fail` if the goal was not met. Without `roadboard done` the node is \
+left waiting for human review.)";
 
 pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
     let r = i.tree.find(i.id)?;
@@ -76,17 +95,35 @@ pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
         p.push('\n');
     }
 
-    // 5. stage one-liner + contract
-    if let Some(st) = i.stage {
-        p.push_str(&format!("Stage: {}\n", st.name));
+    // 5. prior comments (context for retries / later stages).
+    if !i.comments.is_empty() {
+        let start = i.comments.len().saturating_sub(MAX_PROMPT_COMMENTS);
+        p.push_str("## Prior comments\n");
+        for (author, body) in &i.comments[start..] {
+            p.push_str(&format!("{author}: {body}\n"));
+        }
+        p.push('\n');
     }
-    p.push_str(CONTRACT);
 
-    let system = i.stage.and_then(|st| {
+    // 6. stage one-liner (the stage system text goes in the system prompt).
+    if let Some(st) = i.stage {
+        p.push_str(&format!("Stage: {}\n\n", st.name));
+    }
+
+    // 7. closeout at the very end of the user prompt.
+    p.push_str(CLOSEOUT);
+
+    // System = stage file content (if any) + unconditional protocol trailer.
+    let stage_sys = i.stage.and_then(|st| {
         st.system_prompt_file.as_ref().map(|f| {
-            std::fs::read_to_string(f)
-                .unwrap_or_else(|_| format!("# stage {}\n(system prompt file missing: {})\n", st.name, f.display()))
+            std::fs::read_to_string(f).unwrap_or_else(|_| {
+                format!("# stage {}\n(system prompt file missing: {})\n", st.name, f.display())
+            })
         })
+    });
+    let system = Some(match stage_sys {
+        Some(s) => format!("{s}\n\n{PROTOCOL_TRAILER}"),
+        None => PROTOCOL_TRAILER.to_string(),
     });
 
     Some(BuiltPrompt { prompt: p, system })
@@ -140,13 +177,13 @@ mod tests {
     fn group_node_returns_none() {
         let doc = "## Chain A\n- a group\n\t^r9\n\t- [ ] child\n";
         let tree = crate::parser::parse(doc);
-        assert!(build(&PromptInputs { tree: &tree, id: "r9", detail_rel: None, stage: None }).is_none());
+        assert!(build(&PromptInputs { tree: &tree, id: "r9", detail_rel: None, stage: None, comments: &[] }).is_none());
     }
 
     #[test]
     fn unknown_id_returns_none() {
         let tree = mixed_tree();
-        assert!(build(&PromptInputs { tree: &tree, id: "r404", detail_rel: None, stage: None }).is_none());
+        assert!(build(&PromptInputs { tree: &tree, id: "r404", detail_rel: None, stage: None, comments: &[] }).is_none());
     }
 
     #[test]
@@ -158,6 +195,7 @@ mod tests {
             id: "r1",
             detail_rel: Some("work/roadmap-details/r1.md"),
             stage: Some(&st),
+            comments: &[],
         })
         .unwrap();
 
@@ -167,29 +205,33 @@ mod tests {
         let i_detail = p.find("First read the task detail note (vault-relative path): work/roadmap-details/r1.md").unwrap();
         let i_check = p.find("Unfinished sub-tasks (treat as an acceptance checklist):").unwrap();
         let i_stage = p.find("Stage: impl").unwrap();
-        let i_contract = p.find("Reporting rules (follow exactly):").unwrap();
+        let i_closeout = p.find("(When the task goal is met").unwrap();
         assert!(i_chain < i_task);
         assert!(i_task < i_detail);
         assert!(i_detail < i_check);
         assert!(i_check < i_stage);
-        assert!(i_stage < i_contract);
-        // Contract is the tail.
-        assert!(p.ends_with("the human checks the final box."));
+        assert!(i_stage < i_closeout);
+        // Closeout is the tail of the user prompt.
+        assert!(p.ends_with("left waiting for human review.)"));
+        // The protocol trailer lives in the system prompt.
+        let sys = built.system.as_deref().unwrap();
+        assert!(sys.contains("## roadboard protocol"));
+        assert!(sys.contains("roadboard done --outcome ok"));
     }
 
     #[test]
     fn detail_pointer_present_and_absent() {
         let tree = mixed_tree();
-        let with = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: Some("work/roadmap-details/r1.md"), stage: None }).unwrap();
+        let with = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: Some("work/roadmap-details/r1.md"), stage: None, comments: &[] }).unwrap();
         assert!(with.prompt.contains("First read the task detail note"));
-        let without = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        let without = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None, comments: &[] }).unwrap();
         assert!(!without.prompt.contains("First read the task detail note"));
     }
 
     #[test]
     fn checklist_excludes_done_and_cancelled() {
         let tree = mixed_tree();
-        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None, comments: &[] }).unwrap();
         let p = &built.prompt;
         for included in ["open child", "ready child", "started child", "blocked child", "review child"] {
             assert!(p.contains(&format!("- [ ] {included}")), "missing {included}");
@@ -204,18 +246,34 @@ mod tests {
     fn no_checklist_when_all_descendants_closed() {
         let doc = "## C\n- [ ] only task\n\t^r1\n\t- [x] a\n\t- [-] b\n";
         let tree = crate::parser::parse(doc);
-        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None, comments: &[] }).unwrap();
         assert!(!built.prompt.contains("Unfinished sub-tasks"));
     }
 
     #[test]
-    fn no_stage_means_no_stage_line_and_no_system() {
+    fn no_stage_means_no_stage_line_but_protocol_trailer_still_present() {
         let tree = mixed_tree();
-        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None }).unwrap();
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None, comments: &[] }).unwrap();
         assert!(!built.prompt.contains("Stage: "));
-        assert!(built.system.is_none());
-        // Contract is always present.
-        assert!(built.prompt.contains("Reporting rules (follow exactly):"));
+        // The reporting protocol is now in the system prompt, always present.
+        let sys = built.system.as_deref().expect("system trailer always present");
+        assert!(sys.contains("## roadboard protocol"));
+        // User prompt ends with the closeout reminder.
+        assert!(built.prompt.contains("(When the task goal is met"));
+    }
+
+    #[test]
+    fn prior_comments_are_included_and_capped() {
+        let tree = mixed_tree();
+        let comments: Vec<(String, String)> = (0..25)
+            .map(|n| (format!("agent:r{n}"), format!("comment {n}")))
+            .collect();
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: None, comments: &comments }).unwrap();
+        // Only the last MAX_PROMPT_COMMENTS (20) are included.
+        assert!(!built.prompt.contains("comment 0"));
+        assert!(built.prompt.contains("comment 5"));
+        assert!(built.prompt.contains("comment 24"));
+        assert!(built.prompt.contains("## Prior comments"));
     }
 
     #[test]
@@ -225,8 +283,10 @@ mod tests {
         std::fs::write(&f, "STAGE SYSTEM PROMPT").unwrap();
         let tree = mixed_tree();
         let st = stage("impl", Some(f.clone()));
-        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: Some(&st) }).unwrap();
-        assert_eq!(built.system.as_deref(), Some("STAGE SYSTEM PROMPT"));
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: Some(&st), comments: &[] }).unwrap();
+        let sys = built.system.as_deref().unwrap();
+        assert!(sys.starts_with("STAGE SYSTEM PROMPT"));
+        assert!(sys.contains("## roadboard protocol"), "system appends the trailer: {sys}");
     }
 
     #[test]
@@ -234,7 +294,7 @@ mod tests {
         let tree = mixed_tree();
         let missing = Path::new("/nonexistent/roadboard/missing-sys.md");
         let st = stage("impl", Some(missing.to_path_buf()));
-        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: Some(&st) }).unwrap();
+        let built = build(&PromptInputs { tree: &tree, id: "r1", detail_rel: None, stage: Some(&st), comments: &[] }).unwrap();
         let sys = built.system.expect("fallback text must be provided");
         assert!(sys.contains("impl"), "fallback names the stage: {sys}");
         assert!(sys.contains("missing-sys.md"), "fallback names the file: {sys}");

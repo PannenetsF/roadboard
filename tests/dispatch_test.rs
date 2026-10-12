@@ -366,7 +366,9 @@ fn happy_path_dispatches_with_stub_herdr() {
     let asp = start.iter().position(|a| a == "--append-system-prompt-file").unwrap();
     let sys_snapshot = PathBuf::from(&start[asp + 1]);
     assert!(sys_snapshot.to_string_lossy().contains("prompts/run-"), "{sys_snapshot:?}");
-    assert_eq!(std::fs::read_to_string(&sys_snapshot).unwrap(), "STAGE SYSTEM PROMPT");
+    let sys_text = std::fs::read_to_string(&sys_snapshot).unwrap();
+    assert!(sys_text.starts_with("STAGE SYSTEM PROMPT"));
+    assert!(sys_text.contains("## roadboard protocol"), "system snapshot carries the protocol trailer");
 
     // 7. agent prompt with the fully assembled text.
     let prompt_call = &inv[6];
@@ -382,7 +384,10 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert!(!text.contains("done child"));
     assert!(!text.contains("cancelled child"));
     assert!(text.contains("Stage: impl"));
-    assert!(text.contains("Reporting rules (follow exactly):"));
+    // Closeout reminder sits at the end of the user prompt; the full protocol
+    // trailer is in the system snapshot file.
+    assert!(text.contains("(When the task goal is met"));
+    assert!(std::fs::read_to_string(&sys_snapshot).unwrap().contains("## roadboard protocol"));
     assert!(prompt_call.contains(&"--wait".to_string()));
     assert!(prompt_call.contains(&"--timeout".to_string()));
 

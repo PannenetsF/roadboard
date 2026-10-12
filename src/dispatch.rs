@@ -82,9 +82,24 @@ impl<'a> Dispatcher<'a> {
             .unwrap_or(self.cfg.dispatch.default_timeout_minutes);
         let timeout_ms = (timeout_min as i64) * 60_000;
 
-        let detail_rel = self.store.lock().unwrap().detail_path(id)?;
-        let built = prompt::build(&prompt::PromptInputs { tree, id, detail_rel: detail_rel.as_deref(), stage })
-            .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
+        let store = self.store.lock().unwrap();
+        let detail_rel = store.detail_path(id)?;
+        // Prior comments give a retry/later-stage run the accumulated context.
+        let comments: Vec<(String, String)> = store
+            .list_comments(id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.author, c.body))
+            .collect();
+        let built = prompt::build(&prompt::PromptInputs {
+            tree,
+            id,
+            detail_rel: detail_rel.as_deref(),
+            stage,
+            comments: &comments,
+        })
+        .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
+        drop(store);
 
         // Persist the run (with prompt snapshots) before launching anything.
         let run_id = self.store.lock().unwrap().create_run(
