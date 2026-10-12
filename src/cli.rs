@@ -52,7 +52,12 @@ pub enum Cmd {
         cwd: Option<String>,
         #[arg(long)]
         resume: bool,
+        /// One-shot instructions for this run (inlined into the prompt).
+        #[arg(long)]
+        note: Option<String>,
     },
+    /// Write the detail note's `## Description` section (what gets sent to an agent).
+    Desc { id: String, text: String },
     /// Agent skill: post a comment.
     Comment {
         body: String,
@@ -183,11 +188,17 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{v}");
             Ok(())
         }),
-        Cmd::Run { id, stage, cwd, resume } => with_daemon(&paths, |c| {
+        Cmd::Run { id, stage, cwd, resume, note } => with_daemon(&paths, |c| {
             // Capture the workspace from THIS client's env and carry both cwd
             // and workspace in the request body; the daemon must not rely on its
             // own spawn-time environment.
             let workspace = std::env::var("HERDR_WORKSPACE_ID").ok();
+            // Warn (non-fatal) when there is no description to inline.
+            if let Ok(v) = c.call(&Request::ResolveBinding { id: id.clone() })
+                && !v["has_description"].as_bool().unwrap_or(false)
+            {
+                eprintln!("warning: node {id} has no `## Description` section; the run prompt will omit it (use `roadboard desc {id} <text>`)");
+            }
             let v = c.call(&Request::Dispatch(DispatchReq {
                 id,
                 stage,
@@ -195,7 +206,13 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
                 cwd,
                 resume,
                 workspace,
+                note,
             }))?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Desc { id, text } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::SetDescription { id, text })?;
             println!("{v}");
             Ok(())
         }),

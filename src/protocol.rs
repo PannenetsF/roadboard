@@ -57,6 +57,9 @@ pub enum Request {
     EnsureAllIds,
     /// Rename a node's visible text (inline id preserved).
     RenameTask { id: String, text: String },
+    /// Write the detail note's `## Description` section (the only detail
+    /// content inlined into a run prompt).
+    SetDescription { id: String, text: String },
     /// Soft (mark [-] cancelled, default) or hard (remove the subtree lines)
     /// delete of a node.
     DeleteTask { id: String, hard: bool },
@@ -85,6 +88,10 @@ pub struct DispatchReq {
     /// env. The daemon must never read HERDR_WORKSPACE_ID from its own env.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// One-shot operator instructions for this run (inlined as
+    /// `## Operator note`); persisted in the run snapshot, never the vault.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

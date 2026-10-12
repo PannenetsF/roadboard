@@ -31,6 +31,7 @@ pub struct Dispatcher<'a> {
 impl<'a> Dispatcher<'a> {
     /// Dispatch node `id`. `workspace_id` comes from the TUI pane's env (never
     /// guessed). When None, uses herdr's focused workspace.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
         &self,
         tree: &Tree,
@@ -39,6 +40,7 @@ impl<'a> Dispatcher<'a> {
         workspace_id: Option<&str>,
         cwd_override: Option<&str>,
         resume: bool,
+        operator_note: Option<&str>,
     ) -> RoadResult<i64> {
         let r = tree.find(id).ok_or_else(|| RoadError::NotFound(id.into()))?;
         if r.node.kind != crate::model::NodeKind::Task {
@@ -83,7 +85,10 @@ impl<'a> Dispatcher<'a> {
         let timeout_ms = (timeout_min as i64) * 60_000;
 
         let store = self.store.lock().unwrap();
-        let detail_rel = store.detail_path(id)?;
+        // Only the detail note's `## Description` section reaches the agent;
+        // read it straight from disk (fence-aware extraction in details).
+        let detail_abs = crate::paths::detail_path(&self.cfg.path, id);
+        let description = crate::details::read_description(&detail_abs);
         // Prior comments give a retry/later-stage run the accumulated context.
         let comments: Vec<(String, String)> = store
             .list_comments(id)
@@ -94,7 +99,8 @@ impl<'a> Dispatcher<'a> {
         let built = prompt::build(&prompt::PromptInputs {
             tree,
             id,
-            detail_rel: detail_rel.as_deref(),
+            description: description.as_deref(),
+            operator_note,
             stage,
             comments: &comments,
         })

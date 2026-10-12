@@ -120,8 +120,19 @@ struct Ui {
     delete_confirm: Option<String>,
     /// Cold-start prompt: when Some(n), offer to assign ids to n id-less tasks.
     id_prompt: Option<usize>,
+    /// Dispatch-gate one-line input: writing a description or the run note.
+    gate_input: Option<GateInput>,
     /// Pre-dispatch confirmation state.
     confirm: ConfirmView,
+}
+
+/// One-line text entry reached from the dispatch confirmation gate.
+enum GateInput {
+    /// Writing the detail note's persistent `## Description` section.
+    Description(String),
+    /// Writing this run's one-shot operator note; `dispatch_on_submit` sends the
+    /// Dispatch request on Enter (the final "anything to add?" step).
+    Note { buf: String, dispatch_on_submit: bool },
 }
 
 #[derive(Default, Clone)]
@@ -132,6 +143,10 @@ struct ConfirmView {
     harness: String,
     timeout: u64,
     needs_binding: bool,
+    /// The detail note currently has a non-empty `## Description` section.
+    has_description: bool,
+    /// One-shot operator note staged for the upcoming run.
+    note: String,
     workspaces: Vec<WsItem>,
     /// Selected row in the open-workspaces list (for `b`/Enter bind).
     ws_cursor: usize,
@@ -179,6 +194,7 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         renaming: None,
         delete_confirm: None,
         id_prompt: None,
+        gate_input: None,
         confirm: ConfirmView::default(),
     };
     refresh(&mut client, &mut ui)?;
@@ -429,6 +445,41 @@ fn handle_key(
             return Ok(false);
         }
 
+        // Dispatch-gate one-line entry: writing the description (persistent) or
+        // the run's one-shot operator note. Same Enter-submit/Esc-cancel shape
+        // as the other composers.
+        if let Some(gate) = ui.gate_input.take() {
+            let is_note = matches!(gate, GateInput::Note { .. });
+            let dispatch = matches!(gate, GateInput::Note { dispatch_on_submit: true, .. });
+            let mut buf = match &gate {
+                GateInput::Description(b) => b.clone(),
+                GateInput::Note { buf, .. } => buf.clone(),
+            };
+            let rebuild = |buf: String| -> GateInput {
+                if is_note {
+                    GateInput::Note { buf, dispatch_on_submit: dispatch }
+                } else {
+                    GateInput::Description(buf)
+                }
+            };
+            match key.code {
+                KeyCode::Esc => {
+                    ui.status = if is_note { "note entry cancelled".into() } else { "description entry cancelled".into() };
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    ui.gate_input = Some(rebuild(buf));
+                }
+                KeyCode::Char(c) => {
+                    buf.push(c);
+                    ui.gate_input = Some(rebuild(buf));
+                }
+                KeyCode::Enter => submit_gate_input(client, ui, is_note, buf, dispatch)?,
+                _ => ui.gate_input = Some(rebuild(buf)),
+            }
+            return Ok(false);
+        }
+
         // Confirm gate has its own keys.
         if ui.view == View::Confirm {
             match key.code {
@@ -453,14 +504,25 @@ fn handle_key(
                     ui.status = "detail note ensured in Obsidian; add a cwd: line, then r to reload".into();
                 }
                 KeyCode::Char('b') => bind_selected_workspace(client, ui)?,
-                KeyCode::Enter => {
-                    if ui.confirm.needs_binding {
-                        bind_selected_workspace(client, ui)?;
-                    } else {
-                        do_dispatch(client, ui)?;
-                    }
+                KeyCode::Char('a') => {
+                    ui.gate_input = Some(GateInput::Description(String::new()));
+                    ui.status = "write the ## Description (persistent in the note); Enter saves · Esc cancels".into();
                 }
-                KeyCode::Char('y') if !ui.confirm.needs_binding => do_dispatch(client, ui)?,
+                KeyCode::Char('i') if !ui.confirm.needs_binding => {
+                    let buf = ui.confirm.note.clone();
+                    ui.gate_input = Some(GateInput::Note { buf, dispatch_on_submit: false });
+                    ui.status = "operator note for this run only; Enter saves · Esc cancels".into();
+                }
+                KeyCode::Enter if ui.confirm.needs_binding => {
+                    bind_selected_workspace(client, ui)?;
+                }
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    // Final step: ask "anything to add?" — Enter on the (possibly
+                    // pre-filled) buffer dispatches.
+                    let buf = ui.confirm.note.clone();
+                    ui.gate_input = Some(GateInput::Note { buf, dispatch_on_submit: true });
+                    ui.status = "extra instructions for this run? (Enter dispatches now; Esc back)".into();
+                }
                 _ => {}
             }
             return Ok(false);
@@ -800,6 +862,7 @@ fn load_confirm(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
             ui.confirm.harness = v["harness"].as_str().unwrap_or("-").to_string();
             ui.confirm.timeout = v["timeout_minutes"].as_u64().unwrap_or(0);
             ui.confirm.needs_binding = v["needs_binding"].as_bool().unwrap_or(false);
+            ui.confirm.has_description = v["has_description"].as_bool().unwrap_or(false);
             ui.confirm.workspaces = serde_json::from_value(v["open_workspaces"].clone())
                 .unwrap_or_default();
             if ui.confirm.ws_cursor >= ui.confirm.workspaces.len() {
@@ -839,6 +902,7 @@ fn bind_selected_workspace(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 /// Actually dispatch after the user confirms a valid binding.
 fn do_dispatch(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     let id = ui.confirm.id.clone();
+    let note = ui.confirm.note.trim();
     let res = client.call(&Request::Dispatch(DispatchReq {
         id: id.clone(),
         stage: None,
@@ -846,10 +910,47 @@ fn do_dispatch(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         cwd: None,
         resume: false,
         workspace: std::env::var("HERDR_WORKSPACE_ID").ok(),
+        note: (!note.is_empty()).then(|| note.to_string()),
     }));
     ui.view = View::Tree;
+    ui.confirm.note.clear();
     match res {
         Ok(v) => ui.status = format!("dispatch {id}: {v}"),
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+/// Submit the gate's one-line entry: a persistent description write, or a
+/// one-shot operator note (optionally dispatching immediately).
+fn submit_gate_input(
+    client: &mut Client,
+    ui: &mut Ui,
+    is_note: bool,
+    buf: String,
+    dispatch: bool,
+) -> RoadResult<()> {
+    let buf = buf.trim().to_string();
+    ui.gate_input = None;
+    if is_note {
+        ui.confirm.note = buf;
+        if dispatch {
+            do_dispatch(client, ui)?;
+        } else {
+            ui.status = "operator note saved for this run; y/Enter to dispatch".into();
+        }
+        return Ok(());
+    }
+    if buf.is_empty() {
+        ui.status = "description empty — left unchanged".into();
+        return Ok(());
+    }
+    let id = ui.confirm.id.clone();
+    match client.call(&Request::SetDescription { id: id.clone(), text: buf }) {
+        Ok(_) => {
+            ui.status = format!("{id}: ## Description saved to detail note");
+            load_confirm(client, ui)?;
+        }
         Err(e) => ui.status = format!("error: {e}"),
     }
     Ok(())
@@ -872,7 +973,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     let area = f.area();
     // Body + persistent legend + one-line status (+ composition line).
     let mut constraints = vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)];
-    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() {
+    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() || ui.gate_input.is_some() {
         constraints.insert(2, Constraint::Length(1));
     }
     let chunks = ratatui::layout::Layout::default()
@@ -953,6 +1054,29 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             ]));
             body.push(Line::from(format!("harness: {}", c.harness)));
             body.push(Line::from(format!("timeout: {} min", c.timeout)));
+            if c.has_description {
+                body.push(Line::from(Span::styled(
+                    "description: ## Description present (inlined into prompt)",
+                    Style::default().fg(Color::Green),
+                )));
+            } else {
+                body.push(Line::from(Span::styled(
+                    "description: MISSING — only this section is sent to the agent (a to write, e to edit note)",
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            if c.note.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "note: (none — press i to add one-shot instructions)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                body.push(Line::from(vec![
+                    Span::styled("note: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(c.note.clone()),
+                    Span::styled("  (i to edit)", Style::default().fg(Color::DarkGray)),
+                ]));
+            }
             body.push(Line::from(""));
 
             if c.needs_binding {
@@ -989,7 +1113,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 }
             } else {
                 body.push(Line::from(Span::styled(
-                    "press y or Enter to dispatch an agent to this cwd; q cancels; b rebinds",
+                    "y/Enter to add a final note then dispatch · q cancel · a description · i note · b rebinds",
                     Style::default().fg(Color::Green),
                 )));
                 if !c.workspaces.is_empty() {
@@ -1068,13 +1192,23 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
 
     // Status sits above the legend; a composing/adding input gets its own row.
     let mut extra_idx: Option<usize> = None;
-    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() {
+    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() || ui.gate_input.is_some() {
         extra_idx = Some(2);
     }
     let status_idx = 2 + extra_idx.map_or(0, |_| 1);
 
     if let Some(idx) = extra_idx {
-        let line = if let Some((typed, child)) = &ui.adding {
+        let line = if let Some(gate) = &ui.gate_input {
+            let (label, typed, color) = match gate {
+                GateInput::Description(b) => (" description: ", b.as_str(), Color::Cyan),
+                GateInput::Note { buf, .. } => (" note: ", buf.as_str(), Color::Blue),
+            };
+            Line::from(vec![
+                Span::styled(label, Style::default().fg(Color::Black).bg(color)),
+                Span::raw(typed.to_string()),
+                Span::styled("▏", Style::default().fg(color)),
+            ])
+        } else if let Some((typed, child)) = &ui.adding {
             Line::from(vec![
                 Span::styled(if *child { " new child: " } else { " new task: " },
                     Style::default().fg(Color::Black).bg(Color::Yellow)),
@@ -1115,7 +1249,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             View::Tree => "state:Space > / ! v x - | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
-            View::Confirm => "y dispatch · b/Enter bind selected · j/k choose · e edit note · r reload · q cancel".to_string(),
+            View::Confirm => "y dispatch (adds a final note) · a description · i note · b bind · j/k · e edit · r reload · q cancel".to_string(),
             View::Help => "any key closes help".to_string(),
         }
     };

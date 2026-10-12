@@ -268,7 +268,7 @@ fn stage_manual(name: &str) -> Stage {
 fn rejects_unknown_node() {
     let env = setup();
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r999", None, None, None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r999", None, None, None, false, None).unwrap_err();
     assert!(matches!(err, RoadError::NotFound(_)), "{err}");
 }
 
@@ -276,7 +276,7 @@ fn rejects_unknown_node() {
 fn rejects_group_node() {
     let env = setup();
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r2", None, None, None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r2", None, None, None, false, None).unwrap_err();
     assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("group")), "{err}");
 }
 
@@ -286,7 +286,7 @@ fn rejects_open_children_when_required() {
     let mut stage = stage_manual("impl");
     stage.require_children_done = true;
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false, None).unwrap_err();
     assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("unfinished")), "{err}");
 }
 
@@ -300,7 +300,7 @@ fn rejects_when_open_run_exists() {
         .create_run("r1", "run", "claude", "/tmp", "[]", "snapshot", None, None, None, Some(60_000))
         .unwrap();
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap_err();
+    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap_err();
     assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("already has an open run")), "{err}");
 }
 
@@ -326,7 +326,7 @@ fn happy_path_dispatches_with_stub_herdr() {
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
     let run_id = dispatcher(&env, &herdr)
-        .dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false)
+        .dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false, None)
         .unwrap();
     assert!(run_id > 0);
 
@@ -385,7 +385,10 @@ fn happy_path_dispatches_with_stub_herdr() {
     let text = &prompt_call[3];
     assert!(text.starts_with("Work chain: Chain A > parent group"));
     assert!(text.contains("Task: do the thing (r1)"));
-    assert!(text.contains("First read the task detail note (vault-relative path): work/roadmap-details/r1.md"));
+    // No detail file on disk → no ## Description and no file-path pointer.
+    assert!(!text.contains("## Description"));
+    assert!(!text.contains("First read the task detail note"));
+    assert!(!text.contains("roadmap-details/"));
     assert!(text.contains("Unfinished sub-tasks (treat as an acceptance checklist):"));
     assert!(text.contains("- [ ] open child"));
     assert!(!text.contains("done child"));
@@ -436,7 +439,7 @@ fn reuses_existing_road_pane() {
     }
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
 
     let inv = read_invocations(&log);
     // global cwd-match list, ws-list, scoped list, start, prompt — no split/rename.
@@ -479,7 +482,7 @@ fn continues_idle_agent_pane_without_restarting_agent() {
     }
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
 
     let inv = read_invocations(&log);
     let starts = inv.iter().filter(|a| a.first().map(String::as_str) == Some("agent") && a.get(1).map(String::as_str) == Some("start")).count();
@@ -512,7 +515,7 @@ fn does_not_reuse_other_nodes_pane_by_title() {
     env_guard.set("STUB_PANE_TITLE", "road-10");
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
+    dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
 
     let inv = read_invocations(&log);
     // Must split (the only pane p9 is not recorded for r1), then rename p2.
@@ -532,7 +535,7 @@ fn blocked_state_records_system_comment() {
     env_guard.set("STUB_PROMPT_STATE", "blocked");
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
 
     let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
     assert!(
@@ -556,7 +559,7 @@ fn wait_error_marks_run_lost() {
     env_guard.set("STUB_PROMPT_ERROR", "1");
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false).unwrap();
+    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
 
     let runs = env.store.lock().unwrap().list_runs("r1").unwrap();
     let row = runs.iter().find(|r| r.id == run_id).unwrap();
@@ -584,7 +587,7 @@ fn agent_start_failure_cancels_run_instead_of_leaking_open_run() {
 
     let herdr = HerdrCli { bin: "herdr".into(), socket: None };
     let err = dispatcher(&env, &herdr)
-        .dispatch(&tree_of(&env), "r1", None, None, None, false)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None)
         .expect_err("agent_start error must propagate");
     assert!(err.to_string().contains("agent_name_taken"), "{err}");
 
@@ -595,4 +598,50 @@ fn agent_start_failure_cancels_run_instead_of_leaking_open_run() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].status, "cancelled");
     assert_eq!(runs[0].outcome.as_deref(), Some("cancelled"));
+}
+
+#[test]
+fn inlines_description_section_and_operator_note_without_file_path() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+
+    // A real detail note next to the roadmap; only its ## Description is sent.
+    let detail_dir = env.roadmap.parent().unwrap().join("roadmap-details");
+    std::fs::create_dir_all(&detail_dir).unwrap();
+    std::fs::write(
+        detail_dir.join("r1.md"),
+        "---\nid: r1\n---\n# r1\n\n## Notes\nsecret other section\n\n## Description\nDo the first thing.\nThen verify it.\n\n## Followups\nmust not appear\n",
+    )
+    .unwrap();
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, Some("only touch src/foo.rs"))
+        .unwrap();
+
+    let inv = read_invocations(&log);
+    let prompt_call = inv
+        .iter()
+        .find(|a| a.first().map(String::as_str) == Some("agent") && a.get(1).map(String::as_str) == Some("prompt"))
+        .unwrap();
+    let text = &prompt_call[3];
+
+    // The description section body is inlined verbatim under its heading.
+    assert!(text.contains("## Description\nDo the first thing.\nThen verify it."), "{text}");
+    // Other sections never leave the file.
+    assert!(!text.contains("secret other section"), "{text}");
+    assert!(!text.contains("must not appear"), "{text}");
+    // The file pointer is gone — no path leaks.
+    assert!(!text.contains("First read the task detail note"), "{text}");
+    assert!(!text.contains("roadmap-details/"), "{text}");
+    // Operator note is present, placed after Stage/checklist context.
+    assert!(text.contains("## Operator note\nonly touch src/foo.rs"), "{text}");
+    // Note still precedes the closeout reminder.
+    let i_note = text.find("## Operator note").unwrap();
+    let i_close = text.find("(When the task goal is met").unwrap();
+    assert!(i_note < i_close);
 }

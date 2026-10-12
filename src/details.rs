@@ -7,6 +7,154 @@ use crate::obsidian::Gateway;
 use crate::paths::detail_path;
 use std::path::Path;
 
+/// The one detail-note section whose body is inlined into a run prompt. Only
+/// this exact level-2 heading is recognized; everything else in the note stays
+/// out of the prompt.
+pub const DESCRIPTION_HEADING: &str = "## Description";
+
+/// Extract the body under [`DESCRIPTION_HEADING`]. Fence-aware: a `##` line
+/// inside a ``` code block is never treated as a heading. The section ends at
+/// the next ATX heading (any level) or EOF. Returns None when the heading is
+/// absent or its body is blank.
+pub fn extract_description(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = find_description_heading(&lines)?;
+    let end = section_end(&lines, start);
+    let raw = lines[start + 1..end].join("\n");
+    // A section holding only the template's HTML-comment placeholder is empty.
+    let body = strip_html_comments(&raw).trim().to_string();
+    if body.is_empty() {
+        None
+    } else {
+        // Preserve the author's verbatim text (comments and all), trimmed.
+        Some(raw.trim().to_string())
+    }
+}
+
+/// Remove `<!-- ... -->` blocks (including across newlines) so a comment-only
+/// section can be recognized as empty.
+fn strip_html_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if s[i..].starts_with("<!--") {
+            if let Some(rel) = s[i + 4..].find("-->") {
+                i += 4 + rel + 3;
+                continue;
+            }
+            // Unterminated comment: drop the rest.
+            break;
+        }
+        out.push(s[i..].chars().next().unwrap());
+        i += s[i..].chars().next().unwrap().len_utf8();
+    }
+    out
+}
+
+/// Read a detail note from disk and extract its description. Any I/O failure or
+/// missing section yields None (dispatch simply omits the section).
+pub fn read_description(abs: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(abs).ok()?;
+    extract_description(&text)
+}
+
+/// Index of the exact `## Description` heading line outside code fences.
+fn find_description_heading(lines: &[&str]) -> Option<usize> {
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && is_description_heading(line) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_description_heading(line: &str) -> bool {
+    let t = line.trim_start();
+    // Exactly two hashes: `### Description` is a different heading, not this one.
+    t.starts_with("## ")
+        && !t.starts_with("###")
+        && t[3..].trim_end_matches('#').trim().eq_ignore_ascii_case("description")
+}
+
+/// First ATX-heading line at or after `start + 1` that ends the section, with
+/// fence tracking beginning just below `start` (which is itself outside a fence
+/// when it was found by [`find_description_heading`]).
+fn section_end(lines: &[&str], start: usize) -> usize {
+    let mut in_fence = false;
+    for (i, line) in lines.iter().enumerate().skip(start + 1) {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && is_atx_heading(line) {
+            return i;
+        }
+    }
+    lines.len()
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let t = line.trim_start();
+    let hashes = t.bytes().take_while(|b| *b == b'#').count();
+    (1..=6).contains(&hashes) && t.as_bytes().get(hashes).is_some_and(|b| *b == b' ' || *b == b'\t')
+}
+
+/// Replace the `## Description` section body, or append the section at the end.
+/// Fence-aware for both locating the old section and detecting the boundary.
+pub fn upsert_description_section(text: &str, body: &str) -> String {
+    let body = body.trim();
+    let mut lines: Vec<&str> = text.lines().collect();
+    if let Some(start) = find_description_heading(&lines) {
+        let end = section_end(&lines, start);
+        // Keep one blank line separating the section from the following heading.
+        let mut new_section: Vec<&str> = vec![DESCRIPTION_HEADING, body];
+        if end < lines.len() {
+            new_section.push("");
+        }
+        lines.splice(start..end, new_section);
+        return lines.join("\n") + "\n";
+    }
+    // No section yet: append at the end with clean blank-line separation.
+    let prefix = if text.is_empty() {
+        String::new()
+    } else if text.ends_with('\n') {
+        if text.ends_with("\n\n") {
+            String::new()
+        } else {
+            "\n".to_string()
+        }
+    } else {
+        "\n\n".to_string()
+    };
+    format!("{text}{prefix}{DESCRIPTION_HEADING}\n{body}\n")
+}
+
+/// Write (or create) the `## Description` section of a node's detail note.
+pub fn set_description(
+    gateway: &Gateway,
+    roadmap_abs: &Path,
+    id: &str,
+    title: &str,
+    body: &str,
+) -> RoadResult<()> {
+    if body.trim().is_empty() {
+        return Err(RoadError::Other("description is empty".into()));
+    }
+    let rel = rel_path(roadmap_abs, id)?;
+    gateway.ensure_detail(&rel, &initial_content(id, title))?;
+    let abs = gateway.vault_root.join(&rel);
+    let text = std::fs::read_to_string(&abs)?;
+    let updated = upsert_description_section(&text, body);
+    gateway.write_detail(&rel, &updated)?;
+    Ok(())
+}
+
 /// Vault-relative detail path, e.g. `work/roadmap-details/r12.md`. Errors on an
 /// invalid id so `..` / absolute / foreign tokens can never form a path.
 pub fn rel_path(roadmap_abs: &Path, id: &str) -> RoadResult<String> {
@@ -32,7 +180,8 @@ pub fn initial_content(id: &str, title: &str) -> String {
     let safe_title = title.replace(['\n', '\r'], " ");
     format!(
         "---\nid: {id}\ntags:\n  - roadboard-detail\n---\n# {safe_title}\n\n\
-         <!-- Human-written task description/notes. roadboard never writes this file; run records live in the sidecar. -->\n"
+         ## Description\n\n\
+         <!-- Human-written task description. Only this section is sent to a dispatched agent; roadboard never writes results here. -->\n"
     )
 }
 
@@ -106,7 +255,7 @@ fn upsert_frontmatter(text: &str, key: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::upsert_frontmatter;
+    use super::{extract_description, upsert_description_section, upsert_frontmatter};
     use crate::binding::parse_frontmatter;
 
     #[test]
@@ -136,5 +285,51 @@ mod tests {
         let out = upsert_frontmatter(text, "cwd", "/repo");
         assert!(out.starts_with("---\ncwd: \"/repo\"\n---\n"), "create failed: {out}");
         assert!(out.contains("# Just a heading"));
+    }
+
+    #[test]
+    fn extracts_description_body_verbatim_until_next_heading() {
+        let text = "---\nid: r1\n---\n# Title\n\n## Notes\nkeep out\n\n## Description\nLine one\nLine two\n\n## Other\nnope\n";
+        assert_eq!(extract_description(text).as_deref(), Some("Line one\nLine two"));
+    }
+
+    #[test]
+    fn description_ends_at_subheading_and_eof() {
+        // A level-3 heading also terminates the section.
+        let text = "## Description\nbody\n### Sub\ndeeper\n";
+        assert_eq!(extract_description(text).as_deref(), Some("body"));
+        // EOF terminates too.
+        assert_eq!(extract_description("## Description\ntail\n").as_deref(), Some("tail"));
+    }
+
+    #[test]
+    fn heading_inside_fence_is_ignored() {
+        let text = "## Description\n```\n## Description\nfake\n```\nreal body\n## Next\n";
+        assert_eq!(extract_description(text).as_deref(), Some("```\n## Description\nfake\n```\nreal body"));
+    }
+
+    #[test]
+    fn missing_or_blank_description_is_none() {
+        assert!(extract_description("# Title\nno section\n").is_none());
+        assert!(extract_description("## Description\n\n## Other\n").is_none());
+        // The template's HTML-comment placeholder counts as blank.
+        assert!(extract_description("## Description\n<!-- placeholder -->\n").is_none());
+        // Level-3 heading does not match.
+        assert!(extract_description("### Description\nx\n").is_none());
+    }
+
+    #[test]
+    fn upsert_appends_section_when_absent() {
+        let out = upsert_description_section("# T\n\nbody\n", "new desc");
+        assert_eq!(out, "# T\n\nbody\n\n## Description\nnew desc\n");
+    }
+
+    #[test]
+    fn upsert_replaces_existing_section_idempotently() {
+        let text = "## Description\nold\n\n## Keep\nme\n";
+        let once = upsert_description_section(text, "fresh");
+        assert_eq!(once, "## Description\nfresh\n\n## Keep\nme\n");
+        let twice = upsert_description_section(&once, "fresh");
+        assert_eq!(twice, once, "second upsert must be stable");
     }
 }

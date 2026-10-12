@@ -213,6 +213,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::EnsureAllIds => 15,
         Request::RenameTask { .. } => 16,
         Request::DeleteTask { .. } => 17,
+        Request::SetDescription { .. } => 18,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -391,6 +392,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 .as_ref()
                 .map(|c| !c.is_dir())
                 .unwrap_or(true);
+            // Whether the detail note has a non-empty `## Description` to inline.
+            let has_description =
+                crate::details::read_description(&crate::paths::detail_path(&app.cfg.path, id))
+                    .is_some();
             Ok(serde_json::json!({
                 "id": id,
                 "cwd": resolved.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -398,6 +403,7 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 "harness": resolved.harness,
                 "timeout_minutes": resolved.timeout_minutes,
                 "needs_binding": needs_binding,
+                "has_description": has_description,
                 "sources": {
                     "cwd": resolved.sources.cwd.map(srclabel),
                     "harness": resolved.sources.harness.map(srclabel),
@@ -489,6 +495,29 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::json!({"id": id, "renamed": text.trim()}))
         }
 
+        Request::SetDescription { id, text } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            if text.trim().is_empty() {
+                return Err(crate::RoadError::Other("description is empty".into()));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let node = loaded
+                .tree
+                .find(id.as_str())
+                .map(|r| r.node)
+                .ok_or_else(|| crate::RoadError::NotFound(format!("node {id}")))?;
+            crate::details::set_description(
+                &app.gateway,
+                &app.cfg.path,
+                id,
+                &node.text,
+                text.trim(),
+            )?;
+            Ok(serde_json::json!({"id": id, "description_set": true}))
+        }
+
         Request::DeleteTask { id, hard } => {
             if !crate::parser::is_valid_id(id) {
                 return Err(crate::RoadError::Other(format!("invalid id {id}")));
@@ -542,6 +571,7 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     disp.dispatch(
                         &loaded.tree, &req.id, stage, workspace,
                         req.cwd.as_deref(), req.resume,
+                        req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()),
                     )
                 }));
                 match run {
