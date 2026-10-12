@@ -125,6 +125,8 @@ pub enum Cmd {
     Setup,
     /// Environment smoke checks.
     Doctor,
+    /// Print the unix-socket path clients should dial (ROADBOARD_SOCKET-aware).
+    SocketPath,
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -300,6 +302,10 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
         Cmd::Init { path, vault, install_skill } => init_config(&paths, &path, vault.as_deref(), install_skill),
         Cmd::Setup => crate::skill::install(),
         Cmd::Doctor => doctor(&paths),
+        Cmd::SocketPath => {
+            println!("{}", paths.client_socket().display());
+            Ok(())
+        }
     }
 }
 

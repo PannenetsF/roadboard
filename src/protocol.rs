@@ -12,6 +12,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Bumped on any wire-incompatible change. External clients (e.g. the Obsidian
+/// plugin) check this against their own number after `hello`.
+pub const PROTOCOL_VERSION: u64 = 1;
+
 /// Address a node either by stable id or by its current (chain, 0-based line).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +27,14 @@ pub enum NodeTarget {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    /// Capability/version handshake. Safe to call before the daemon is ready;
+    /// returns the server name, semver, and wire-protocol number.
+    Hello {
+        #[serde(default)]
+        client: Option<String>,
+        #[serde(default)]
+        client_version: Option<String>,
+    },
     Ping,
     /// Return the full parsed tree + file metadata.
     GetTree,

@@ -99,6 +99,7 @@ fn request_id(req: &Request) -> u64 {
         Request::SetDescription { .. } => 18,
         Request::PreviewPrompt { .. } => 19,
         Request::BindWorkspace { .. } => 20,
+        Request::Hello { .. } => 21,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,

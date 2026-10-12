@@ -35,3 +35,43 @@ pub fn publish(event: String) {
     let mut s = subs().lock().unwrap();
     s.retain(|_, tx| tx.send(event.clone()).is_ok());
 }
+
+/// Broadcast the right events after a successful mutating request, so external
+/// front-ends (the Obsidian plugin, extra TUIs) refresh without polling.
+///
+/// - `tree_changed`: anything that rewrites roadmap.md (marks, rename/add/
+///   delete, and `done` which flips the node to review/blocked).
+/// - `run_update`: run ledger/binding/detail changes (dispatch ack/terminal,
+///   comment, done, description/binding writes).
+pub fn emit_for(req: &crate::protocol::Request) {
+    use crate::protocol::Frame;
+    use crate::protocol::Request;
+    let run_changed = matches!(
+        req,
+        Request::Dispatch(_)
+            | Request::Comment(_)
+            | Request::Done(_)
+            | Request::SetDescription { .. }
+            | Request::BindCwd { .. }
+            | Request::BindWorkspace { .. }
+    );
+    let tree_changed = matches!(
+        req,
+        Request::SetMark { .. }
+            | Request::RenameTask { .. }
+            | Request::AddTask { .. }
+            | Request::DeleteTask { .. }
+            | Request::Done(_)
+    );
+    if run_changed {
+        publish(serde_json::to_string(&Frame::event("run_update")).unwrap());
+    }
+    if tree_changed {
+        publish(serde_json::to_string(&Frame::event("tree_changed")).unwrap());
+    }
+}
+
+/// Publish a run lifecycle event from the background dispatch thread.
+pub fn run_update() {
+    publish(serde_json::to_string(&crate::protocol::Frame::event("run_update")).unwrap());
+}

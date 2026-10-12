@@ -196,6 +196,9 @@ fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
         match result {
             Ok(Ok(v)) => {
                 let _ = send_frame(&mut *out, &Frame::ok(id, v));
+                drop(out);
+                // Notify other front-ends of a successful mutation.
+                crate::events::emit_for(&req);
             }
             Ok(Err(e)) => {
                 let _ = send_frame(&mut *out, &Frame::err(id, "failed", e.to_string()));
@@ -227,6 +230,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::SetDescription { .. } => 18,
         Request::PreviewPrompt { .. } => 19,
         Request::BindWorkspace { .. } => 20,
+        Request::Hello { .. } => 21,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -247,6 +251,17 @@ fn send_frame(out: &mut impl Write, frame: &Frame) -> RoadResult<()> {
 fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
     match req {
         Request::Ping => Ok(serde_json::json!({"ok":true})),
+
+        Request::Hello { client, client_version } => {
+            Ok(serde_json::json!({
+                "server": "roadboard",
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": crate::protocol::PROTOCOL_VERSION,
+                "socket": app.paths.socket().to_string_lossy(),
+                "client": client,
+                "client_version": client_version,
+            }))
+        }
 
         // Shutdown is intercepted in handle_connection before dispatch.
         Request::Shutdown => Err(crate::RoadError::Other("shutdown".into())),
@@ -643,9 +658,15 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     )
                 }));
                 match run {
-                    Err(p) => eprintln!("dispatch {} panicked: {p:?}", req.id),
-                    Ok(Err(e)) => eprintln!("dispatch {} failed: {e:?}", req.id),
-                    Ok(Ok(_)) => {}
+                    Err(p) => {
+                        eprintln!("dispatch {} panicked: {p:?}", req.id);
+                        crate::events::run_update();
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("dispatch {} failed: {e:?}", req.id);
+                        crate::events::run_update();
+                    }
+                    Ok(Ok(_)) => crate::events::run_update(),
                 }
             });
             Ok(serde_json::json!({"spawned": true, "id": d.id}))
