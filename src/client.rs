@@ -97,6 +97,7 @@ fn request_id(req: &Request) -> u64 {
         Request::RenameTask { .. } => 16,
         Request::DeleteTask { .. } => 17,
         Request::SetDescription { .. } => 18,
+        Request::PreviewPrompt { .. } => 19,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,

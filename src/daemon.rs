@@ -214,6 +214,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::RenameTask { .. } => 16,
         Request::DeleteTask { .. } => 17,
         Request::SetDescription { .. } => 18,
+        Request::PreviewPrompt { .. } => 19,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -517,6 +518,25 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 text.trim(),
             )?;
             Ok(serde_json::json!({"id": id, "description_set": true}))
+        }
+
+        Request::PreviewPrompt { id, note } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            if loaded.tree.find(id.as_str()).is_none() {
+                return Err(crate::RoadError::NotFound(format!("node {id}")));
+            }
+            // Nodes must exist in the registry before reads; reconcile cheaply.
+            app.store.lock().unwrap().reconcile_tree(&loaded.tree)?;
+            let note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let disp = crate::dispatch::Dispatcher {
+                cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
+                gateway: &app.gateway, store: &app.store,
+            };
+            let (prompt, system) = disp.preview_prompt(&loaded.tree, id, None, note)?;
+            Ok(serde_json::json!({"id": id, "prompt": prompt, "system": system}))
         }
 
         Request::DeleteTask { id, hard } => {

@@ -645,3 +645,26 @@ fn inlines_description_section_and_operator_note_without_file_path() {
     let i_close = text.find("(When the task goal is met").unwrap();
     assert!(i_note < i_close);
 }
+
+#[test]
+fn preview_builds_prompt_without_creating_a_run_or_touching_herdr() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    let detail_dir = env.roadmap.parent().unwrap().join("roadmap-details");
+    std::fs::create_dir_all(&detail_dir).unwrap();
+    std::fs::write(detail_dir.join("r1.md"), "## Description\npreview body\n").unwrap();
+
+    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let (prompt, _sys) = dispatcher(&env, &herdr)
+        .preview_prompt(&tree_of(&env), "r1", None, Some("scoped note"))
+        .unwrap();
+    assert!(prompt.contains("## Description\npreview body"));
+    assert!(prompt.contains("## Operator note\nscoped note"));
+    // No run persisted and no herdr invocation (the stub log is never created).
+    assert!(env.store.lock().unwrap().list_runs("r1").unwrap().is_empty());
+    assert!(!log.exists(), "herdr must not be called (stub log {log:?} absent)");
+}

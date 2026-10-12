@@ -95,6 +95,8 @@ enum View {
     Comments,
     /// Pre-dispatch confirmation / binding gate.
     Confirm,
+    /// Read-only preview of the exact prompt about to be sent.
+    Prompt,
     /// Key/concept help.
     Help,
 }
@@ -124,6 +126,8 @@ struct Ui {
     gate_input: Option<GateInput>,
     /// Pre-dispatch confirmation state.
     confirm: ConfirmView,
+    /// Exact-prompt preview reached from the gate.
+    preview: PreviewView,
 }
 
 /// One-line text entry reached from the dispatch confirmation gate.
@@ -170,6 +174,14 @@ struct DetailView {
     content: String,
 }
 
+/// Read-only rendering of the exact prompt a dispatch would send.
+#[derive(Default, Clone)]
+struct PreviewView {
+    id: String,
+    prompt: String,
+    system: String,
+}
+
 #[derive(Default, Clone, serde::Deserialize)]
 struct CommentView {
     author: String,
@@ -198,6 +210,7 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         id_prompt: None,
         gate_input: None,
         confirm: ConfirmView::default(),
+        preview: PreviewView::default(),
     };
     refresh(&mut client, &mut ui)?;
 
@@ -515,6 +528,7 @@ fn handle_key(
                     ui.gate_input = Some(GateInput::Note { buf, dispatch_on_submit: false });
                     ui.status = "operator note for this run only; Enter saves · Esc cancels".into();
                 }
+                KeyCode::Char('p') => load_preview(client, ui)?,
                 KeyCode::Enter if ui.confirm.needs_binding => {
                     bind_selected_workspace(client, ui)?;
                 }
@@ -535,6 +549,20 @@ fn handle_key(
             ui.view = View::Tree;
             return Ok(false);
         }
+        // Prompt preview: q/Esc/h returns to the gate; j/k scroll; r reloads.
+        if ui.view == View::Prompt {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+                    ui.view = View::Confirm;
+                }
+                KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
+                KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
+                KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => load_preview(client, ui)?,
+                _ => {}
+            }
+            return Ok(false);
+        }
+
         // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
         if ui.view != View::Tree {
             match key.code {
@@ -547,7 +575,7 @@ fn handle_key(
                 KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
                     View::Detail => load_detail(client, ui)?,
                     View::Comments => load_comments(client, ui)?,
-                    View::Confirm | View::Help | View::Tree => {}
+                    View::Confirm | View::Help | View::Tree | View::Prompt => {}
                 },
                 KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
                 _ => {}
@@ -924,6 +952,29 @@ fn do_dispatch(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     Ok(())
 }
 
+/// Fetch and show the exact prompt a dispatch would send (with the gate's
+/// staged note), without launching anything.
+fn load_preview(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let id = ui.confirm.id.clone();
+    let note = ui.confirm.note.trim();
+    match client.call(&Request::PreviewPrompt {
+        id: id.clone(),
+        note: (!note.is_empty()).then(|| note.to_string()),
+    }) {
+        Ok(v) => {
+            ui.preview = PreviewView {
+                id,
+                prompt: v["prompt"].as_str().unwrap_or("").to_string(),
+                system: v["system"].as_str().unwrap_or("").to_string(),
+            };
+            ui.scroll = 0;
+            ui.view = View::Prompt;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
 /// Submit the gate's one-line entry: a persistent description write, or a
 /// one-shot operator note (optionally dispatching immediately).
 fn submit_gate_input(
@@ -1010,6 +1061,22 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             }
             let tree_scroll = (ui.cursor as u16).saturating_sub(area.height.saturating_sub(4));
             (format!(" roadboard — {} ", ui.path), out, (tree_scroll, 0))
+        }
+        View::Prompt => {
+            let title = format!(" prompt preview {} — NOT sent yet (q back to gate) ", ui.preview.id);
+            let mut body: Vec<Line> = Vec::new();
+            body.push(Line::from(Span::styled(
+                "===== USER PROMPT (positional to `herdr agent prompt`) =====",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            body.extend(ui.preview.prompt.lines().map(Line::from));
+            body.push(Line::from(""));
+            body.push(Line::from(Span::styled(
+                "===== SYSTEM PROMPT (--append-system-prompt-file) =====",
+                Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            )));
+            body.extend(ui.preview.system.lines().map(Line::from));
+            (title, body, (ui.scroll, 0))
         }
         View::Detail => {
             let title = format!(" detail {} — {} ", ui.detail.id, ui.detail.path);
@@ -1130,7 +1197,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 }
             } else {
                 body.push(Line::from(Span::styled(
-                    "y/Enter to add a final note then dispatch · q cancel · a description · i note · b rebinds",
+                    "y/Enter to add a final note then dispatch · p preview exact prompt · q cancel · a description · i note · b rebinds",
                     Style::default().fg(Color::Green),
                 )));
                 if !c.workspaces.is_empty() {
@@ -1266,7 +1333,8 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             View::Tree => "state:Space > / ! v x - | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
-            View::Confirm => "y dispatch (adds a final note) · a description · i note · b bind · j/k · e edit · r reload · q cancel".to_string(),
+            View::Confirm => "y dispatch (adds a final note) · p preview prompt · a description · i note · b bind · j/k · e edit · r reload · q cancel".to_string(),
+            View::Prompt => "j/k scroll · r reload · q/h back to gate".to_string(),
             View::Help => "any key closes help".to_string(),
         }
     };

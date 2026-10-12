@@ -85,26 +85,7 @@ impl<'a> Dispatcher<'a> {
         let timeout_ms = (timeout_min as i64) * 60_000;
 
         let store = self.store.lock().unwrap();
-        // Only the detail note's `## Description` section reaches the agent;
-        // read it straight from disk (fence-aware extraction in details).
-        let detail_abs = crate::paths::detail_path(&self.cfg.path, id);
-        let description = crate::details::read_description(&detail_abs);
-        // Prior comments give a retry/later-stage run the accumulated context.
-        let comments: Vec<(String, String)> = store
-            .list_comments(id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| (c.author, c.body))
-            .collect();
-        let built = prompt::build(&prompt::PromptInputs {
-            tree,
-            id,
-            description: description.as_deref(),
-            operator_note,
-            stage,
-            comments: &comments,
-        })
-        .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
+        let built = self.build_prompt(tree, id, stage, operator_note, &store)?;
         drop(store);
 
         // Persist the run (with prompt snapshots) before launching anything.
@@ -275,6 +256,52 @@ impl<'a> Dispatcher<'a> {
             }
         }
         Ok(run_id)
+    }
+
+    /// Assemble the prompt that WOULD be sent, without creating a run or
+    /// touching herdr. Backs the gate's `p` preview and `roadboard preview`.
+    pub fn preview_prompt(
+        &self,
+        tree: &Tree,
+        id: &str,
+        stage: Option<&Stage>,
+        note: Option<&str>,
+    ) -> RoadResult<(String, Option<String>)> {
+        let store = self.store.lock().unwrap();
+        let built = self.build_prompt(tree, id, stage, note, &store)?;
+        Ok((built.prompt, built.system))
+    }
+
+    /// Shared prompt assembly: the detail's `## Description` (read from disk),
+    /// recent comments, an optional one-shot note, and stage context.
+    fn build_prompt(
+        &self,
+        tree: &Tree,
+        id: &str,
+        stage: Option<&Stage>,
+        operator_note: Option<&str>,
+        store: &Store,
+    ) -> RoadResult<prompt::BuiltPrompt> {
+        // Only the detail note's `## Description` section reaches the agent;
+        // read it straight from disk (fence-aware extraction in details).
+        let detail_abs = crate::paths::detail_path(&self.cfg.path, id);
+        let description = crate::details::read_description(&detail_abs);
+        // Prior comments give a retry/later-stage run the accumulated context.
+        let comments: Vec<(String, String)> = store
+            .list_comments(id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.author, c.body))
+            .collect();
+        prompt::build(&prompt::PromptInputs {
+            tree,
+            id,
+            description: description.as_deref(),
+            operator_note,
+            stage,
+            comments: &comments,
+        })
+        .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))
     }
 
     /// Apply the outcome reported via `roadboard done`. Gate the mark transition

@@ -60,6 +60,8 @@ pub enum Request {
     /// Write the detail note's `## Description` section (the only detail
     /// content inlined into a run prompt).
     SetDescription { id: String, text: String },
+    /// Assemble (but do not send/persist) the exact run prompt for preview.
+    PreviewPrompt { id: String, note: Option<String> },
     /// Soft (mark [-] cancelled, default) or hard (remove the subtree lines)
     /// delete of a node.
     DeleteTask { id: String, hard: bool },

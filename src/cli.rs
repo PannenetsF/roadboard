@@ -58,6 +58,12 @@ pub enum Cmd {
     },
     /// Write the detail note's `## Description` section (what gets sent to an agent).
     Desc { id: String, text: String },
+    /// Print the exact run prompt (user + system) that dispatch would send, without launching.
+    Preview {
+        id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Agent skill: post a comment.
     Comment {
         body: String,
@@ -214,6 +220,16 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
         Cmd::Desc { id, text } => with_daemon(&paths, |c| {
             let v = c.call(&Request::SetDescription { id, text })?;
             println!("{v}");
+            Ok(())
+        }),
+        Cmd::Preview { id, note } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::PreviewPrompt { id, note })?;
+            println!("===== USER PROMPT =====");
+            println!("{}", v["prompt"].as_str().unwrap_or(""));
+            if let Some(sys) = v["system"].as_str() {
+                println!("\n===== SYSTEM PROMPT =====");
+                println!("{sys}");
+            }
             Ok(())
         }),
         Cmd::Comment { body, node, run } => with_daemon(&paths, |c| {
