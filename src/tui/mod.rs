@@ -36,11 +36,70 @@ fn key_of(chain: &str, line: usize) -> String {
     format!("{chain}:{line}")
 }
 
-/// Project the tree into visible rows honoring the collapsed-set. A collapsed
-/// key hides that row's subtree (but the row/header itself stays visible).
-pub fn flatten(tree: &Tree, collapsed: &HashSet<String>) -> Vec<Row> {
+/// Completion filter applied while projecting the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Filter {
+    /// Every node.
+    #[default]
+    All,
+    /// Hide finished work (done/cancelled tasks, and groups that contain none
+    /// else).
+    Active,
+    /// Only finished work (done/cancelled), kept for review/cleanup.
+    Done,
+}
+
+impl Filter {
+    /// Cycle All → Active → Done → All.
+    fn next(self) -> Filter {
+        match self {
+            Filter::All => Filter::Active,
+            Filter::Active => Filter::Done,
+            Filter::Done => Filter::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Filter::All => "all",
+            Filter::Active => "active (hide done/cancelled)",
+            Filter::Done => "done/cancelled only",
+        }
+    }
+
+    /// Whether a task with this mark passes the filter.
+    fn accepts(self, mark: Option<&Mark>) -> bool {
+        let done = matches!(mark, Some(Mark::Done | Mark::Cancelled));
+        match self {
+            Filter::All => true,
+            Filter::Active => !done,
+            Filter::Done => done,
+        }
+    }
+}
+
+/// Whether a node subtree contains any task accepted by the filter. A group is
+/// shown iff it frames at least one visible task; a task is visible iff it
+/// itself matches (its children are re-evaluated on recursion).
+fn subtree_has_visible(n: &Node, filter: Filter) -> bool {
+    match n.kind {
+        NodeKind::Task => filter.accepts(n.mark.as_ref()),
+        NodeKind::Group => n.children.iter().any(|c| subtree_has_visible(c, filter)),
+    }
+}
+
+/// Project the tree into visible rows honoring the collapsed-set and the
+/// completion filter. A collapsed key hides that row's subtree (the row/header
+/// itself stays); the filter drops non-matching tasks and any group/chain that
+/// contains no matching task.
+pub fn flatten(tree: &Tree, collapsed: &HashSet<String>, filter: Filter) -> Vec<Row> {
     let mut rows = Vec::new();
     for chain in &tree.chains {
+        // A chain header survives only to frame a visible descendant.
+        let any_visible = chain.children.iter().any(|n| subtree_has_visible(n, filter));
+        if !any_visible {
+            continue;
+        }
         rows.push(Row {
             chain: chain.title.clone(),
             line: chain.line,
@@ -52,14 +111,29 @@ pub fn flatten(tree: &Tree, collapsed: &HashSet<String>) -> Vec<Row> {
             is_chain: true,
         });
         if !collapsed.contains(&key_of(&chain.title, chain.line)) {
-            push_nodes(&mut rows, &chain.title, &chain.children, 1, collapsed);
+            push_nodes(&mut rows, &chain.title, &chain.children, 1, collapsed, filter);
         }
     }
     rows
 }
 
-fn push_nodes(out: &mut Vec<Row>, chain: &str, nodes: &[Node], depth: usize, collapsed: &HashSet<String>) {
+fn push_nodes(
+    out: &mut Vec<Row>,
+    chain: &str,
+    nodes: &[Node],
+    depth: usize,
+    collapsed: &HashSet<String>,
+    filter: Filter,
+) {
     for n in nodes {
+        // Groups survive only to frame a visible descendant; tasks must match.
+        let keep = match n.kind {
+            NodeKind::Group => subtree_has_visible(n, filter),
+            NodeKind::Task => filter.accepts(n.mark.as_ref()),
+        };
+        if !keep {
+            continue;
+        }
         let row = Row {
             chain: chain.to_string(),
             line: n.line,
@@ -70,9 +144,9 @@ fn push_nodes(out: &mut Vec<Row>, chain: &str, nodes: &[Node], depth: usize, col
             text: n.text.clone(),
             is_chain: false,
         };
-        out.push(row.clone());
+        out.push(row);
         if !collapsed.contains(&key_of(chain, n.line)) {
-            push_nodes(out, chain, &n.children, depth + 1, collapsed);
+            push_nodes(out, chain, &n.children, depth + 1, collapsed, filter);
         }
     }
 }
@@ -105,6 +179,8 @@ struct Ui {
     rows: Vec<Row>,
     cursor: usize,
     collapsed: HashSet<String>,
+    /// Completion filter cycled with `f`.
+    filter: Filter,
     status: String,
     path: String,
     view: View,
@@ -197,6 +273,7 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         rows: Vec::new(),
         cursor: 0,
         collapsed: HashSet::new(),
+        filter: Filter::All,
         // The static keymap lives in the persistent legend row; this status row
         // is ONLY for one-shot feedback and is empty when idle.
         status: String::new(),
@@ -628,6 +705,12 @@ fn handle_key(
             KeyCode::Char('c') => show_comments(client, ui)?,
             KeyCode::Char('a') => start_add(ui, false),
             KeyCode::Char('A') => start_add(ui, true),
+            KeyCode::Char('f') => {
+                ui.filter = ui.filter.next();
+                ui.collapsed.clear();
+                refresh(client, ui)?;
+                ui.status = format!("filter (f): {}", ui.filter.label());
+            }
             KeyCode::Char('?') => {
                 ui.view = View::Help;
                 ui.scroll = 0;
@@ -752,7 +835,7 @@ fn target_for(row: &Row) -> NodeTarget {
 fn refresh(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     let snap: TreeSnapshot = serde_json::from_value(client.call(&Request::GetTree)?)?;
     ui.path = snap.path;
-    ui.rows = flatten(&snap.tree, &ui.collapsed);
+    ui.rows = flatten(&snap.tree, &ui.collapsed, ui.filter);
     ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor);
     Ok(())
 }
@@ -1081,7 +1164,11 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 out.push(Line::from(vec![span]).style(style));
             }
             let tree_scroll = (ui.cursor as u16).saturating_sub(area.height.saturating_sub(4));
-            (format!(" roadboard — {} ", ui.path), out, (tree_scroll, 0))
+            let filter_tag = match ui.filter {
+                Filter::All => String::new(),
+                other => format!("  [filter: f → {}]", other.label()),
+            };
+            (format!(" roadboard — {}{filter_tag} ", ui.path), out, (tree_scroll, 0))
         }
         View::Prompt => {
             let title = format!(" review prompt {} — y/Enter dispatches · q back ", ui.preview.id);
@@ -1269,6 +1356,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 ("TREE", "", false),
                 ("j / k  arrows", "move", false),
                 ("h / l", "fold / expand chain or group", false),
+                ("f", "filter: all → hide done/cancelled → only done/cancelled", false),
                 ("g / G", "first / last row", false),
                 ("r", "reload from file", false),
                 ("?", "this help", false),
@@ -1371,7 +1459,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         "y confirm hard delete · any other key cancels".to_string()
     } else {
         match ui.view {
-            View::Tree => "state:Space > / ! v x - | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
+            View::Tree => "state:Space > / ! v x - | f filter | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
             View::Confirm => "y review prompt · a description · i note · j/k choose · w pin space · b bind cwd · e edit · r reload · q cancel".to_string(),
@@ -1480,13 +1568,16 @@ mod tests {
     fn sample() -> Tree {
         Tree {
             title: Some("T".into()),
-            line_count: 6,
+            line_count: 8,
             chains: vec![Chain {
                 title: "C".into(),
                 line: 0,
                 children: vec![
                     group(1, "grp", vec![task(Some("r1"), 2, "child", Mark::Started, vec![])]),
                     task(Some("r2"), 3, "solo", Mark::Open, vec![]),
+                    task(Some("r3"), 4, "finished", Mark::Done, vec![]),
+                    // A group whose every task is done: hidden by Active.
+                    group(5, "done-only", vec![task(Some("r4"), 6, "z", Mark::Cancelled, vec![])]),
                 ],
             }],
         }
@@ -1494,7 +1585,7 @@ mod tests {
 
     #[test]
     fn flatten_includes_header_and_all_nodes() {
-        let rows = flatten(&sample(), &HashSet::new());
+        let rows = flatten(&sample(), &HashSet::new(), Filter::All);
         let texts: Vec<_> = rows.iter().map(|r| (&r.text[..], r.depth, r.is_chain)).collect();
         assert!(rows[0].is_chain);
         assert!(texts.contains(&("grp", 1, false)));
@@ -1503,10 +1594,47 @@ mod tests {
     }
 
     #[test]
+    fn active_filter_hides_finished_tasks_and_empty_groups() {
+        let rows = flatten(&sample(), &HashSet::new(), Filter::Active);
+        let texts: Vec<_> = rows.iter().map(|r| r.text.clone()).collect();
+        // Visible: header + grp + child + solo.
+        assert!(texts.contains(&"grp".to_string()));
+        assert!(texts.contains(&"child".to_string()));
+        assert!(texts.contains(&"solo".to_string()));
+        // Hidden: finished/cancelled tasks and the done-only group.
+        assert!(!texts.contains(&"finished".to_string()));
+        assert!(!texts.contains(&"done-only".to_string()));
+        assert!(!texts.contains(&"z".to_string()));
+    }
+
+    #[test]
+    fn done_filter_shows_only_finished_and_their_frames() {
+        let rows = flatten(&sample(), &HashSet::new(), Filter::Done);
+        let texts: Vec<_> = rows.iter().map(|r| r.text.clone()).collect();
+        assert!(texts.contains(&"finished".to_string()));
+        // The done-only group frames the cancelled child; both show.
+        assert!(texts.contains(&"done-only".to_string()));
+        assert!(texts.contains(&"z".to_string()));
+        // Active work and a group with no finished descendants are hidden.
+        assert!(!texts.contains(&"solo".to_string()));
+        assert!(!texts.contains(&"grp".to_string()));
+        assert!(!texts.contains(&"child".to_string()));
+        // Chain header is always present.
+        assert!(rows[0].is_chain);
+    }
+
+    #[test]
+    fn filter_cycles_all_active_done() {
+        assert_eq!(Filter::All.next(), Filter::Active);
+        assert_eq!(Filter::Active.next(), Filter::Done);
+        assert_eq!(Filter::Done.next(), Filter::All);
+    }
+
+    #[test]
     fn collapsing_group_hides_its_subtree() {
         let mut collapsed = HashSet::new();
         collapsed.insert("C:1".to_string()); // the group
-        let rows = flatten(&sample(), &collapsed);
+        let rows = flatten(&sample(), &collapsed, Filter::All);
         assert!(rows.iter().any(|r| r.text == "grp")); // header stays
         assert!(!rows.iter().any(|r| r.text == "child")); // child hidden
         assert!(rows.iter().any(|r| r.text == "solo"));
@@ -1516,7 +1644,7 @@ mod tests {
     fn collapsing_chain_hides_everything_under_it() {
         let mut collapsed = HashSet::new();
         collapsed.insert("C:0".to_string());
-        let rows = flatten(&sample(), &collapsed);
+        let rows = flatten(&sample(), &collapsed, Filter::All);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_chain);
     }
@@ -1530,14 +1658,14 @@ mod tests {
 
     #[test]
     fn empty_tree_renders_zero_rows_and_cursor_zero() {
-        let rows = flatten(&Tree::default(), &HashSet::new());
+        let rows = flatten(&Tree::default(), &HashSet::new(), Filter::All);
         assert!(rows.is_empty());
         assert_eq!(clamp_cursor(rows.len(), 0), 0);
     }
 
     #[test]
     fn following_child_detected_by_depth() {
-        let rows = flatten(&sample(), &HashSet::new());
+        let rows = flatten(&sample(), &HashSet::new(), Filter::All);
         let grp = rows.iter().position(|r| r.text == "grp").unwrap();
         assert!(has_following_child(&rows, grp));
         let child = rows.iter().position(|r| r.text == "child").unwrap();
