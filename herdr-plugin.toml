@@ -25,4 +25,6 @@ command = ["target/release/roadboard", "pane"]
 id = "open"
 title = "roadboard: open roadmap tree"
 contexts = ["global", "workspace"]
-command = ["target/release/roadboard", "action", "open"]
+# Opens (or, if focused, closes) the registered popup `board` pane via herdr,
+# so the TUI gets a real TTY. Running the binary here would be headless.
+command = ["bash", "herdr/pane.sh", "open", "popup"]
