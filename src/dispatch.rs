@@ -160,10 +160,10 @@ impl<'a> Dispatcher<'a> {
                 // Alive pane but a bare shell → fall through to start below.
                 Some((pid, false, _)) => (pid, None),
                 None => {
-                    let anchor = panes
-                        .first()
-                        .map(|p| p.pane_id.clone())
-                        .ok_or_else(|| RoadError::Herdr("workspace has no anchor pane".into()))?;
+                    // No live pane for this node: give the agent its OWN tab in
+                    // the workspace (background) so dispatch never splits the
+                    // caller's working layout. The tab label is the node label;
+                    // repeat runs reuse the pane while that tab stays alive.
                     let mut envs = HashMap::new();
                     envs.insert("ROADBOARD_NODE_ID".into(), id.to_string());
                     envs.insert("ROADBOARD_RUN_ID".into(), run_id.to_string());
@@ -181,8 +181,7 @@ impl<'a> Dispatcher<'a> {
                         };
                         envs.insert("PATH".into(), path);
                     }
-                    let newpane = self.herdr.split(&anchor, "right", Some(&cwd), &envs, false)?;
-                    let _ = self.herdr.rename_pane(&newpane, &label);
+                    let newpane = self.herdr.create_tab(&ws, Some(&cwd), &envs, &label, false)?;
                     (newpane, None)
                 }
             };

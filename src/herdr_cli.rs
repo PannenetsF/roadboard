@@ -135,6 +135,40 @@ impl HerdrCli {
         Ok(id.to_string())
     }
 
+    /// Create a fresh, INDEPENDENT tab in `workspace` and return its root pane
+    /// id. Used for dispatch so an agent never splits the caller's working tab.
+    pub fn create_tab(
+        &self,
+        workspace: &str,
+        cwd: Option<&Path>,
+        envs: &HashMap<String, String>,
+        label: &str,
+        focus: bool,
+    ) -> RoadResult<String> {
+        let mut args: Vec<String> = vec![
+            "tab".into(), "create".into(),
+            "--workspace".into(), workspace.into(),
+            "--label".into(), label.into(),
+        ];
+        if let Some(dir) = cwd {
+            args.push("--cwd".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        for (k, v) in envs {
+            args.push("--env".into());
+            args.push(format!("{k}={v}"));
+        }
+        args.push(if focus { "--focus".into() } else { "--no-focus".into() });
+
+        let r = self.call(&args.iter().map(String::as_str).collect::<Vec<_>>(), CALL_TIMEOUT)?;
+        let id = r["root_pane"]["pane_id"]
+            .as_str()
+            .or_else(|| r["pane"]["pane_id"].as_str())
+            .or_else(|| r["pane_id"].as_str())
+            .ok_or_else(|| RoadError::Herdr("tab create reply had no pane_id".into()))?;
+        Ok(id.to_string())
+    }
+
     pub fn rename_pane(&self, pane: &str, label: &str) -> RoadResult<()> {
         self.call(&["pane", "rename", pane, label], CALL_TIMEOUT)?;
         Ok(())

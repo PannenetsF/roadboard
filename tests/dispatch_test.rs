@@ -112,6 +112,13 @@ case "$cmd" in
         ;;
     esac
     ;;
+  tab)
+    case "$sub" in
+      create)
+        printf '%s\n' '{"id":3,"result":{"root_pane":{"pane_id":"p2"},"type":"tab_created"}}'
+        ;;
+    esac
+    ;;
   agent)
     case "$sub" in
       start)
@@ -331,9 +338,9 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert!(run_id > 0);
 
     let inv = read_invocations(&log);
-    // cwd-match pane list (global), workspace list, scoped pane list, split,
-    // rename, agent start, prompt.
-    assert_eq!(inv.len(), 7, "unexpected argv: {inv:?}");
+    // cwd-match pane list (global), workspace list, scoped pane list, tab
+    // create (independent tab), agent start, prompt.
+    assert_eq!(inv.len(), 6, "unexpected argv: {inv:?}");
 
     // 1. global pane list to match a workspace by the resolved cwd.
     assert_eq!(inv[0], vec!["pane", "list"]);
@@ -344,27 +351,27 @@ fn happy_path_dispatches_with_stub_herdr() {
     // 3. pane list scoped to the resolved workspace.
     assert_eq!(inv[2], vec!["pane", "list", "--workspace", "ws1"]);
 
-    // 4. split: cwd + ROADBOARD_* env + no-focus. (env pair order is from a
-    //    HashMap, so assert membership, not position.)
-    let split = &inv[3];
-    assert_eq!(split[0], "pane");
-    assert_eq!(split[1], "split");
-    assert_eq!(split[2], "p1");
-    assert!(split.contains(&"--direction".to_string()));
-    assert!(split.contains(&"right".to_string()));
-    let cwd_idx = split.iter().position(|a| a == "--cwd").unwrap();
-    assert_eq!(split[cwd_idx + 1], env.cfg.dispatch.cwd.to_string_lossy());
-    let envs: Vec<&str> = split.iter().filter(|a| a.starts_with("ROADBOARD_")).map(String::as_str).collect();
+    // 4. an INDEPENDENT tab: workspace + label + cwd + ROADBOARD_* env, created
+    //    in the background. (env pair order is from a HashMap → membership only.)
+    let tab = &inv[3];
+    assert_eq!(tab[0], "tab");
+    assert_eq!(tab[1], "create");
+    assert_eq!(tab[2], "--workspace");
+    assert_eq!(tab[3], "ws1");
+    assert!(tab.windows(2).any(|w| w == ["--label", "road-1"]), "{tab:?}");
+    let cwd_idx = tab.iter().position(|a| a == "--cwd").unwrap();
+    assert_eq!(tab[cwd_idx + 1], env.cfg.dispatch.cwd.to_string_lossy());
+    let envs: Vec<&str> = tab.iter().filter(|a| a.starts_with("ROADBOARD_")).map(String::as_str).collect();
     assert!(envs.contains(&"ROADBOARD_NODE_ID=r1"), "{envs:?}");
     assert!(envs.iter().any(|e| e.starts_with("ROADBOARD_RUN_ID=")), "{envs:?}");
     assert!(envs.iter().any(|e| e.starts_with("ROADBOARD_SOCKET=")), "{envs:?}");
-    assert_eq!(split.last().map(String::as_str), Some("--no-focus"));
+    assert_eq!(tab.last().map(String::as_str), Some("--no-focus"));
+    // The caller's working tab is never split or renamed.
+    assert!(!inv.iter().any(|a| a.first().map(String::as_str) == Some("pane") && a.get(1).map(String::as_str) == Some("split")));
+    assert!(!inv.iter().any(|a| a.first().map(String::as_str) == Some("pane") && a.get(1).map(String::as_str) == Some("rename")));
 
-    // 5. rename the fresh pane to the stable label.
-    assert_eq!(inv[4], vec!["pane", "rename", "p2", "road-1"]);
-
-    // 6. agent start with the system-prompt snapshot file.
-    let start = &inv[5];
+    // 5. agent start with the system-prompt snapshot file.
+    let start = &inv[4];
     assert_eq!(start[0], "agent");
     assert_eq!(start[1], "start");
     assert_eq!(start[2], "road-1");
@@ -377,8 +384,8 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert!(sys_text.starts_with("STAGE SYSTEM PROMPT"));
     assert!(sys_text.contains("## roadboard protocol"), "system snapshot carries the protocol trailer");
 
-    // 7. agent prompt with the fully assembled text.
-    let prompt_call = &inv[6];
+    // 6. agent prompt with the fully assembled text.
+    let prompt_call = &inv[5];
     assert_eq!(prompt_call[0], "agent");
     assert_eq!(prompt_call[1], "prompt");
     assert_eq!(prompt_call[2], "p2");
@@ -518,9 +525,10 @@ fn does_not_reuse_other_nodes_pane_by_title() {
     dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
 
     let inv = read_invocations(&log);
-    // Must split (the only pane p9 is not recorded for r1), then rename p2.
-    assert!(inv.iter().any(|a| a[0..2] == ["pane", "split"]), "expected a split: {inv:?}");
-    assert!(inv.iter().any(|a| a[0..2] == ["pane", "rename"]), "expected a rename: {inv:?}");
+    // No stored pane for r1 → it gets its own tab (p9/road-10 is never adopted
+    // by title); a pane split of the caller's tab must not happen.
+    assert!(inv.iter().any(|a| a[0..2] == ["tab", "create"]), "expected a tab create: {inv:?}");
+    assert!(!inv.iter().any(|a| a[0..2] == ["pane", "split"]), "must not split the working tab: {inv:?}");
 }
 
 #[test]
