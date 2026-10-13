@@ -121,117 +121,14 @@
     const file = app.vault.getAbstractFileByPath(O.path);
     if (!file) return fail("not_found", O.path);
 
-    // Preferred path: a source-mode CodeMirror editor that has this file open.
-    const same = l => l.view && l.view.file && l.view.file.path === O.path;
-    let view = null;
-    const leaves = app.workspace.getLeavesOfType("markdown").filter(same);
-    const src = leaves.find(l => l.view.getMode && l.view.getMode() === "source" && l.view.editor);
-    if (src) view = src.view;
-    // activeEditor also exposes a CM while the leaf is in PREVIEW mode; only
-    // accept it when that editor is actually in source (editable) mode.
-    const ae = app.workspace.activeEditor;
-    if (!view
-        && ae && ae.file && ae.file.path === O.path && ae.editor
-        && ae.getMode && ae.getMode() === "source") {
-        view = ae;
-    }
-
-    if (view && view.editor) {
-      // Try the visible CodeMirror editor first. On a CAS miss, when the editor
-      // has NO unsaved edits (its text equals the saved vault content) it is
-      // simply lagging an external on-disk change — route to vault.process so
-      // the write lands against the file's authoritative content. Only when the
-      // editor holds unsaved user edits do we stop and ask the user to resolve.
-      const tryEditor = async () => {
-      const ed = view.editor;
-      const before = Array.from({ length: ed.lineCount }, (_, i) => ed.getLine(i));
-      // Build a delta: map of line index -> new full line, plus anchor inserts.
-      const inserts = []; // {fromLine, text}
-      const removes = []; // {from,to} whole-line deletions
-      const replace = new Map();
-      const probe = before.slice();
-      // Validate against the editor contents; a stale editor throws here.
-      applyEdits(probe);
-      // Translate ops into editor edits against the ORIGINAL line indices.
-      for (const op of (O.edits || [])) {
-        if (op.kind === "set_mark") {
-          const found = findBullet(before, op.anchor);
-          if (!found) throw { name: "stale", message: "bullet for " + op.anchor };
-          const mm = before[found.b].match(BULLET);
-          replace.set(found.b, mm[1] + op.mark + mm[3]);
-        } else if (op.kind === "attach_id") {
-          const ln = op.line;
-          if (!before[ln] || !BULLET.test(before[ln]))
-            throw { name: "stale", message: "attach_id target moved" };
-          if (INLINE_OF(op.id).test(before[ln]))
-            throw { name: "stale", message: "id already attached" };
-          replace.set(ln, before[ln].replace(/\s+$/, "") + "  [[" + op.id + "]]");
-        } else if (op.kind === "insert_line") {
-          // Insert a new line BEFORE original line op.line (0-based).
-          inserts.push({ fromLine: op.line, text: (op.indent || "") + op.text + "\n" });
-        } else if (op.kind === "replace_text") {
-          const rf = findBullet(before, op.anchor);
-          if (!rf) throw { name: "stale", message: "replace_text bullet for " + op.anchor };
-          const idm = rf.m[3].match(/^(.*?)\s*(\[\[r\d+(?:\|[^\]]*)?\]\])\s*$/s);
-          const tail = idm ? idm[2] : "";
-          replace.set(rf.b, rf.m[1] + rf.m[2] + "] " + op.text + (tail ? "  " + tail : ""));
-        } else if (op.kind === "remove_lines") {
-          for (const ln of [...new Set(op.lines || [])]) {
-            const toLine = (ln + 1 < before.length) ? ln + 1 : ln;
-            const toCh = (ln + 1 < before.length) ? 0 : (before[ln] ? before[ln].length : 0);
-            removes.push({ from: { line: ln, ch: 0 }, to: { line: toLine, ch: toCh } });
-          }
-        } else if (op.kind === "add_anchor") {
-          const m = before[op.line].match(/^(\s*)(- \[.\] .*?)\s*$/);
-          // Legacy standalone anchor: insert after original line op.line.
-          inserts.push({ fromLine: op.line + 1, text: m[1] + "^" + op.anchor + "\n" });
-        }
-      }
-      // CodeMirror applies changes by document position; replacements and
-      // inserts on distinct positions coexist. Insertion text already carries
-      // its trailing newline and anchors at the start of the target line.
-      ed.transaction({
-        changes: [
-          ...[...replace.entries()].map(([ln, text]) => ({
-            from: { line: ln, ch: 0 }, to: { line: ln, ch: before[ln].length }, text,
-          })),
-          ...inserts.map(it => ({
-            from: { line: it.fromLine, ch: 0 },
-            to: { line: it.fromLine, ch: 0 },
-            text: it.text,
-          })),
-          ...removes,
-        ],
-      });
-      return true;
-      };
-
-      let editorApplied = false;
-      try {
-        editorApplied = await tryEditor();
-      } catch (edErr) {
-        const isStale = edErr && (edErr.name === "stale" || /moved/.test(String(edErr.message || "")));
-        const saved = await app.vault.read(file);
-        const editorClean = (view.editor.getValue() === saved);
-        if (isStale && editorClean) {
-          // Editor just lags the saved/external content: fall through to a
-          // file-content RMW below.
-          editorApplied = false;
-        } else if (isStale) {
-          throw {
-            name: "editor_out_of_sync",
-            message: "roadmap.md is open in Obsidian with unsaved edits that do not match the file on disk. Save or revert that tab first, then press r in roadboard and retry.",
-          };
-        } else {
-          throw edErr;
-        }
-      }
-      if (editorApplied) {
-        return { ok: true, via: "editor" };
-      }
-    }
-
-    // Fallback path: atomic read-modify-write through the vault's own queue.
+    // Single write path: an atomic read-modify-write through the vault's own
+    // queue, against the file's authoritative (saved) content. We deliberately
+    // never drive an open CodeMirror editor directly: a background/non-focused
+    // tab can lag the file on disk and its line indices are unsafe, while
+    // vault.process serializes through Obsidian and re-runs our CAS on current
+    // content. Obsidian reloads any open tab after the write. Tradeoff (accepted):
+    // an editor with genuinely unsaved keystrokes relies on Obsidian's own
+    // conflict handling rather than being merged by us.
     await app.vault.process(file, text => {
       const nl = text.includes("\r\n") ? "\r\n" : "\n";
       const lines = text.split(/\r?\n/);
