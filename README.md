@@ -168,22 +168,6 @@ back to the focused workspace only when nothing matches.
   reports with `roadboard comment "…"` and
   `roadboard done --outcome ok|fail --summary "…"`.
 
-## Obsidian plugin
-
-An official-standard community plugin lives in [`obsidian/`](obsidian/): a
-live, read-only 7-state board rendered inside Obsidian (ribbon icon or
-**Roadboard: Open roadmap board**). It is a thin client over the same daemon
-socket and never writes the roadmap itself. Desktop only.
-
-```sh
-cd obsidian
-npm install && npm run build
-bash install.sh            # symlink into <vault>/.obsidian/plugins/roadboard/
-```
-
-See [`obsidian/README.md`](obsidian/README.md) for details (settings, dev
-watch, BRAT/store release).
-
 ## Development
 
 - See [docs/INTEGRATION.md](docs/INTEGRATION.md): frozen interfaces, build
