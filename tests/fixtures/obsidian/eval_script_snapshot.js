@@ -137,6 +137,12 @@
     }
 
     if (view && view.editor) {
+      // Try the visible CodeMirror editor first. On a CAS miss, when the editor
+      // has NO unsaved edits (its text equals the saved vault content) it is
+      // simply lagging an external on-disk change — route to vault.process so
+      // the write lands against the file's authoritative content. Only when the
+      // editor holds unsaved user edits do we stop and ask the user to resolve.
+      const tryEditor = async () => {
       const ed = view.editor;
       const before = Array.from({ length: ed.lineCount }, (_, i) => ed.getLine(i));
       // Build a delta: map of line index -> new full line, plus anchor inserts.
@@ -144,7 +150,7 @@
       const removes = []; // {from,to} whole-line deletions
       const replace = new Map();
       const probe = before.slice();
-      // Run the pure transform on a copy purely to validate CAS (throws → caught).
+      // Validate against the editor contents; a stale editor throws here.
       applyEdits(probe);
       // Translate ops into editor edits against the ORIGINAL line indices.
       for (const op of (O.edits || [])) {
@@ -197,7 +203,32 @@
           ...removes,
         ],
       });
-      return { ok: true, via: "editor" };
+      return true;
+      };
+
+      let editorApplied = false;
+      try {
+        editorApplied = await tryEditor();
+      } catch (edErr) {
+        const isStale = edErr && (edErr.name === "stale" || /moved/.test(String(edErr.message || "")));
+        const saved = await app.vault.read(file);
+        const editorClean = (view.editor.getValue() === saved);
+        if (isStale && editorClean) {
+          // Editor just lags the saved/external content: fall through to a
+          // file-content RMW below.
+          editorApplied = false;
+        } else if (isStale) {
+          throw {
+            name: "editor_out_of_sync",
+            message: "roadmap.md is open in Obsidian with unsaved edits that do not match the file on disk. Save or revert that tab first, then press r in roadboard and retry.",
+          };
+        } else {
+          throw edErr;
+        }
+      }
+      if (editorApplied) {
+        return { ok: true, via: "editor" };
+      }
     }
 
     // Fallback path: atomic read-modify-write through the vault's own queue.
