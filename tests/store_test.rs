@@ -647,3 +647,56 @@ fn max_node_num_reflects_r_numbers_and_is_monotonic() {
         assert_eq!(store.max_node_num().expect("max after {id}"), expect);
     }
 }
+
+#[test]
+fn finish_run_if_open_never_overwrites_an_ended_run() {
+    let (store, _dir, _path) = open_store();
+    store
+        .upsert_node("r1", "task", "C", None, 0, 1, "", ' ', "n")
+        .expect("seed node");
+    let rid = store
+        .create_run(
+            "r1", "run", "claude", "/tmp", "[]", "prompt", None, None, None, None, None, None, None,
+        )
+        .expect("open run");
+    assert!(store.run_is_open(rid).expect("open"));
+
+    // A drain/late-rescue closes the run first as done/ok.
+    store
+        .finish_run(rid, "done", Some("ok"), Some("shipped"))
+        .expect("finish done");
+    assert!(!store.run_is_open(rid).expect("closed"));
+
+    // The settle-loop deadline then must NOT overwrite it with lost/timeout.
+    let acted = store
+        .finish_run_if_open(rid, "lost", Some("timeout"), Some("wait timeout"))
+        .expect("conditional finish");
+    assert!(!acted, "must not re-close an already-ended run");
+
+    let row = store.get_run(rid).expect("query").expect("row");
+    assert_eq!(
+        row.status, "done",
+        "done/ok must not be overwritten by lost"
+    );
+}
+
+#[test]
+fn finish_run_if_open_closes_a_still_open_run() {
+    let (store, _dir, _path) = open_store();
+    store
+        .upsert_node("r2", "task", "C", None, 0, 1, "", ' ', "n")
+        .expect("seed node");
+    let rid = store
+        .create_run(
+            "r2", "run", "claude", "/tmp", "[]", "prompt", None, None, None, None, None, None, None,
+        )
+        .expect("open run");
+    assert!(
+        store
+            .finish_run_if_open(rid, "lost", Some("timeout"), None)
+            .expect("conditional finish"),
+        "first call must close the open run"
+    );
+    assert!(!store.run_is_open(rid).expect("now closed"));
+    assert_eq!(store.get_run(rid).unwrap().unwrap().status, "lost");
+}

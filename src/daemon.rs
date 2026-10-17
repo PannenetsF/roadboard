@@ -754,35 +754,35 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
 
         Request::RemoteProvision { machine } => {
             let m = app.catalog.resolve(machine.trim())?;
-            let rb =
-                match app
-                    .store
-                    .lock()
-                    .unwrap()
-                    .get_machine(&m.label)
-                    .ok()
-                    .flatten()
-                {
-                    Some(c) if c.remote_base.is_some() => crate::remote::RemoteBase {
-                        home: c.remote_home.unwrap_or_default(),
-                        base: c.remote_base.unwrap_or_default(),
-                        login_path: c.login_path.unwrap_or_default(),
-                    },
-                    _ => {
-                        let rb = app.ssh.discover(&m)?;
-                        let _ = app.store.lock().unwrap().cache_machine(
-                            &crate::store::MachineCacheRow {
-                                label: m.label.clone(),
-                                profile_id: Some(m.id.clone()),
-                                target: Some(m.target.clone()),
-                                remote_home: Some(rb.home.clone()),
-                                remote_base: Some(rb.base.clone()),
-                                login_path: Some(rb.login_path.clone()),
-                            },
-                        );
-                        rb
-                    }
-                };
+            // Read any cached base in ONE critical section and DROP the guard
+            // before the slow ssh discovery. Holding the store guard across a
+            // network call — or taking a second lock while the scrutinee's
+            // temporary guard is still alive (temporary lifetime in a `match`
+            // scrutinee extends to the end of the match → non-reentrant
+            // self-deadlock) — wedges the whole daemon.
+            let cached = app.store.lock().unwrap().get_machine(&m.label)?;
+            let rb = match cached {
+                Some(c) if c.remote_base.is_some() => crate::remote::RemoteBase {
+                    home: c.remote_home.unwrap_or_default(),
+                    base: c.remote_base.unwrap_or_default(),
+                    login_path: c.login_path.unwrap_or_default(),
+                },
+                _ => {
+                    let rb = app.ssh.discover(&m)?;
+                    app.store
+                        .lock()
+                        .unwrap()
+                        .cache_machine(&crate::store::MachineCacheRow {
+                            label: m.label.clone(),
+                            profile_id: Some(m.id.clone()),
+                            target: Some(m.target.clone()),
+                            remote_home: Some(rb.home.clone()),
+                            remote_base: Some(rb.base.clone()),
+                            login_path: Some(rb.login_path.clone()),
+                        })?;
+                    rb
+                }
+            };
             app.ssh.provision(&m, &rb)?;
             Ok(
                 serde_json::json!({"machine": m.label, "base": rb.base, "shim": crate::remote_shim::shim_id()}),

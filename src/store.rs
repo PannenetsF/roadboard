@@ -377,6 +377,36 @@ impl Store {
         Ok(())
     }
 
+    /// True while the run is still open (`ended_at IS NULL`). Lets a concurrent
+    /// path (e.g. the remote drain supervisor closing a run on a late done)
+    /// make the dispatch settle loop stop acting on a run it no longer owns.
+    pub fn run_is_open(&self, run_id: i64) -> RoadResult<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE id=?1 AND ended_at IS NULL",
+            params![run_id],
+            |r| r.get(0),
+        )?;
+        Ok(n != 0)
+    }
+
+    /// Finish the run ONLY if it is still open. Returns false when another path
+    /// already closed it (a drained done/late-rescue), so a settle-loop deadline
+    /// can never overwrite a `done/ok` row with `lost/timeout`.
+    pub fn finish_run_if_open(
+        &self,
+        run_id: i64,
+        status: &str,
+        outcome: Option<&str>,
+        summary: Option<&str>,
+    ) -> RoadResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE runs SET status=?1,outcome=?2,result_summary=?3,ended_at=datetime('now') \
+             WHERE id=?4 AND ended_at IS NULL",
+            params![status, outcome, summary, run_id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn open_run(&self, node_id: &str) -> RoadResult<Option<RunRow>> {
         self.conn
             .query_row(

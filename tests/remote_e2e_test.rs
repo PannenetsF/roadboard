@@ -669,3 +669,60 @@ fn undeliverable_frame_is_retried_then_quarantined_not_lost_silently() {
         .unwrap();
     assert!(open.is_none(), "run must remain open after quarantine");
 }
+
+/// Regression for a non-reentrant self-deadlock in the RemoteProvision handler:
+/// the `match app.store.lock()…get_machine()` scrutinee's temporary guard lived
+/// until the END of the match, so the cache-miss arm's second `store.lock()`
+/// (inside discover+cache_machine) deadlocked the handler thread WHILE it would
+/// have wedged the store for the drain supervisor too. The client then hit its
+/// 30s read timeout and every later request returned EAGAIN. A FRESH machine
+/// (no cached base) must provision promptly, twice, and the daemon must stay
+/// responsive afterwards.
+#[test]
+fn fresh_machine_provision_does_not_deadlock_and_daemon_stays_live() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let mut client = connect(&s.socket);
+
+    // First call: cache miss → ssh discover + cache_machine + provision.
+    let start = std::time::Instant::now();
+    let v = client
+        .call(&Request::RemoteProvision {
+            machine: "fakebox".into(),
+        })
+        .expect("first RemoteProvision must succeed (was a self-deadlock)");
+    assert!(
+        start.elapsed().as_secs() < 10,
+        "provision hung: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(v["machine"], "fakebox");
+    assert!(
+        v["shim"].as_str().unwrap_or("").starts_with("v2-"),
+        "expected shim id, got {v}"
+    );
+
+    // Second call: cached base branch; must also be prompt.
+    let start = std::time::Instant::now();
+    client
+        .call(&Request::RemoteProvision {
+            machine: "fakebox".into(),
+        })
+        .expect("cached RemoteProvision must succeed");
+    assert!(start.elapsed().as_secs() < 10, "cached provision hung");
+
+    // The shim really landed on the (fake) remote host and answers __version.
+    let shim = remote_base(&s).join("bin").join("roadboard");
+    assert!(shim.exists(), "shim not installed at {}", shim.display());
+
+    // Daemon must still serve other requests (the deadlock froze the store).
+    let start = std::time::Instant::now();
+    client
+        .call(&Request::GetTree)
+        .expect("daemon must stay responsive");
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "GetTree blocked after provision"
+    );
+}

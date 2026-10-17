@@ -331,7 +331,14 @@ tmp="$shim_dir/.roadboard.$$"
 cat > "$tmp"
 chmod 755 "$tmp"
 mv "$tmp" "$shim_path"
-ln -sfn "../shim/$id/roadboard" "$base/bin/roadboard"
+# Point the stable bin symlink at this version ATOMICALLY. `ln -sfn` races on
+# concurrent first-dispatch provisioning (it unlinks+links, and when the target
+# is a symlink-to-directory BSD errors "File exists"); build a fresh temp link
+# in the same dir and atomically rename it over any prior link (rename(2)
+# replaces a symlink regardless of what it points at).
+linktmp="$base/bin/.roadboard-link.$$"
+ln -s "../shim/$id/roadboard" "$linktmp"
+mv -f "$linktmp" "$base/bin/roadboard"
 "#;
         self.sh(
             m,
@@ -632,7 +639,10 @@ fn decode_frame(line: &str) -> Option<RemoteFrame> {
         String::from_utf8(bytes).ok()
     };
     let (verb, body, outcome, summary) = match v["verb"].as_str()? {
-        "comment" => (FrameVerb::Comment, b64dec("body_b64"), None, None),
+        // A comment MUST carry a decodable body_b64: the shim always emits one.
+        // Missing/garbage base64 on an otherwise-authenticated frame is a
+        // malformed frame, not an excuse to post a 0-length agent comment.
+        "comment" => (FrameVerb::Comment, Some(b64dec("body_b64")?), None, None),
         "done" => (
             FrameVerb::Done,
             None,
@@ -676,6 +686,11 @@ impl SshBridge {
     pub fn sh_pub(&self, m: &MachineRec, script: &str, positional: &[&str]) -> RoadResult<String> {
         self.sh(m, script, positional, None)
     }
+}
+
+#[doc(hidden)]
+pub fn decode_frame_pub(line: &str) -> Option<RemoteFrame> {
+    decode_frame(line)
 }
 
 #[doc(hidden)]

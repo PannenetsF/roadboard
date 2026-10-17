@@ -743,6 +743,19 @@ impl<'a> Dispatcher<'a> {
         loop {
             std::thread::sleep(interval);
             interval = remote_poll_interval(10_000);
+            // The drain supervisor runs in another thread and can close this run at
+            // any time (a spooled done, incl. the 24h late-done rescue). Once the
+            // run is ended it is no longer this loop's to mark/comment: bail
+            // before any state-blind deadline action (GRAFT G8 race).
+            if !self
+                .store
+                .lock()
+                .unwrap()
+                .run_is_open(run_id)
+                .unwrap_or(true)
+            {
+                return Ok(run_id);
+            }
             match hc
                 .panes(None)
                 .map(|ps| ps.into_iter().find(|p| p.pane_id == pane_id))
@@ -776,23 +789,30 @@ impl<'a> Dispatcher<'a> {
                             )?;
                             return Ok(run_id);
                         }
-                        self.store.lock().unwrap().finish_run(
+                        // Only re-mark lost if no concurrent drain already closed
+                        // the run; never overwrite a `done/ok` row.
+                        if self.store.lock().unwrap().finish_run_if_open(
                             run_id,
                             "lost",
                             Some("timeout"),
                             Some("wait timeout; agent left running"),
-                        )?;
+                        )? {
+                            return Ok(run_id);
+                        }
+                        // Closed concurrently by the supervisor: stop touching it.
                         return Ok(run_id);
                     }
                 }
             }
             if started.elapsed() >= deadline {
-                self.store.lock().unwrap().finish_run(
+                if self.store.lock().unwrap().finish_run_if_open(
                     run_id,
                     "lost",
                     Some("timeout"),
                     Some("wait timeout; agent left running"),
-                )?;
+                )? {
+                    return Ok(run_id);
+                }
                 return Ok(run_id);
             }
         }

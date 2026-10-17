@@ -705,3 +705,81 @@ fn drain_batch_default_is_empty() {
     let b = DrainBatch::default();
     assert!(b.frames.is_empty());
 }
+
+#[test]
+fn decode_comment_requires_a_decodable_body() {
+    use roadboard::remote::decode_frame_pub;
+    let head = r#"{"v":1,"run":7,"node":"r3","seq":1,"nonce":"0123456789abcdef","tok":"fedcba9876543210fedcba9876543210""#;
+    // Valid base64 ("hi") decodes and carries the body.
+    let ok = decode_frame_pub(&format!(r#"{head},"verb":"comment","body_b64":"aGk="}}"#))
+        .expect("valid comment frame");
+    assert_eq!(ok.verb, FrameVerb::Comment);
+    assert_eq!(ok.body.as_deref(), Some("hi"));
+    // Missing body_b64 → malformed frame, NOT a 0-length agent comment.
+    assert!(
+        decode_frame_pub(&format!(r#"{head},"verb":"comment"}}"#)).is_none(),
+        "comment without body_b64 must be rejected"
+    );
+    // Garbage base64 → malformed frame.
+    assert!(
+        decode_frame_pub(&format!(
+            r#"{head},"verb":"comment","body_b64":"!!!notb64"}}"#
+        ))
+        .is_none(),
+        "comment with undecodable body_b64 must be rejected"
+    );
+    // A done frame does not require a body/summary.
+    let done = decode_frame_pub(&format!(r#"{head},"verb":"done","outcome":"ok"}}"#))
+        .expect("done frame without summary is valid");
+    assert_eq!(done.verb, FrameVerb::Done);
+    assert_eq!(done.outcome.as_deref(), Some("ok"));
+}
+
+#[test]
+fn concurrent_first_provision_never_races_on_the_bin_symlink() {
+    let _g = lock();
+    let e = std::sync::Arc::new(setup());
+    let rb = e.bridge.discover(&e.machine).unwrap();
+
+    // Fan-out dispatch can provision the same unprovisioned machine from many
+    // concurrent daemons/threads. Every provision must succeed (the old
+    // `ln -sfn` raced with "File exists" on a symlink-to-directory).
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let e = e.clone();
+            let rb = rb.clone();
+            handles.push(s.spawn(move || e.bridge.provision(&e.machine, &rb)));
+        }
+        for h in handles {
+            h.join()
+                .unwrap()
+                .expect("concurrent provision must succeed");
+        }
+    });
+
+    let link = e.remote_home.join(".local/state/roadboard/bin/roadboard");
+    let meta = std::fs::symlink_metadata(&link).expect("stable bin link present");
+    assert!(
+        meta.file_type().is_symlink(),
+        "bin/roadboard must be a symlink"
+    );
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::PathBuf::from(format!("../shim/{}/roadboard", remote_shim::shim_id())),
+        "link must point at the current shim version"
+    );
+    let ver = e
+        .bridge
+        .sh_pub(&e.machine, "\"$1\"/bin/roadboard __version", &[&rb.base])
+        .expect("__version after concurrent provision");
+    assert!(ver.contains(&remote_shim::shim_id()));
+    // No temp links left behind by a lost racer.
+    for ent in std::fs::read_dir(e.remote_home.join(".local/state/roadboard/bin")).unwrap() {
+        let name = ent.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with(".roadboard-link."),
+            "leftover temp link: {name:?}"
+        );
+    }
+}
