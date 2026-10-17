@@ -68,3 +68,105 @@ planning. Read this alongside the README.
   into the vault.
 - The file watcher only refreshes views/snapshots; **no code path may ever
   dispatch from a watch event**.
+
+## Remote machines (spool-and-poll; frozen wire v1)
+
+A node bound to a saved `herdr machine` label runs the agent remotely but keeps
+all authority (vault, DB, marks) in the Mac daemon. The remote host holds only
+a POSIX-sh shim + a per-node spool; there is no remote daemon, Rust binary, or
+tunnel. Requires herdr ≥ 0.9.5.
+
+### Verified herdr facts (2026-10-17, ec2-fyq)
+
+- `herdr machine list --json` is an UNPREFIXED local verb → array of
+  `{id(32hex),label,target,session,enabled,selected}`;
+  `herdr machine status <label> --json` → `{…,status:"reachable"}`. These
+  management verbs never take `--machine`.
+- `herdr --machine <label> <api verb>`: the flag is GLOBAL and MUST precede the
+  subcommand. Forwards workspace/pane/tab/agent verbs over herdr's own SSH
+  bridge. IDs are per-server — both servers may have a `w3:p1`, so every
+  pane/session lookup is machine-scoped (`herdr_machine IS ?`, NULL-safe).
+- `tab create --cwd` does NOT validate: a missing dir silently falls back to
+  `$HOME`. roadboard therefore `ssh test -d`s itself and post-checks the
+  returned pane cwd.
+- `agent prompt --wait` is optional; remote dispatch omits it and polls
+  `pane list` (5 s then 10 s, override `ROADBOARD_REMOTE_POLL_MS`).
+- Remote Linux login PATH (via `sh -lc`) includes nix-profile dirs; discover
+  it once and PREPEND `<base>/bin` — never ship a fixed PATH.
+- ControlMaster mux ~0.04 s vs 0.31 s cold. herdr rides a private
+  `/tmp/hssh-*` master; roadboard uses its own ControlPath under
+  `paths.ssh_dir()` and never `-O exit`es herdr's.
+
+### Invariants (do not regress)
+
+1. **Nonce, not seq, is the dedup authority.** The shim mints a 16-hex random
+   nonce per frame; `remote_reports(run_id,nonce)` insert-or-ignore decides.
+   Recreated spools / drain replays must never blackhole or duplicate a frame.
+2. The shim works **without flock(1)**: flock when present, else a mkdir
+   spin-lock (macOS test host path).
+3. Remote PATH = discovered login PATH + prepended roadboard bin.
+4. **Fail-closed bring-up**: machine reachable + shim `__version` round trip
+   before tab creation; post-create cwd guard closes the tab and cancels on
+   mismatch.
+5. `ReportTransport` is the trait seam (`drain / cleanup / health / gc`);
+   `SshBridge` is the one v1 impl.
+6. Bad token/node → at most ONE system comment per run; never finish the run.
+7. Reap is gated on the 24 h late-done window plus a 10-min grace drain.
+8. A replayed Done against an ended run is a benign ACK; separately the Done
+   daemon arm rescues a `lost` run whose done arrives within 24 h.
+9. Payload cap 32 KiB per comment/summary (shim rejects, exit 2).
+10. Boot: stale ControlPath is recreated; open remote runs with a live pane are
+    adopted, a gone pane (confirmed twice) cancels, an unreachable machine
+    leaves the run open.
+
+### Frozen frame (NDJSON, one object per line, appended under lock)
+
+```json
+{"v":1,"run":42,"node":"r7","seq":3,"nonce":"<16hex>","ts":1792,"verb":"comment","body_b64":"…","tok":"<32hex>"}
+{"v":1,"run":42,"node":"r7","seq":4,"nonce":"…","ts":…,"verb":"done","outcome":"ok","summary_b64":"…","tok":"…"}
+```
+
+Scalars are validated in shell before interpolation; free text travels only as
+base64. Shim exits: 0 ok, 2 usage, 3 missing pane env, 4 spool mkdir, 5 lock.
+Shim id is content-addressed `v<N>-<sha16>`; the `__version` suffix and the
+embedded hash MUST be derived from the same canonical sentinel render
+(`remote_shim::shim_id`), or provisioning can never verify. Remote layout:
+
+```
+${XDG_STATE_HOME:-$HOME/.local/state}/roadboard/
+  shim/v<N>-<sha16>/roadboard   bin/roadboard (symlink)
+  skill/<sha16>/SKILL.md        staged/run-<id>.md
+  spool/<node>/spool.ndjson (+ .lock, seq, *.drain-* leftovers)
+```
+
+Drain order per ssh call: cat leftover `*.drain-*` first, then under lock
+`mv` the live file aside + recreate, cat the new drain. A drain file is rm'd
+only after its frames are ingested and the nonce is committed; malformed lines
+are skipped, never fatal. Remote snippets take all values as `sh -c SCRIPT --
+positional` args (no interpolation); the one tilde prelude accepts `~`,
+`~/x`, absolute and rejects relative — and must not write a literal `~` in a
+`${d#…}` strip word (POSIX tilde-expands it).
+
+### Schema / protocol (additive; PROTOCOL_VERSION stays 1)
+
+- DB v1→v2: `runs` gains nullable `herdr_machine/report_token/remote_base`
+  (NULL = local, behavior identical); new `remote_endpoints`,
+  `remote_reports`, `machines`. `idx_runs_one_open` stays global.
+- Token: 16 bytes from /dev/urandom → 32 hex, remote runs only, no new crate.
+- `Request` additions are serde-default: `DispatchReq.machine`,
+  `ResolveBinding{machine}`, `BindCwd{machine}`, `BindMachine`,
+  `RemoteStatus`, `RemoteProvision`, `RemoteReap`. `RunDto.machine` is
+  additive. Local responses stay byte-identical.
+- Surface: `run|where|bind --machine L`, `bind-machine`,
+  `machine list|doctor|provision|reap|shim`; TUI gate key `m` cycles
+  Local→enabled machines→Local, workspace rows tagged `@label`.
+- The injected remote env has `ROADBOARD_NODE_ID/RUN_ID/TOKEN/SPOOL` and a
+  prepended PATH, but **no `ROADBOARD_SOCKET` and no local
+  `HERDR_WORKSPACE_ID`**.
+
+Tests: `tests/remote_test.rs` (transport over a fake ssh that runs POSIX
+scripts against a temp "remote HOME"), `tests/remote_e2e_test.rs` (real daemon
+supervisor → loopback arms → vault mark, incl. nonce replay and G8 rescue),
+remote cases in `tests/dispatch_test.rs`, and the v1→v2 migration in
+`tests/store_test.rs`. A real-machine check is manual only
+(`scripts/smoke.sh` REMOTE=1); never launch a real agent in CI.

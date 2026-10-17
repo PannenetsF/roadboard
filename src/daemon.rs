@@ -14,6 +14,7 @@ use crate::herdr_cli::HerdrCli;
 use crate::obsidian::Gateway;
 use crate::paths::Paths;
 use crate::protocol::{DoneReq, Frame, NodeTarget, Request, TreeSnapshot};
+use crate::remote::{MachineCatalog, ReportTransport, SshBridge};
 use crate::store::Store;
 
 /// Shared, sendable application services. The SQLite connection sits behind a
@@ -25,6 +26,9 @@ pub struct App {
     pub store: Arc<Mutex<Store>>,
     pub gateway: Arc<Gateway>,
     pub herdr: Arc<HerdrCli>,
+    /// herdr SSH-machine catalog + roadboard's own ssh bridge (remote runs).
+    pub catalog: Arc<MachineCatalog>,
+    pub ssh: Arc<SshBridge>,
 }
 
 impl App {
@@ -45,7 +49,11 @@ pub fn run() -> RoadResult<()> {
     paths.ensure()?;
     let cfg = Arc::new(Config::load(&paths.config_file())?);
     let store = Arc::new(Mutex::new(Store::open(&paths.db())?));
-    let gateway = Arc::new(Gateway::new(cfg.obsidian_bin.clone(), cfg.vault_name.clone(), &cfg.path)?);
+    let gateway = Arc::new(Gateway::new(
+        cfg.obsidian_bin.clone(),
+        cfg.vault_name.clone(),
+        &cfg.path,
+    )?);
     // Pin the herdr server this daemon was kicked from. The CLI otherwise
     // derives its socket from XDG_CONFIG_HOME (which a roadboard instance may
     // override independently of herdr's config), and HerdrCli scrubs an
@@ -58,6 +66,11 @@ pub fn run() -> RoadResult<()> {
         herdr_cli = herdr_cli.with_socket(sock);
     }
     let herdr = Arc::new(herdr_cli);
+
+    // Remote-machine services: the saved-machine catalog and roadboard's own
+    // ssh ControlMaster (separate from herdr's private bridge).
+    let catalog = Arc::new(MachineCatalog::new(cfg.herdr_bin.clone()));
+    let ssh = Arc::new(SshBridge::new(paths.ssh_dir()));
 
     // Single-instance lock; a second daemon exits quietly.
     let _guard = match FileGuard::try_lock(paths.lock().as_path()) {
@@ -80,7 +93,22 @@ pub fn run() -> RoadResult<()> {
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     }
 
-    let app = App { cfg, paths: Arc::new(paths), store, gateway, herdr };
+    let app = App {
+        cfg,
+        paths: Arc::new(paths),
+        store,
+        gateway,
+        herdr,
+        catalog,
+        ssh,
+    };
+
+    // Start the remote-report drain/adoption thread before serving clients.
+    let _ = crate::remote::RemoteSupervisor::spawn(
+        app.paths.clone(),
+        app.store.clone(),
+        app.cfg.herdr_bin.clone(),
+    );
 
     // File watcher: reconcile the snapshot, then publish a tree_changed event
     // so open TUIs re-render. Never dispatches.
@@ -135,14 +163,17 @@ fn spawn_detached() -> RoadResult<()> {
     // async-signal-safe and touches no inherited Rust state.
     unsafe {
         Command::new(exe)
-            .arg("daemon").arg("run")
+            .arg("daemon")
+            .arg("run")
             .pre_exec(|| {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             })
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()?;
     }
     Ok(())
@@ -187,11 +218,15 @@ fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
             Err(_) => continue,
         };
         if matches!(req, Request::Shutdown) {
-            let _ = send_frame(&mut *writer.lock().unwrap(), &Frame::ok(frame_id(&req), serde_json::json!({"shutting_down": true})));
+            let _ = send_frame(
+                &mut *writer.lock().unwrap(),
+                &Frame::ok(frame_id(&req), serde_json::json!({"shutting_down": true})),
+            );
             std::process::exit(0);
         }
         let id = frame_id(&req);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&app, &req)));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&app, &req)));
         let mut out = writer.lock().unwrap();
         match result {
             Ok(Ok(v)) => {
@@ -231,6 +266,10 @@ fn frame_id(req: &Request) -> u64 {
         Request::PreviewPrompt { .. } => 19,
         Request::BindWorkspace { .. } => 20,
         Request::Hello { .. } => 21,
+        Request::BindMachine { .. } => 22,
+        Request::RemoteStatus => 23,
+        Request::RemoteProvision { .. } => 24,
+        Request::RemoteReap { .. } => 25,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -252,16 +291,17 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
     match req {
         Request::Ping => Ok(serde_json::json!({"ok":true})),
 
-        Request::Hello { client, client_version } => {
-            Ok(serde_json::json!({
-                "server": "roadboard",
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": crate::protocol::PROTOCOL_VERSION,
-                "socket": app.paths.socket().to_string_lossy(),
-                "client": client,
-                "client_version": client_version,
-            }))
-        }
+        Request::Hello {
+            client,
+            client_version,
+        } => Ok(serde_json::json!({
+            "server": "roadboard",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": crate::protocol::PROTOCOL_VERSION,
+            "socket": app.paths.socket().to_string_lossy(),
+            "client": client,
+            "client_version": client_version,
+        })),
 
         // Shutdown is intercepted in handle_connection before dispatch.
         Request::Shutdown => Err(crate::RoadError::Other("shutdown".into())),
@@ -281,7 +321,12 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::to_value(snap)?)
         }
 
-        Request::SetMark { target, mark, expected, run_id } => {
+        Request::SetMark {
+            target,
+            mark,
+            expected,
+            run_id,
+        } => {
             let mark_char = mark.chars().next().unwrap_or(' ');
             let expected_char = expected.as_ref().and_then(|e| e.chars().next());
 
@@ -294,7 +339,11 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     .lock()
                     .unwrap()
                     .open_run_node(*run)?
-                    .ok_or_else(|| crate::RoadError::Other("no open run for this agent; cannot set state".into()))?;
+                    .ok_or_else(|| {
+                        crate::RoadError::Other(
+                            "no open run for this agent; cannot set state".into(),
+                        )
+                    })?;
                 let requested = resolve_id(app, target)?;
                 if requested != bound {
                     return Err(crate::RoadError::Other(
@@ -315,7 +364,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     "ambiguous node id {id}: appears more than once; fix the duplicate anchor"
                 )));
             }
-            let node = loaded.tree.find(&id).ok_or_else(|| crate::RoadError::NotFound(id.clone()))?;
+            let node = loaded
+                .tree
+                .find(&id)
+                .ok_or_else(|| crate::RoadError::NotFound(id.clone()))?;
             // CAS: an explicitly supplied `expected` wins and must match the
             // current mark or the write is refused. When omitted, pin against
             // the mark read from this fresh parse.
@@ -345,13 +397,18 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
         Request::OpenDetail { target } => {
             let id = resolve_id(app, target)?;
             let loaded = crate::reconcile::load(&app.cfg.path)?;
-            let title = loaded.tree.find(&id).map(|r| r.node.text.clone()).unwrap_or_else(|| id.clone());
+            let title = loaded
+                .tree
+                .find(&id)
+                .map(|r| r.node.text.clone())
+                .unwrap_or_else(|| id.clone());
             let rel = crate::details::ensure(&app.gateway, &app.cfg.path, &id, &title)?;
             app.store.lock().unwrap().set_detail_path(&id, &rel)?;
             // Try to open/focus it in Obsidian; in a headless sandbox this is a
             // harmless no-op (the TUI also shows the content directly).
             let _ = std::process::Command::new(&app.cfg.obsidian_bin)
-                .arg(format!("path={rel}")).spawn();
+                .arg(format!("path={rel}"))
+                .spawn();
             Ok(serde_json::json!({"path": rel}))
         }
 
@@ -362,13 +419,17 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             // Resolve the relative path: prefer the stored one, else derive it.
             let rel = {
                 let store = app.store.lock().unwrap();
-                store
-                    .detail_path(id)?
-                    .unwrap_or_else(|| crate::details::rel_path(&app.cfg.path, id).unwrap_or_default())
+                store.detail_path(id)?.unwrap_or_else(|| {
+                    crate::details::rel_path(&app.cfg.path, id).unwrap_or_default()
+                })
             };
             let abs = app.vault_path_of(&rel);
             let exists = abs.exists();
-            let content = if exists { std::fs::read_to_string(&abs)? } else { String::new() };
+            let content = if exists {
+                std::fs::read_to_string(&abs)?
+            } else {
+                String::new()
+            };
             Ok(serde_json::json!({
                 "id": id,
                 "path": rel,
@@ -378,7 +439,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             }))
         }
 
-        Request::ResolveBinding { id } => {
+        Request::ResolveBinding {
+            id,
+            machine: machine_override,
+        } => {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
             }
@@ -387,58 +451,153 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 return Err(crate::RoadError::NotFound(format!("node {id}")));
             }
             let roadmap = app.cfg.path.clone();
-            let resolved = crate::binding::resolve(&loaded.tree, &app.cfg, id.as_str(), &|node| {
-                crate::paths::detail_path(&roadmap, node)
-            });
-            // Which open workspace matches the resolved cwd (M0: reuse only),
-            // plus the full list of open workspaces to offer as bind targets.
-            // Best-effort: a broken/absent herdr must not hide resolution.
-            let (matched_ws, open_ws, focused) = {
-                let disp = crate::dispatch::Dispatcher {
-                    cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
-                    gateway: &app.gateway, store: &app.store,
-                };
-                let open = disp.open_workspaces();
-                let focused = open.iter().find(|w| w.focused).map(|w| w.workspace_id.clone());
-                let matched = resolved
-                    .cwd
-                    .as_ref()
-                    .and_then(|c| disp.workspace_for_cwd(c).ok().flatten());
-                let list = open
-                    .iter()
-                    .map(|w| serde_json::json!({
-                        "workspace_id": w.workspace_id,
-                        "cwd": w.cwd,
-                        "focused": w.focused,
-                        "label": w.label,
-                    }))
-                    .collect::<Vec<_>>();
-                (serde_json::json!({ "matched": matched, "focused": focused }), list, focused)
+            let mut resolved =
+                crate::binding::resolve(&loaded.tree, &app.cfg, id.as_str(), &|node| {
+                    crate::paths::detail_path(&roadmap, node)
+                });
+            // The gate's 'm' key previews AS-IF bound to a machine without
+            // writing. Empty-string override is the explicit "preview as
+            // local Mac" sentinel (distinct from no override, which keeps the
+            // node's actual binding).
+            match machine_override.as_deref() {
+                Some("") => resolved.machine = None,
+                Some(s) if !s.is_empty() => resolved.machine = Some(s.to_string()),
+                _ => {}
+            }
+            let machine = resolved.machine.clone();
+
+            // Open workspaces + matched/focused are read from whichever server
+            // the effective machine names. Remote reads are best-effort.
+            let (matched_ws, open_ws, focused, machine_reachable, cwd_exists) = match &machine {
+                None => {
+                    let disp = crate::dispatch::Dispatcher {
+                        cfg: &app.cfg,
+                        paths: &app.paths,
+                        herdr: &app.herdr,
+                        gateway: &app.gateway,
+                        store: &app.store,
+                        catalog: Some(&app.catalog),
+                        ssh: Some(&app.ssh),
+                    };
+                    let open = disp.open_workspaces();
+                    let focused = open
+                        .iter()
+                        .find(|w| w.focused)
+                        .map(|w| w.workspace_id.clone());
+                    let matched = resolved
+                        .cwd
+                        .as_ref()
+                        .and_then(|c| disp.workspace_for_cwd(c).ok().flatten());
+                    let exists = resolved.cwd.as_ref().is_some_and(|c| c.is_dir());
+                    (
+                        serde_json::json!({ "matched": matched, "focused": focused }),
+                        open.iter()
+                            .map(|w| {
+                                serde_json::json!({
+                                    "workspace_id": w.workspace_id, "cwd": w.cwd,
+                                    "focused": w.focused, "label": w.label, "machine": "",
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                        focused,
+                        true,
+                        Some(exists),
+                    )
+                }
+                Some(label) => {
+                    let mrec = match app.catalog.resolve(label) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return Ok(serde_json::json!({
+                                "id": id,
+                                "cwd": resolved.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
+                                "cwd_exists": serde_json::Value::Null,
+                                "machine": machine,
+                                "machine_reachable": false,
+                                "machine_error": e.to_string(),
+                                "harness": resolved.harness,
+                                "timeout_minutes": resolved.timeout_minutes,
+                                "needs_binding": false,
+                                "bound_workspace": resolved.workspace,
+                                "open_workspaces": [],
+                            }));
+                        }
+                    };
+                    let reachable =
+                        crate::herdr_cli::HerdrCli::machine_status(&app.cfg.herdr_bin, &mrec.label)
+                            .unwrap_or(false);
+                    let hc = HerdrCli::clone(&app.herdr).with_machine(mrec.label.clone());
+                    let open = crate::dispatch::open_workspaces_on(&hc);
+                    let focused = open
+                        .iter()
+                        .find(|w| w.focused)
+                        .map(|w| w.workspace_id.clone());
+                    let cwdstr = resolved
+                        .cwd
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string());
+                    let matched = cwdstr.as_deref().and_then(|c| {
+                        // Expand a remote ~ against the cached discovered HOME
+                        // so a tilde cwd matches its absolute pane cwd.
+                        let home = app
+                            .store
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.get_machine(&mrec.label).ok().flatten())
+                            .and_then(|c| c.remote_home);
+                        crate::dispatch::remote_workspace_for_cwd(&hc, c, home.as_deref())
+                            .ok()
+                            .flatten()
+                    });
+                    let exists = if reachable && let Some(c) = &cwdstr {
+                        app.ssh.cwd_exists(&mrec, c).ok()
+                    } else {
+                        None
+                    };
+                    (
+                        serde_json::json!({ "matched": matched, "focused": focused }),
+                        open.iter()
+                            .map(|w| {
+                                serde_json::json!({
+                                    "workspace_id": w.workspace_id, "cwd": w.cwd,
+                                    "focused": w.focused, "label": w.label, "machine": label,
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                        focused,
+                        reachable,
+                        exists,
+                    )
+                }
             };
-            let needs_binding = resolved
-                .cwd
-                .as_ref()
-                .map(|c| !c.is_dir())
-                .unwrap_or(true);
-            // Whether the detail note has a non-empty `## Description` to inline.
+            // needs_binding: local = missing dir. Remote with an unprobeable
+            // machine is NOT treated as missing (avoid a false "bind me").
+            let needs_binding = match (&machine, cwd_exists) {
+                (None, _) => resolved.cwd.as_ref().map(|c| !c.is_dir()).unwrap_or(true),
+                (Some(_), Some(exists)) => !exists,
+                (Some(_), None) => false,
+            };
             let description =
                 crate::details::read_description(&crate::paths::detail_path(&app.cfg.path, id));
             let has_description = description.is_some();
             Ok(serde_json::json!({
                 "id": id,
                 "cwd": resolved.cwd.as_ref().map(|p| p.to_string_lossy().to_string()),
-                "cwd_exists": resolved.cwd.as_ref().map(|p| p.is_dir()).unwrap_or(false),
+                "cwd_exists": cwd_exists,
                 "harness": resolved.harness,
                 "timeout_minutes": resolved.timeout_minutes,
                 "needs_binding": needs_binding,
                 "has_description": has_description,
                 "description": description,
+                "machine": machine,
+                "machine_reachable": machine_reachable,
                 "bound_workspace": resolved.workspace,
                 "sources": {
                     "cwd": resolved.sources.cwd.map(srclabel),
                     "harness": resolved.sources.harness.map(srclabel),
                     "timeout_minutes": resolved.sources.timeout_minutes.map(srclabel),
                     "workspace": resolved.sources.workspace.map(srclabel),
+                    "machine": resolved.sources.machine.map(srclabel),
                 },
                 "workspace": matched_ws,
                 "focused_workspace": focused,
@@ -446,17 +605,76 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             }))
         }
 
-        Request::BindCwd { id, cwd } => {
+        Request::BindCwd { id, cwd, machine } => {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
             }
-            let cwd = std::path::PathBuf::from(cwd);
-            if !cwd.is_dir() {
-                return Err(crate::RoadError::Other(format!(
-                    "cwd does not exist: {} — open that workspace first",
-                    cwd.display()
-                )));
+            let machine = machine
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut validated = true;
+            let mut warning: Option<String> = None;
+            match machine.as_deref() {
+                None => {
+                    if !std::path::Path::new(cwd).is_dir() {
+                        return Err(crate::RoadError::Other(format!(
+                            "cwd does not exist: {cwd} — open that workspace first"
+                        )));
+                    }
+                }
+                Some(label) => {
+                    let m = app.catalog.resolve(label)?;
+                    let reachable =
+                        crate::herdr_cli::HerdrCli::machine_status(&app.cfg.herdr_bin, &m.label)
+                            .unwrap_or(false);
+                    if reachable {
+                        match app.ssh.cwd_exists(&m, cwd) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Err(crate::RoadError::Other(format!(
+                                    "remote cwd does not exist on {}: {cwd}",
+                                    m.label
+                                )));
+                            }
+                            Err(e) => {
+                                validated = false;
+                                warning = Some(format!(
+                                    "cwd not validated ({e}); written anyway; checked at dispatch"
+                                ));
+                            }
+                        }
+                    } else {
+                        validated = false;
+                        warning = Some(format!(
+                            "machine {} unreachable; cwd written and will be checked at dispatch",
+                            m.label
+                        ));
+                    }
+                }
             }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let title = loaded
+                .tree
+                .find(id.as_str())
+                .map(|r| r.node.text.clone())
+                .unwrap_or_else(|| id.clone());
+            let pairs: Vec<(&str, &str)> = match &machine {
+                Some(m) => vec![("machine", m.as_str()), ("cwd", cwd.as_str())],
+                None => vec![("cwd", cwd.as_str())],
+            };
+            crate::details::set_bindings(&app.gateway, &app.cfg.path, id.as_str(), &title, &pairs)?;
+            Ok(serde_json::json!({
+                "id": id, "cwd": cwd, "machine": machine,
+                "validated": validated, "warning": warning,
+            }))
+        }
+
+        Request::BindMachine { id, machine } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            let m = app.catalog.resolve(machine.trim())?;
             let loaded = crate::reconcile::load(&app.cfg.path)?;
             let title = loaded
                 .tree
@@ -468,17 +686,19 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 &app.cfg.path,
                 id.as_str(),
                 &title,
-                "cwd",
-                &cwd.to_string_lossy(),
+                "machine",
+                &m.label,
             )?;
-            Ok(serde_json::json!({"id": id, "cwd": cwd.to_string_lossy()}))
+            Ok(serde_json::json!({"id": id, "machine": m.label}))
         }
 
         Request::BindWorkspace { id, workspace } => {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
             }
-            // Must reference a workspace herdr actually has open.
+            // Must reference a workspace the LOCAL herdr has open (workspace
+            // pins for remote nodes travel with the node's remote cwd matching;
+            // a raw local id can never name a remote pane).
             let known: Vec<String> = app
                 .herdr
                 .workspaces()
@@ -507,9 +727,101 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::json!({"id": id, "workspace": workspace.trim()}))
         }
 
-        Request::AddTask { target_id, text, as_child } => {
+        Request::RemoteStatus => {
+            let rows = app.catalog.list().unwrap_or_default();
+            let out: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|m| {
+                    let reachable =
+                        crate::herdr_cli::HerdrCli::machine_status(&app.cfg.herdr_bin, &m.label)
+                            .unwrap_or(false);
+                    let cached = app
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_machine(&m.label)
+                        .ok()
+                        .flatten();
+                    serde_json::json!({
+                        "id": m.id, "label": m.label, "target": m.target,
+                        "enabled": m.enabled, "reachable": reachable,
+                        "remote_base": cached.and_then(|c| c.remote_base),
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({ "machines": out }))
+        }
+
+        Request::RemoteProvision { machine } => {
+            let m = app.catalog.resolve(machine.trim())?;
+            let rb =
+                match app
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get_machine(&m.label)
+                    .ok()
+                    .flatten()
+                {
+                    Some(c) if c.remote_base.is_some() => crate::remote::RemoteBase {
+                        home: c.remote_home.unwrap_or_default(),
+                        base: c.remote_base.unwrap_or_default(),
+                        login_path: c.login_path.unwrap_or_default(),
+                    },
+                    _ => {
+                        let rb = app.ssh.discover(&m)?;
+                        let _ = app.store.lock().unwrap().cache_machine(
+                            &crate::store::MachineCacheRow {
+                                label: m.label.clone(),
+                                profile_id: Some(m.id.clone()),
+                                target: Some(m.target.clone()),
+                                remote_home: Some(rb.home.clone()),
+                                remote_base: Some(rb.base.clone()),
+                                login_path: Some(rb.login_path.clone()),
+                            },
+                        );
+                        rb
+                    }
+                };
+            app.ssh.provision(&m, &rb)?;
+            Ok(
+                serde_json::json!({"machine": m.label, "base": rb.base, "shim": crate::remote_shim::shim_id()}),
+            )
+        }
+
+        Request::RemoteReap { machine } => {
+            let m = app.catalog.resolve(machine.trim())?;
+            let eps = app.store.lock().unwrap().active_endpoints()?;
+            let mut n = 0;
+            for ep in eps.into_iter().filter(|e| e.machine == m.label) {
+                if app
+                    .store
+                    .lock()
+                    .unwrap()
+                    .endpoint_reapable(&ep.node_id, 10, 24)
+                    .unwrap_or(false)
+                    && app.ssh.gc(&m, &ep.spool_dir, &[]).is_ok()
+                {
+                    let _ = app
+                        .store
+                        .lock()
+                        .unwrap()
+                        .mark_reaped(&ep.machine, &ep.node_id);
+                    n += 1;
+                }
+            }
+            Ok(serde_json::json!({"machine": m.label, "reaped": n}))
+        }
+
+        Request::AddTask {
+            target_id,
+            text,
+            as_child,
+        } => {
             if !crate::parser::is_valid_id(target_id) {
-                return Err(crate::RoadError::Other(format!("invalid target id {target_id}")));
+                return Err(crate::RoadError::Other(format!(
+                    "invalid target id {target_id}"
+                )));
             }
             if text.trim().is_empty() {
                 return Err(crate::RoadError::Other("task text is empty".into()));
@@ -536,12 +848,8 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 return Ok(serde_json::json!({"minted": [], "count": 0}));
             }
             let store = app.store.lock().unwrap();
-            let minted = crate::reconcile::ensure_all_ids(
-                &app.gateway,
-                &store,
-                &loaded,
-                &app.cfg.path,
-            )?;
+            let minted =
+                crate::reconcile::ensure_all_ids(&app.gateway, &store, &loaded, &app.cfg.path)?;
             drop(store);
             let n = minted.len();
             Ok(serde_json::json!({"minted": minted, "count": n}))
@@ -594,8 +902,13 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             app.store.lock().unwrap().reconcile_tree(&loaded.tree)?;
             let note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let disp = crate::dispatch::Dispatcher {
-                cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
-                gateway: &app.gateway, store: &app.store,
+                cfg: &app.cfg,
+                paths: &app.paths,
+                herdr: &app.herdr,
+                gateway: &app.gateway,
+                store: &app.store,
+                catalog: None,
+                ssh: None,
             };
             let (prompt, system) = disp.preview_prompt(&loaded.tree, id, None, note)?;
             Ok(serde_json::json!({"id": id, "prompt": prompt, "system": system}))
@@ -634,7 +947,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             std::thread::spawn(move || {
                 let loaded = match crate::reconcile::load(&app.cfg.path) {
                     Ok(l) => l,
-                    Err(e) => { eprintln!("dispatch load: {e}"); return; }
+                    Err(e) => {
+                        eprintln!("dispatch load: {e}");
+                        return;
+                    }
                 };
                 // Make sure the node (and its id FK) exists before create_run,
                 // even if GetTree was never called on this daemon/db.
@@ -647,14 +963,24 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 // client from its env), never from this daemon's own env.
                 let workspace = req.workspace.as_deref();
                 let disp = crate::dispatch::Dispatcher {
-                    cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
-                    gateway: &app.gateway, store: &app.store,
+                    cfg: &app.cfg,
+                    paths: &app.paths,
+                    herdr: &app.herdr,
+                    gateway: &app.gateway,
+                    store: &app.store,
+                    catalog: Some(&app.catalog),
+                    ssh: Some(&app.ssh),
                 };
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     disp.dispatch(
-                        &loaded.tree, &req.id, stage, workspace,
-                        req.cwd.as_deref(), req.resume,
+                        &loaded.tree,
+                        &req.id,
+                        stage,
+                        workspace,
+                        req.cwd.as_deref(),
+                        req.resume,
                         req.note.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        req.machine.as_deref(),
                     )
                 }));
                 match run {
@@ -689,7 +1015,7 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                             None => {
                                 return Err(crate::RoadError::Other(
                                     "no open run for this agent (the previous run already ended)"
-                                        .into()
+                                        .into(),
                                 ));
                             }
                         }
@@ -720,31 +1046,52 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                     )));
                 }
             }
-            let id = app.store.lock().unwrap().add_comment(&node_id, eff_run, &author, &c.body)?;
+            let id = app
+                .store
+                .lock()
+                .unwrap()
+                .add_comment(&node_id, eff_run, &author, &c.body)?;
             Ok(serde_json::json!({"comment_id": id}))
         }
 
-        Request::Done(DoneReq { run_id, outcome, summary }) => {
+        Request::Done(DoneReq {
+            run_id,
+            outcome,
+            summary,
+        }) => {
             // Resolve the node from the run. A reused pane may carry a stale,
-            // already-closed RUN_ID; fall back to that node's currently open run.
+            // already-closed RUN_ID; fall back to that node's currently open
+            // run. A REMOTE agent that was declared `lost` can still report
+            // later through the spool: within a 24h late-done window its done
+            // is accepted and flips the lost run + mark (G8).
             let supplied = run_id.ok_or_else(|| {
                 crate::RoadError::Other("done requires an agent run id (ROADBOARD_RUN_ID)".into())
             })?;
-            let (node_id, run_id) = {
-                let store = app.store.lock().unwrap();
-                if let Some(node) = store.open_run_node(supplied)? {
-                    (node, supplied)
-                } else if let Some(node) = store.node_for_run(supplied)? {
-                    match store.open_run(&node)? {
-                        Some(open) => (node, open.id),
-                        None => return Err(crate::RoadError::Other(
-                            "no open run for this agent (the previous run already ended)".into()
-                        )),
+            let (node_id, run_id, late_rescue) =
+                {
+                    let store = app.store.lock().unwrap();
+                    if let Some(node) = store.open_run_node(supplied)? {
+                        (node, supplied, false)
+                    } else if let Some(node) = store.node_for_run(supplied)? {
+                        if let Some(lost) = store.recent_lost_run(&node, 24)?
+                            && lost.id == supplied
+                        {
+                            (node, supplied, true)
+                        } else {
+                            match store.open_run(&node)? {
+                                Some(open) => (node, open.id, false),
+                                None => return Err(crate::RoadError::Other(
+                                    "no open run for this agent (the previous run already ended)"
+                                        .into(),
+                                )),
+                            }
+                        }
+                    } else {
+                        return Err(crate::RoadError::Other(
+                            "no open run for this agent (run id not found)".into(),
+                        ));
                     }
-                } else {
-                    return Err(crate::RoadError::Other("no open run for this agent (run id not found)".into()));
-                }
-            };
+                };
             let stage_name = app.store.lock().unwrap().current_stage(&node_id)?;
             let require = stage_name
                 .as_deref()
@@ -752,13 +1099,28 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 .is_some_and(|s| s.require_children_done);
             let ok = matches!(outcome, crate::protocol::Outcome::Ok);
             let disp = crate::dispatch::Dispatcher {
-                cfg: &app.cfg, paths: &app.paths, herdr: &app.herdr,
-                gateway: &app.gateway, store: &app.store,
+                cfg: &app.cfg,
+                paths: &app.paths,
+                herdr: &app.herdr,
+                gateway: &app.gateway,
+                store: &app.store,
+                catalog: Some(&app.catalog),
+                ssh: Some(&app.ssh),
             };
             disp.complete(&node_id, run_id, ok, summary.as_deref(), require)?;
+            if late_rescue {
+                let _ = app.store.lock().unwrap().add_comment(
+                    &node_id,
+                    Some(run_id),
+                    "system",
+                    "late done received after the run had been marked lost; reconciled to the reported outcome",
+                );
+            }
             let loaded = crate::reconcile::load(&app.cfg.path)?;
             app.store.lock().unwrap().reconcile_tree(&loaded.tree)?;
-            Ok(serde_json::json!({"id": node_id, "outcome": if ok {"ok"} else {"fail"}}))
+            Ok(
+                serde_json::json!({"id": node_id, "outcome": if ok {"ok"} else {"fail"}, "late_rescue": late_rescue}),
+            )
         }
 
         Request::ListRuns { id } => {
@@ -834,7 +1196,13 @@ struct FileGuard {
 impl FileGuard {
     fn try_lock(path: &Path) -> Option<FileGuard> {
         use std::os::unix::io::AsRawFd;
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path).ok()?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return None;
         }

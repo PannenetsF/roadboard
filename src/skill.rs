@@ -10,7 +10,8 @@ description: Report progress on a roadboard node from inside a dispatched run. U
 # roadboard
 
 You are running as one stage of a node on the user's roadmap tree. `$ROADBOARD_NODE_ID`
-(like `r12`), `$ROADBOARD_RUN_ID`, and `$ROADBOARD_SOCKET` are preset in your environment.
+(like `r12`) and `$ROADBOARD_RUN_ID` are preset in your environment (on a remote
+machine a small `roadboard` shim provides the same verbs — nothing else changes).
 
 Rules — follow exactly:
 

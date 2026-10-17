@@ -96,7 +96,10 @@ pub fn flatten(tree: &Tree, collapsed: &HashSet<String>, filter: Filter) -> Vec<
     let mut rows = Vec::new();
     for chain in &tree.chains {
         // A chain header survives only to frame a visible descendant.
-        let any_visible = chain.children.iter().any(|n| subtree_has_visible(n, filter));
+        let any_visible = chain
+            .children
+            .iter()
+            .any(|n| subtree_has_visible(n, filter));
         if !any_visible {
             continue;
         }
@@ -111,7 +114,14 @@ pub fn flatten(tree: &Tree, collapsed: &HashSet<String>, filter: Filter) -> Vec<
             is_chain: true,
         });
         if !collapsed.contains(&key_of(&chain.title, chain.line)) {
-            push_nodes(&mut rows, &chain.title, &chain.children, 1, collapsed, filter);
+            push_nodes(
+                &mut rows,
+                &chain.title,
+                &chain.children,
+                1,
+                collapsed,
+                filter,
+            );
         }
     }
     rows
@@ -220,6 +230,9 @@ struct ConfirmView {
     id: String,
     cwd: String,
     cwd_exists: bool,
+    /// Whether cwd_exists was actually probed (false for an unreachable
+    /// remote machine — rendered dim, not red).
+    cwd_probed: bool,
     harness: String,
     timeout: u64,
     needs_binding: bool,
@@ -234,6 +247,15 @@ struct ConfirmView {
     workspaces: Vec<WsItem>,
     /// Selected row in the open-workspaces list (for `b`/Enter bind).
     ws_cursor: usize,
+    /// Effective machine selected in THIS gate (`m` cycles); None = local Mac.
+    machine: Option<String>,
+    /// Whether `machine` has been initialized from the bound node or an `m`
+    /// press (so cycling back to Local is not re-adopted from the binding).
+    machine_set: bool,
+    /// Saved enabled remote machines the gate can cycle through.
+    machines: Vec<MachineItem>,
+    /// Reachability of the effective machine (local always true).
+    machine_reachable: bool,
 }
 
 #[derive(Default, Clone, serde::Deserialize)]
@@ -242,6 +264,18 @@ struct WsItem {
     cwd: String,
     focused: bool,
     label: String,
+    /// "" for local workspaces, machine label for remote ones.
+    #[serde(default)]
+    machine: String,
+}
+
+#[derive(Default, Clone, serde::Deserialize)]
+struct MachineItem {
+    label: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    enabled: bool,
 }
 
 #[derive(Default, Clone)]
@@ -294,7 +328,11 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
     refresh(&mut client, &mut ui)?;
 
     // Cold-start: if tasks lack ids, offer to assign them all now.
-    let unid = ui.rows.iter().filter(|r| r.kind == NodeKind::Task && r.id.is_none()).count();
+    let unid = ui
+        .rows
+        .iter()
+        .filter(|r| r.kind == NodeKind::Task && r.id.is_none())
+        .count();
     if unid > 0 {
         ui.id_prompt = Some(unid);
     }
@@ -336,12 +374,25 @@ fn loop_main(
     let dlog = |msg: String| {
         if debug_keys {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/roadboard-keys.log") {
-                let _ = writeln!(f, "{} {msg}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/tmp/roadboard-keys.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "{} {msg}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
             }
         }
     };
-    if debug_keys { dlog("loop start".into()); }
+    if debug_keys {
+        dlog("loop start".into());
+    }
     loop {
         terminal.draw(|f| draw(f, ui))?;
         // Block briefly for a key on the main thread; broadcast file events are
@@ -350,13 +401,26 @@ fn loop_main(
             let mut should_quit = false;
             match event::read() {
                 Ok(Event::Key(k)) => {
-                    if debug_keys { dlog(format!("KEY code={:?} kind={:?} mods={:?}", k.code, k.kind, k.modifiers)); }
+                    if debug_keys {
+                        dlog(format!(
+                            "KEY code={:?} kind={:?} mods={:?}",
+                            k.code, k.kind, k.modifiers
+                        ));
+                    }
                     if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat {
                         should_quit = handle_key(terminal, client, ui, file_events, k)?;
                     }
                 }
-                Ok(other) => { if debug_keys { dlog(format!("OTHER EVENT {other:?}")); } }
-                Err(e) => { if debug_keys { dlog(format!("READ ERR {e}")); } }
+                Ok(other) => {
+                    if debug_keys {
+                        dlog(format!("OTHER EVENT {other:?}"));
+                    }
+                }
+                Err(e) => {
+                    if debug_keys {
+                        dlog(format!("READ ERR {e}"));
+                    }
+                }
             }
             if should_quit {
                 return Ok(());
@@ -413,7 +477,9 @@ fn handle_key(
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 ui.id_prompt = None;
-                ui.status = format!("skipped id assignment ({n} tasks unnumbered); use state keys or add to mint per task");
+                ui.status = format!(
+                    "skipped id assignment ({n} tasks unnumbered); use state keys or add to mint per task"
+                );
             }
             // q/Esc quits the whole TUI (always-available escape); other keys
             // are ignored so a stray keypress can't accidentally skip.
@@ -425,306 +491,338 @@ fn handle_key(
         return Ok(false);
     }
 
-        // New-task title composition: Enter creates, Esc cancels.
-        if let Some((buf, as_child)) = ui.adding.clone() {
-            let mut buf = buf;
-            match key.code {
-                KeyCode::Esc => {
-                    ui.adding = None;
-                    ui.status = "add task cancelled".into();
-                }
-                KeyCode::Enter => {
-                    let title = buf.trim().to_string();
-                    ui.adding = None;
-                    if !title.is_empty() {
-                        submit_add_task(client, ui, title, as_child)?;
-                    }
-                }
-                KeyCode::Backspace => {
-                    buf.pop();
-                    ui.adding = Some((buf, as_child));
-                }
-                KeyCode::Char(c) => {
-                    buf.push(c);
-                    ui.adding = Some((buf, as_child));
-                }
-                _ => {}
+    // New-task title composition: Enter creates, Esc cancels.
+    if let Some((buf, as_child)) = ui.adding.clone() {
+        let mut buf = buf;
+        match key.code {
+            KeyCode::Esc => {
+                ui.adding = None;
+                ui.status = "add task cancelled".into();
             }
-            return Ok(false);
-        }
-
-        // Rename composition: Enter saves (RenameTask), Esc cancels.
-        if let Some((rid, buf)) = ui.renaming.clone() {
-            let mut buf = buf;
-            match key.code {
-                KeyCode::Esc => {
-                    ui.renaming = None;
-                    ui.status = "rename cancelled".into();
+            KeyCode::Enter => {
+                let title = buf.trim().to_string();
+                ui.adding = None;
+                if !title.is_empty() {
+                    submit_add_task(client, ui, title, as_child)?;
                 }
-                KeyCode::Enter => {
-                    let new_text = buf.trim().to_string();
-                    ui.renaming = None;
-                    if !new_text.is_empty() {
-                        match client.call(&Request::RenameTask { id: rid, text: new_text }) {
-                            Ok(_) => {
-                                ui.status = "renamed".into();
-                                refresh(client, ui)?;
-                            }
-                            Err(e) => ui.status = format!("error: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Backspace => {
-                    buf.pop();
-                    ui.renaming = Some((rid, buf));
-                }
-                KeyCode::Char(c) => {
-                    buf.push(c);
-                    ui.renaming = Some((rid, buf));
-                }
-                _ => {}
             }
-            return Ok(false);
+            KeyCode::Backspace => {
+                buf.pop();
+                ui.adding = Some((buf, as_child));
+            }
+            KeyCode::Char(c) => {
+                buf.push(c);
+                ui.adding = Some((buf, as_child));
+            }
+            _ => {}
         }
+        return Ok(false);
+    }
 
-        // Hard-delete confirmation: y/Y confirms, anything else cancels.
-        if let Some(did) = ui.delete_confirm.clone() {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    ui.delete_confirm = None;
-                    match client.call(&Request::DeleteTask { id: did.clone(), hard: true }) {
-                        Ok(v) => {
-                            ui.status = format!(
-                                "hard-deleted {} ({} lines)",
-                                did,
-                                v["removed_lines"].as_u64().unwrap_or(0)
-                            );
-                            // Fold keys are chain:line and shift after a removal;
-                            // reset them to avoid stale folds pointing at rows.
-                            ui.collapsed.clear();
+    // Rename composition: Enter saves (RenameTask), Esc cancels.
+    if let Some((rid, buf)) = ui.renaming.clone() {
+        let mut buf = buf;
+        match key.code {
+            KeyCode::Esc => {
+                ui.renaming = None;
+                ui.status = "rename cancelled".into();
+            }
+            KeyCode::Enter => {
+                let new_text = buf.trim().to_string();
+                ui.renaming = None;
+                if !new_text.is_empty() {
+                    match client.call(&Request::RenameTask {
+                        id: rid,
+                        text: new_text,
+                    }) {
+                        Ok(_) => {
+                            ui.status = "renamed".into();
                             refresh(client, ui)?;
                         }
                         Err(e) => ui.status = format!("error: {e}"),
                     }
                 }
-                _ => {
-                    ui.delete_confirm = None;
-                    ui.status = "hard delete cancelled".into();
-                }
             }
-            return Ok(false);
-        }
-
-        // Comment composition captures text keys; Enter/Esc close it.
-        if let Some(buf) = ui.composing.as_mut() {
-            match key.code {
-                KeyCode::Esc => {
-                    ui.composing = None;
-                    ui.status = "comment cancelled".into();
-                }
-                KeyCode::Enter => {
-                    let body = buf.trim().to_string();
-                    let id = ui.detail.id.clone();
-                    ui.composing = None;
-                    if !body.is_empty() {
-                        submit_comment(client, ui, &id, body)?;
-                    }
-                }
-                KeyCode::Backspace => {
-                    buf.pop();
-                }
-                KeyCode::Char(c) => buf.push(c),
-                _ => {}
+            KeyCode::Backspace => {
+                buf.pop();
+                ui.renaming = Some((rid, buf));
             }
-            return Ok(false);
-        }
-
-        // Dispatch-gate one-line entry: writing the description (persistent) or
-        // the run's one-shot operator note. Same Enter-submit/Esc-cancel shape
-        // as the other composers. The underlying screen (gate or prompt
-        // preview) stays put while typing; Enter returns to it.
-        if let Some(gate) = ui.gate_input.take() {
-            let is_note = matches!(gate, GateInput::Note(_));
-            let mut buf = match &gate {
-                GateInput::Description(b) => b.clone(),
-                GateInput::Note(b) => b.clone(),
-            };
-            let rebuild = |buf: String| -> GateInput {
-                if is_note { GateInput::Note(buf) } else { GateInput::Description(buf) }
-            };
-            match key.code {
-                KeyCode::Esc => {
-                    ui.status = if is_note { "note entry cancelled".into() } else { "description entry cancelled".into() };
-                }
-                KeyCode::Backspace => {
-                    buf.pop();
-                    ui.gate_input = Some(rebuild(buf));
-                }
-                KeyCode::Char(c) => {
-                    buf.push(c);
-                    ui.gate_input = Some(rebuild(buf));
-                }
-                KeyCode::Enter => submit_gate_input(client, ui, is_note, buf)?,
-                _ => ui.gate_input = Some(rebuild(buf)),
-            }
-            return Ok(false);
-        }
-
-        // Confirm gate has its own keys.
-        if ui.view == View::Confirm {
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
-                    ui.view = View::Tree;
-                    ui.status.clear();
-                }
-                KeyCode::Char('j') | KeyCode::Down => {
-                    if !ui.confirm.workspaces.is_empty() {
-                        ui.confirm.ws_cursor =
-                            clamp_cursor(ui.confirm.workspaces.len(), ui.confirm.ws_cursor + 1);
-                    }
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    ui.confirm.ws_cursor = ui.confirm.ws_cursor.saturating_sub(1);
-                }
-                KeyCode::Char('r') => load_confirm(client, ui)?,
-                KeyCode::Char('e') => {
-                    // Open the detail note to hand-write a binding, then refresh.
-                    let id = ui.confirm.id.clone();
-                    let _ = client.call(&Request::OpenDetail { target: NodeTarget::Id(id) });
-                    ui.status = "detail note ensured in Obsidian; add a cwd: line, then r to reload".into();
-                }
-                KeyCode::Char('b') => bind_selected_workspace(client, ui)?,
-                KeyCode::Char('w') => {
-                    // Pin the selected open workspace (beats the current space).
-                    if let Some(w) = ui.confirm.workspaces.get(ui.confirm.ws_cursor).cloned() {
-                        let id = ui.confirm.id.clone();
-                        match client.call(&Request::BindWorkspace { id, workspace: w.workspace_id.clone() }) {
-                            Ok(_) => {
-                                ui.status = format!("pinned workspace {} for this node", w.workspace_id);
-                                load_confirm(client, ui)?;
-                            }
-                            Err(e) => ui.status = format!("error: {e}"),
-                        }
-                    }
-                }
-                KeyCode::Char('a') => {
-                    ui.gate_input = Some(GateInput::Description(String::new()));
-                    ui.status = "write the ## Description (persistent in the note); Enter saves · Esc cancels".into();
-                }
-                KeyCode::Char('i') if !ui.confirm.needs_binding => {
-                    ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
-                    ui.status = "operator note for this run only; Enter saves · Esc cancels".into();
-                }
-                KeyCode::Enter if ui.confirm.needs_binding => {
-                    bind_selected_workspace(client, ui)?;
-                }
-                KeyCode::Char('p') => load_preview(client, ui)?,
-                KeyCode::Enter | KeyCode::Char('y') => {
-                    // Default final step: show the exact prompt; dispatch is a
-                    // deliberate second confirmation ON the preview.
-                    load_preview(client, ui)?;
-                }
-                _ => {}
-            }
-            return Ok(false);
-        }
-
-        // Help: any key returns to the tree.
-        if ui.view == View::Help {
-            ui.view = View::Tree;
-            return Ok(false);
-        }
-        // Prompt preview is the DEFAULT final confirmation: review the exact
-        // prompt here, then y/Enter actually dispatches. q/Esc/h returns to the
-        // gate; i edits the one-shot note in place; a edits the description.
-        if ui.view == View::Prompt {
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
-                    ui.view = View::Confirm;
-                    ui.status.clear();
-                }
-                KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
-                KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
-                KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => load_preview(client, ui)?,
-                KeyCode::Char('i') => {
-                    ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
-                    ui.status = "operator note for this run only; Enter returns to the preview · Esc cancels".into();
-                }
-                KeyCode::Char('a') => {
-                    ui.gate_input = Some(GateInput::Description(String::new()));
-                    ui.status = "write the ## Description (persistent); Enter returns to the preview · Esc cancels".into();
-                }
-                KeyCode::Enter | KeyCode::Char('y') => do_dispatch(client, ui)?,
-                _ => {}
-            }
-            return Ok(false);
-        }
-
-        // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
-        if ui.view != View::Tree {
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
-                    ui.view = View::Tree;
-                    ui.status.clear();
-                }
-                KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
-                KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
-                KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
-                    View::Detail => load_detail(client, ui)?,
-                    View::Comments => load_comments(client, ui)?,
-                    View::Confirm | View::Help | View::Tree | View::Prompt => {}
-                },
-                KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
-                _ => {}
-            }
-            return Ok(false);
-        }
-
-        match key.code {
-            KeyCode::Char('q') => return Ok(true),
-            KeyCode::Char('j') | KeyCode::Down => ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor + 1),
-            KeyCode::Char('k') | KeyCode::Up => ui.cursor = ui.cursor.saturating_sub(1),
-            KeyCode::Char('g') => ui.cursor = 0,
-            KeyCode::Char('G') => ui.cursor = clamp_cursor(ui.rows.len(), usize::MAX),
-            KeyCode::Char('r') => {
-                refresh(client, ui)?;
-                ui.status = "refreshed".into();
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
-                set_fold(ui, true);
-                refresh(client, ui)?;
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                set_fold(ui, false);
-                refresh(client, ui)?;
-            }
-            KeyCode::Char('e') => open_detail(client, ui)?,
-            KeyCode::Char('E') => start_rename(ui),
-            KeyCode::Char('d') => soft_delete_selected(client, ui)?,
-            KeyCode::Char('D') => start_hard_delete(ui),
-            KeyCode::Char('c') => show_comments(client, ui)?,
-            KeyCode::Char('a') => start_add(ui, false),
-            KeyCode::Char('A') => start_add(ui, true),
-            KeyCode::Char('f') => {
-                ui.filter = ui.filter.next();
-                ui.collapsed.clear();
-                refresh(client, ui)?;
-                ui.status = format!("filter (f): {}", ui.filter.label());
-            }
-            KeyCode::Char('?') => {
-                ui.view = View::Help;
-                ui.scroll = 0;
-            }
-            KeyCode::Enter => activate(client, ui)?,
-            KeyCode::Char(ch) => {
-                if let Some(mark) = Mark::from_key(ch) {
-                    set_mark(client, ui, mark)?;
-                }
+            KeyCode::Char(c) => {
+                buf.push(c);
+                ui.renaming = Some((rid, buf));
             }
             _ => {}
         }
+        return Ok(false);
+    }
 
-        Ok(false)
+    // Hard-delete confirmation: y/Y confirms, anything else cancels.
+    if let Some(did) = ui.delete_confirm.clone() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                ui.delete_confirm = None;
+                match client.call(&Request::DeleteTask {
+                    id: did.clone(),
+                    hard: true,
+                }) {
+                    Ok(v) => {
+                        ui.status = format!(
+                            "hard-deleted {} ({} lines)",
+                            did,
+                            v["removed_lines"].as_u64().unwrap_or(0)
+                        );
+                        // Fold keys are chain:line and shift after a removal;
+                        // reset them to avoid stale folds pointing at rows.
+                        ui.collapsed.clear();
+                        refresh(client, ui)?;
+                    }
+                    Err(e) => ui.status = format!("error: {e}"),
+                }
+            }
+            _ => {
+                ui.delete_confirm = None;
+                ui.status = "hard delete cancelled".into();
+            }
+        }
+        return Ok(false);
+    }
+
+    // Comment composition captures text keys; Enter/Esc close it.
+    if let Some(buf) = ui.composing.as_mut() {
+        match key.code {
+            KeyCode::Esc => {
+                ui.composing = None;
+                ui.status = "comment cancelled".into();
+            }
+            KeyCode::Enter => {
+                let body = buf.trim().to_string();
+                let id = ui.detail.id.clone();
+                ui.composing = None;
+                if !body.is_empty() {
+                    submit_comment(client, ui, &id, body)?;
+                }
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char(c) => buf.push(c),
+            _ => {}
+        }
+        return Ok(false);
+    }
+
+    // Dispatch-gate one-line entry: writing the description (persistent) or
+    // the run's one-shot operator note. Same Enter-submit/Esc-cancel shape
+    // as the other composers. The underlying screen (gate or prompt
+    // preview) stays put while typing; Enter returns to it.
+    if let Some(gate) = ui.gate_input.take() {
+        let is_note = matches!(gate, GateInput::Note(_));
+        let mut buf = match &gate {
+            GateInput::Description(b) => b.clone(),
+            GateInput::Note(b) => b.clone(),
+        };
+        let rebuild = |buf: String| -> GateInput {
+            if is_note {
+                GateInput::Note(buf)
+            } else {
+                GateInput::Description(buf)
+            }
+        };
+        match key.code {
+            KeyCode::Esc => {
+                ui.status = if is_note {
+                    "note entry cancelled".into()
+                } else {
+                    "description entry cancelled".into()
+                };
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+                ui.gate_input = Some(rebuild(buf));
+            }
+            KeyCode::Char(c) => {
+                buf.push(c);
+                ui.gate_input = Some(rebuild(buf));
+            }
+            KeyCode::Enter => submit_gate_input(client, ui, is_note, buf)?,
+            _ => ui.gate_input = Some(rebuild(buf)),
+        }
+        return Ok(false);
+    }
+
+    // Confirm gate has its own keys.
+    if ui.view == View::Confirm {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+                ui.view = View::Tree;
+                ui.status.clear();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !ui.confirm.workspaces.is_empty() {
+                    ui.confirm.ws_cursor =
+                        clamp_cursor(ui.confirm.workspaces.len(), ui.confirm.ws_cursor + 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                ui.confirm.ws_cursor = ui.confirm.ws_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('r') => load_confirm(client, ui)?,
+            KeyCode::Char('e') => {
+                // Open the detail note to hand-write a binding, then refresh.
+                let id = ui.confirm.id.clone();
+                let _ = client.call(&Request::OpenDetail {
+                    target: NodeTarget::Id(id),
+                });
+                ui.status =
+                    "detail note ensured in Obsidian; add a cwd: line, then r to reload".into();
+            }
+            KeyCode::Char('b') => bind_selected_workspace(client, ui)?,
+            KeyCode::Char('m') => cycle_gate_machine(client, ui)?,
+            KeyCode::Char('w') if ui.confirm.machine.is_some() => {
+                ui.status =
+                    "workspace pins are local-only; remote dispatch matches by remote cwd".into();
+            }
+            KeyCode::Char('w') => {
+                // Pin the selected open workspace (beats the current space).
+                if let Some(w) = ui.confirm.workspaces.get(ui.confirm.ws_cursor).cloned() {
+                    let id = ui.confirm.id.clone();
+                    match client.call(&Request::BindWorkspace {
+                        id,
+                        workspace: w.workspace_id.clone(),
+                    }) {
+                        Ok(_) => {
+                            ui.status =
+                                format!("pinned workspace {} for this node", w.workspace_id);
+                            load_confirm(client, ui)?;
+                        }
+                        Err(e) => ui.status = format!("error: {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                ui.gate_input = Some(GateInput::Description(String::new()));
+                ui.status =
+                    "write the ## Description (persistent in the note); Enter saves · Esc cancels"
+                        .into();
+            }
+            KeyCode::Char('i') if !ui.confirm.needs_binding => {
+                ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
+                ui.status = "operator note for this run only; Enter saves · Esc cancels".into();
+            }
+            KeyCode::Enter if ui.confirm.needs_binding => {
+                bind_selected_workspace(client, ui)?;
+            }
+            KeyCode::Char('p') => load_preview(client, ui)?,
+            KeyCode::Enter | KeyCode::Char('y') => {
+                // Default final step: show the exact prompt; dispatch is a
+                // deliberate second confirmation ON the preview.
+                load_preview(client, ui)?;
+            }
+            _ => {}
+        }
+        return Ok(false);
+    }
+
+    // Help: any key returns to the tree.
+    if ui.view == View::Help {
+        ui.view = View::Tree;
+        return Ok(false);
+    }
+    // Prompt preview is the DEFAULT final confirmation: review the exact
+    // prompt here, then y/Enter actually dispatches. q/Esc/h returns to the
+    // gate; i edits the one-shot note in place; a edits the description.
+    if ui.view == View::Prompt {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+                ui.view = View::Confirm;
+                ui.status.clear();
+            }
+            KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
+            KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => load_preview(client, ui)?,
+            KeyCode::Char('i') => {
+                ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
+                ui.status =
+                    "operator note for this run only; Enter returns to the preview · Esc cancels"
+                        .into();
+            }
+            KeyCode::Char('a') => {
+                ui.gate_input = Some(GateInput::Description(String::new()));
+                ui.status = "write the ## Description (persistent); Enter returns to the preview · Esc cancels".into();
+            }
+            KeyCode::Enter | KeyCode::Char('y') => do_dispatch(client, ui)?,
+            _ => {}
+        }
+        return Ok(false);
+    }
+
+    // Sub-view keymap: q/Esc/h returns to tree; j/k scroll; r reloads.
+    if ui.view != View::Tree {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+                ui.view = View::Tree;
+                ui.status.clear();
+            }
+            KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
+            KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
+                View::Detail => load_detail(client, ui)?,
+                View::Comments => load_comments(client, ui)?,
+                View::Confirm | View::Help | View::Tree | View::Prompt => {}
+            },
+            KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
+            _ => {}
+        }
+        return Ok(false);
+    }
+
+    match key.code {
+        KeyCode::Char('q') => return Ok(true),
+        KeyCode::Char('j') | KeyCode::Down => {
+            ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor + 1)
+        }
+        KeyCode::Char('k') | KeyCode::Up => ui.cursor = ui.cursor.saturating_sub(1),
+        KeyCode::Char('g') => ui.cursor = 0,
+        KeyCode::Char('G') => ui.cursor = clamp_cursor(ui.rows.len(), usize::MAX),
+        KeyCode::Char('r') => {
+            refresh(client, ui)?;
+            ui.status = "refreshed".into();
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            set_fold(ui, true);
+            refresh(client, ui)?;
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            set_fold(ui, false);
+            refresh(client, ui)?;
+        }
+        KeyCode::Char('e') => open_detail(client, ui)?,
+        KeyCode::Char('E') => start_rename(ui),
+        KeyCode::Char('d') => soft_delete_selected(client, ui)?,
+        KeyCode::Char('D') => start_hard_delete(ui),
+        KeyCode::Char('c') => show_comments(client, ui)?,
+        KeyCode::Char('a') => start_add(ui, false),
+        KeyCode::Char('A') => start_add(ui, true),
+        KeyCode::Char('f') => {
+            ui.filter = ui.filter.next();
+            ui.collapsed.clear();
+            refresh(client, ui)?;
+            ui.status = format!("filter (f): {}", ui.filter.label());
+        }
+        KeyCode::Char('?') => {
+            ui.view = View::Help;
+            ui.scroll = 0;
+        }
+        KeyCode::Enter => activate(client, ui)?,
+        KeyCode::Char(ch) => {
+            if let Some(mark) = Mark::from_key(ch) {
+                set_mark(client, ui, mark)?;
+            }
+        }
+        _ => {}
+    }
+
+    Ok(false)
 }
 
 fn begin_compose(ui: &mut Ui) {
@@ -736,7 +834,9 @@ fn begin_compose(ui: &mut Ui) {
 /// under a chain/group too; a child requires a node with an id (any node — ids
 /// are minted on first state action, so prompt to mark first when missing).
 fn start_add(ui: &mut Ui, as_child: bool) {
-    let Some(row) = selected_row(ui).cloned() else { return };
+    let Some(row) = selected_row(ui).cloned() else {
+        return;
+    };
     if as_child && row.id.is_none() {
         ui.status = "select a node with an id (or press a state key first) to add a child".into();
         return;
@@ -751,7 +851,9 @@ fn start_add(ui: &mut Ui, as_child: bool) {
 
 /// Begin renaming the selected node: input pre-filled with its current text.
 fn start_rename(ui: &mut Ui) {
-    let Some(row) = selected_row(ui).cloned() else { return };
+    let Some(row) = selected_row(ui).cloned() else {
+        return;
+    };
     let Some(id) = row.id.clone() else {
         ui.status = "no id; press a state key first, then rename".into();
         return;
@@ -767,12 +869,17 @@ fn start_rename(ui: &mut Ui) {
 
 /// Soft delete: mark the node [-] cancelled (recoverable).
 fn soft_delete_selected(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
+    let Some(row) = selected_row(ui).cloned() else {
+        return Ok(());
+    };
     let Some(id) = row.id.clone() else {
         ui.status = "no id; press a state key first, then delete".into();
         return Ok(());
     };
-    match client.call(&Request::DeleteTask { id: id.clone(), hard: false }) {
+    match client.call(&Request::DeleteTask {
+        id: id.clone(),
+        hard: false,
+    }) {
         Ok(_) => {
             ui.status = format!("cancelled {id} (press x/- again or edit to restore)");
             refresh(client, ui)?;
@@ -784,26 +891,44 @@ fn soft_delete_selected(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 
 /// Ask for y confirmation before a hard (subtree-removing) delete.
 fn start_hard_delete(ui: &mut Ui) {
-    let Some(row) = selected_row(ui).cloned() else { return };
+    let Some(row) = selected_row(ui).cloned() else {
+        return;
+    };
     let Some(id) = row.id.clone() else {
         ui.status = "no id; press a state key first, then delete".into();
         return;
     };
     ui.delete_confirm = Some(id.clone());
-    ui.status = format!("HARD delete {id} and its children? press y to confirm, any other key cancels");
+    ui.status =
+        format!("HARD delete {id} and its children? press y to confirm, any other key cancels");
 }
 
-fn submit_add_task(client: &mut Client, ui: &mut Ui, title: String, as_child: bool) -> RoadResult<()> {
+fn submit_add_task(
+    client: &mut Client,
+    ui: &mut Ui,
+    title: String,
+    as_child: bool,
+) -> RoadResult<()> {
     // Sibling under a chain/group with no id: not supported yet (groups are
     // usually id-less); require an id-bearing target for both forms.
-    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
+    let Some(row) = selected_row(ui).cloned() else {
+        return Ok(());
+    };
     let Some(target_id) = row.id.clone() else {
         ui.status = "target has no id; press a state key first, then add".into();
         return Ok(());
     };
-    match client.call(&Request::AddTask { target_id, text: title.clone(), as_child }) {
+    match client.call(&Request::AddTask {
+        target_id,
+        text: title.clone(),
+        as_child,
+    }) {
         Ok(v) => {
-            ui.status = format!("added {} ({} child)", v["id"].as_str().unwrap_or("?"), if as_child { "as" } else { "sibling, not" });
+            ui.status = format!(
+                "added {} ({} child)",
+                v["id"].as_str().unwrap_or("?"),
+                if as_child { "as" } else { "sibling, not" }
+            );
             refresh(client, ui)?;
         }
         Err(e) => ui.status = format!("error: {e}"),
@@ -816,7 +941,9 @@ fn selected_row(ui: &Ui) -> Option<&Row> {
 }
 
 fn set_fold(ui: &mut Ui, fold: bool) {
-    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return };
+    let Some(row) = ui.rows.get(ui.cursor).cloned() else {
+        return;
+    };
     let k = key_of(&row.chain, row.line);
     if fold {
         ui.collapsed.insert(k);
@@ -828,7 +955,10 @@ fn set_fold(ui: &mut Ui, fold: bool) {
 fn target_for(row: &Row) -> NodeTarget {
     match &row.id {
         Some(id) => NodeTarget::Id(id.clone()),
-        None => NodeTarget::Line { chain: row.chain.clone(), line: row.line },
+        None => NodeTarget::Line {
+            chain: row.chain.clone(),
+            line: row.line,
+        },
     }
 }
 
@@ -854,7 +984,9 @@ fn state_name(m: &Mark) -> &'static str {
 }
 
 fn set_mark(client: &mut Client, ui: &mut Ui, mark: Mark) -> RoadResult<()> {
-    let Some(row) = ui.rows.get(ui.cursor).cloned() else { return Ok(()) };
+    let Some(row) = ui.rows.get(ui.cursor).cloned() else {
+        return Ok(());
+    };
     if row.is_chain || row.kind != NodeKind::Task {
         return Ok(());
     }
@@ -866,7 +998,10 @@ fn set_mark(client: &mut Client, ui: &mut Ui, mark: Mark) -> RoadResult<()> {
         run_id: None,
     }) {
         Ok(_) => {
-            let id = row.id.clone().unwrap_or_else(|| key_of(&row.chain, row.line));
+            let id = row
+                .id
+                .clone()
+                .unwrap_or_else(|| key_of(&row.chain, row.line));
             ui.status = format!("{id} → {label}");
             refresh(client, ui)?;
         }
@@ -876,11 +1011,15 @@ fn set_mark(client: &mut Client, ui: &mut Ui, mark: Mark) -> RoadResult<()> {
 }
 
 fn open_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
+    let Some(row) = selected_row(ui).cloned() else {
+        return Ok(());
+    };
     if row.is_chain {
         return Ok(());
     }
-    match client.call(&Request::OpenDetail { target: target_for(&row) }) {
+    match client.call(&Request::OpenDetail {
+        target: target_for(&row),
+    }) {
         Ok(v) => {
             let path = v["path"].as_str().unwrap_or("").to_string();
             // A lazy id may have just been minted; refresh then find it.
@@ -892,7 +1031,12 @@ fn open_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
                 .and_then(|r| r.id.clone())
                 .or(row.id)
                 .unwrap_or_default();
-            ui.detail = DetailView { id: id.clone(), path, exists: true, content: String::new() };
+            ui.detail = DetailView {
+                id: id.clone(),
+                path,
+                exists: true,
+                content: String::new(),
+            };
             ui.view = View::Detail;
             ui.scroll = 0;
             load_detail(client, ui)?;
@@ -906,7 +1050,9 @@ fn load_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     if ui.detail.id.is_empty() {
         return Ok(());
     }
-    match client.call(&Request::GetDetail { id: ui.detail.id.clone() }) {
+    match client.call(&Request::GetDetail {
+        id: ui.detail.id.clone(),
+    }) {
         Ok(v) => {
             ui.detail.exists = v["exists"].as_bool().unwrap_or(false);
             ui.detail.content = v["content"].as_str().unwrap_or("").to_string();
@@ -925,7 +1071,9 @@ fn load_detail(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 }
 
 fn show_comments(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
+    let Some(row) = selected_row(ui).cloned() else {
+        return Ok(());
+    };
     let Some(id) = row.id.clone() else {
         ui.status = "no id yet — press a state key (Space > / ! ? x -) to mint one".into();
         return Ok(());
@@ -951,7 +1099,11 @@ fn load_comments(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 }
 
 fn submit_comment(client: &mut Client, ui: &mut Ui, id: &str, body: String) -> RoadResult<()> {
-    let req = crate::protocol::CommentReq { run_id: None, node_id: Some(id.to_string()), body };
+    let req = crate::protocol::CommentReq {
+        run_id: None,
+        node_id: Some(id.to_string()),
+        body,
+    };
     match client.call(&Request::Comment(req)) {
         Ok(_) => {
             ui.status = format!("comment added to {id}");
@@ -963,7 +1115,9 @@ fn submit_comment(client: &mut Client, ui: &mut Ui, id: &str, body: String) -> R
 }
 
 fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let Some(row) = selected_row(ui).cloned() else { return Ok(()) };
+    let Some(row) = selected_row(ui).cloned() else {
+        return Ok(());
+    };
     if row.is_chain || row.kind == NodeKind::Group {
         let k = key_of(&row.chain, row.line);
         if ui.collapsed.remove(&k) {
@@ -979,40 +1133,106 @@ fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         return Ok(());
     };
     // Enter opens the confirmation/binding gate rather than dispatching.
-    ui.confirm = ConfirmView { id, ..Default::default() };
+    ui.confirm = ConfirmView {
+        id,
+        ..Default::default()
+    };
     ui.view = View::Confirm;
     ui.scroll = 0;
     load_confirm(client, ui)
 }
 
-/// Populate the pre-dispatch gate from ResolveBinding.
+/// Populate the pre-dispatch gate from ResolveBinding. The gate's selected
+/// `machine` (cycled with `m`) is sent as an AS-IF preview override.
 fn load_confirm(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     let id = ui.confirm.id.clone();
-    match client.call(&Request::ResolveBinding { id: id.clone() }) {
+    // Explicit-Local preview is sent as the empty-string sentinel once the
+    // operator has cycled machines at least once (machine_set).
+    let machine_override = if ui.confirm.machine_set {
+        Some(ui.confirm.machine.clone().unwrap_or_default())
+    } else {
+        None
+    };
+    // Fetch the catalog once per gate session so `m` can cycle it.
+    if ui.confirm.machines.is_empty()
+        && let Ok(s) = client.call(&Request::RemoteStatus)
+    {
+        ui.confirm.machines = serde_json::from_value(s["machines"].clone()).unwrap_or_default();
+    }
+    match client.call(&Request::ResolveBinding {
+        id: id.clone(),
+        machine: machine_override,
+    }) {
         Ok(v) => {
+            // First load adopts the node's actually-bound machine; later
+            // reloads keep whatever the operator cycled to (Local included).
+            if !ui.confirm.machine_set {
+                ui.confirm.machine = v["machine"].as_str().map(str::to_string);
+                ui.confirm.machine_set = true;
+            }
             ui.confirm.cwd = v["cwd"].as_str().unwrap_or("").to_string();
             ui.confirm.cwd_exists = v["cwd_exists"].as_bool().unwrap_or(false);
+            ui.confirm.cwd_probed = !v["cwd_exists"].is_null();
+            ui.confirm.machine_reachable = v["machine_reachable"].as_bool().unwrap_or(true);
             ui.confirm.harness = v["harness"].as_str().unwrap_or("-").to_string();
             ui.confirm.timeout = v["timeout_minutes"].as_u64().unwrap_or(0);
             ui.confirm.needs_binding = v["needs_binding"].as_bool().unwrap_or(false);
             ui.confirm.bound_workspace = v["bound_workspace"].as_str().unwrap_or("").to_string();
             ui.confirm.has_description = v["has_description"].as_bool().unwrap_or(false);
             ui.confirm.description = v["description"].as_str().unwrap_or("").to_string();
-            ui.confirm.workspaces = serde_json::from_value(v["open_workspaces"].clone())
-                .unwrap_or_default();
+            ui.confirm.workspaces =
+                serde_json::from_value(v["open_workspaces"].clone()).unwrap_or_default();
             if ui.confirm.ws_cursor >= ui.confirm.workspaces.len() {
                 ui.confirm.ws_cursor = 0;
             }
+            let where_ = ui
+                .confirm
+                .machine
+                .as_deref()
+                .map(|m| format!(" on @{m}"))
+                .unwrap_or_default();
             ui.status = if ui.confirm.needs_binding {
-                "no valid cwd — pick a workspace (j/k, Enter) to bind, or e to edit note".into()
+                format!(
+                    "no valid cwd{where_} — pick a workspace (j/k, Enter) to bind, or e to edit note"
+                )
             } else {
-                "y/Enter dispatch · q cancel · b bind another workspace".into()
+                format!(
+                    "y/Enter dispatch{where_} · m switch machine · q cancel · b bind another workspace"
+                )
             };
         }
         Err(e) => {
             ui.view = View::Tree;
             ui.status = format!("error: {e}");
         }
+    }
+    Ok(())
+}
+
+/// `m`: cycle effective machine Local → each saved machine → Local.
+fn cycle_gate_machine(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let enabled: Vec<&MachineItem> = ui.confirm.machines.iter().filter(|m| m.enabled).collect();
+    let next = match ui.confirm.machine.as_deref() {
+        None => enabled.first().map(|m| m.label.clone()),
+        Some(cur) => {
+            let pos = enabled.iter().position(|m| m.label == cur);
+            match pos {
+                Some(i) if i + 1 < enabled.len() => Some(enabled[i + 1].label.clone()),
+                _ => None,
+            }
+        }
+    };
+    ui.confirm.machine = next;
+    ui.confirm.machine_set = true;
+    ui.confirm.ws_cursor = 0;
+    load_confirm(client, ui)?;
+    if let Some(m) = &ui.confirm.machine {
+        let state = if ui.confirm.machine_reachable {
+            "reachable"
+        } else {
+            "OFFLINE"
+        };
+        ui.status = format!("machine @{m}: {state} · y/Enter dispatch, m again to cycle");
     }
     Ok(())
 }
@@ -1024,9 +1244,18 @@ fn bind_selected_workspace(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         return Ok(());
     };
     let id = ui.confirm.id.clone();
-    match client.call(&Request::BindCwd { id: id.clone(), cwd: ws.cwd.clone() }) {
-        Ok(_) => {
-            ui.status = format!("bound {id} -> {} ({})", ws.workspace_id, ws.cwd);
+    let machine = (!ws.machine.is_empty()).then(|| ws.machine.clone());
+    match client.call(&Request::BindCwd {
+        id: id.clone(),
+        cwd: ws.cwd.clone(),
+        machine,
+    }) {
+        Ok(v) => {
+            let warn = v["warning"]
+                .as_str()
+                .map(|w| format!(" — {w}"))
+                .unwrap_or_default();
+            ui.status = format!("bound {id} -> {} ({}){warn}", ws.workspace_id, ws.cwd);
             load_confirm(client, ui)?;
         }
         Err(e) => ui.status = format!("error: {e}"),
@@ -1038,14 +1267,22 @@ fn bind_selected_workspace(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 fn do_dispatch(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     let id = ui.confirm.id.clone();
     let note = ui.confirm.note.trim();
+    let machine = ui.confirm.machine.clone();
+    // A LOCAL HERDR_WORKSPACE_ID can never name a remote pane.
+    let workspace = if machine.is_some() {
+        None
+    } else {
+        std::env::var("HERDR_WORKSPACE_ID").ok()
+    };
     let res = client.call(&Request::Dispatch(DispatchReq {
         id: id.clone(),
         stage: None,
         harness: None,
         cwd: None,
         resume: false,
-        workspace: std::env::var("HERDR_WORKSPACE_ID").ok(),
+        workspace,
         note: (!note.is_empty()).then(|| note.to_string()),
+        machine,
     }));
     ui.view = View::Tree;
     ui.confirm.note.clear();
@@ -1081,7 +1318,12 @@ fn load_preview(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 
 /// Submit the gate's one-line entry: a persistent description write, or a
 /// one-shot operator note (optionally dispatching immediately).
-fn submit_gate_input(client: &mut Client, ui: &mut Ui, is_note: bool, buf: String) -> RoadResult<()> {
+fn submit_gate_input(
+    client: &mut Client,
+    ui: &mut Ui,
+    is_note: bool,
+    buf: String,
+) -> RoadResult<()> {
     let buf = buf.trim().to_string();
     ui.gate_input = None;
     if is_note {
@@ -1100,7 +1342,10 @@ fn submit_gate_input(client: &mut Client, ui: &mut Ui, is_note: bool, buf: Strin
         return Ok(());
     }
     let id = ui.confirm.id.clone();
-    match client.call(&Request::SetDescription { id: id.clone(), text: buf }) {
+    match client.call(&Request::SetDescription {
+        id: id.clone(),
+        text: buf,
+    }) {
         Ok(_) => {
             ui.status = format!("{id}: ## Description saved to detail note");
             if ui.view == View::Prompt {
@@ -1121,8 +1366,12 @@ fn mark_style(m: &Mark) -> Style {
         Mark::Started => Style::default().fg(Color::Yellow),
         Mark::Blocked => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         Mark::Review => Style::default().fg(Color::Magenta),
-        Mark::Done => Style::default().fg(Color::Green).add_modifier(Modifier::DIM),
-        Mark::Cancelled => Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+        Mark::Done => Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::DIM),
+        Mark::Cancelled => Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::DIM),
         Mark::Unknown(_) => Style::default().fg(Color::White),
     }
 }
@@ -1130,8 +1379,16 @@ fn mark_style(m: &Mark) -> Style {
 fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     let area = f.area();
     // Body + persistent legend + one-line status (+ composition line).
-    let mut constraints = vec![Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)];
-    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() || ui.gate_input.is_some() {
+    let mut constraints = vec![
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ];
+    if ui.composing.is_some()
+        || ui.adding.is_some()
+        || ui.renaming.is_some()
+        || ui.gate_input.is_some()
+    {
         constraints.insert(2, Constraint::Length(1));
     }
     let chunks = ratatui::layout::Layout::default()
@@ -1145,16 +1402,39 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             for (i, r) in ui.rows.iter().enumerate() {
                 let indent = "  ".repeat(r.depth);
                 let span = if r.is_chain {
-                    Span::styled(format!("▸ {}", r.text), Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD))
+                    Span::styled(
+                        format!("▸ {}", r.text),
+                        Style::default()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else if r.kind == NodeKind::Group {
-                    let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
-                    Span::styled(format!("{indent}• {}{fold}", r.text), Style::default().fg(Color::White))
+                    let fold = if has_following_child(&ui.rows, i) {
+                        " ▾"
+                    } else {
+                        ""
+                    };
+                    Span::styled(
+                        format!("{indent}• {}{fold}", r.text),
+                        Style::default().fg(Color::White),
+                    )
                 } else {
                     let m = r.mark.clone().unwrap_or(Mark::Open);
-                    let badge = if matches!(m, Mark::Unknown(_)) { format!("[{}] ", m.as_char()) } else { format!("{} ", m.badge()) };
+                    let badge = if matches!(m, Mark::Unknown(_)) {
+                        format!("[{}] ", m.as_char())
+                    } else {
+                        format!("{} ", m.badge())
+                    };
                     let id = r.id.as_deref().map(|v| format!("{v} ")).unwrap_or_default();
-                    let fold = if has_following_child(&ui.rows, i) { " ▾" } else { "" };
-                    Span::styled(format!("{indent}{badge}{id}{}{fold}", r.text), mark_style(&m))
+                    let fold = if has_following_child(&ui.rows, i) {
+                        " ▾"
+                    } else {
+                        ""
+                    };
+                    Span::styled(
+                        format!("{indent}{badge}{id}{}{fold}", r.text),
+                        mark_style(&m),
+                    )
                 };
                 let style = if i == ui.cursor {
                     Style::default().bg(Color::DarkGray).fg(Color::Black)
@@ -1168,22 +1448,33 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 Filter::All => String::new(),
                 other => format!("  [filter: f → {}]", other.label()),
             };
-            (format!(" roadboard — {}{filter_tag} ", ui.path), out, (tree_scroll, 0))
+            (
+                format!(" roadboard — {}{filter_tag} ", ui.path),
+                out,
+                (tree_scroll, 0),
+            )
         }
         View::Prompt => {
-            let title = format!(" review prompt {} — y/Enter dispatches · q back ", ui.preview.id);
+            let title = format!(
+                " review prompt {} — y/Enter dispatches · q back ",
+                ui.preview.id
+            );
             let mut body: Vec<Line> = Vec::new();
             // System first: it is the fixed framework the harness applies to
             // every message; the user turn below is this specific task.
             body.push(Line::from(Span::styled(
                 "===== SYSTEM (--append-system-prompt-file) =====",
-                Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
             )));
             body.extend(ui.preview.system.lines().map(Line::from));
             body.push(Line::from(""));
             body.push(Line::from(Span::styled(
                 "===== USER (positional to `herdr agent prompt`) =====",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             )));
             body.extend(ui.preview.prompt.lines().map(Line::from));
             (title, body, (ui.scroll, 0))
@@ -1196,20 +1487,39 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                     Style::default().fg(Color::DarkGray),
                 ))]
             } else {
-                ui.detail.content.lines().map(|l| Line::from(l.to_string())).collect()
+                ui.detail
+                    .content
+                    .lines()
+                    .map(|l| Line::from(l.to_string()))
+                    .collect()
             };
             (title, body, (ui.scroll, 0))
         }
         View::Comments => {
             let title = format!(" comments {} ", ui.detail.id);
             if ui.comments.is_empty() {
-                (title, vec![Line::from(Span::styled("(no comments yet — press c to add one)", Style::default().fg(Color::DarkGray)))], (0, 0))
+                (
+                    title,
+                    vec![Line::from(Span::styled(
+                        "(no comments yet — press c to add one)",
+                        Style::default().fg(Color::DarkGray),
+                    ))],
+                    (0, 0),
+                )
             } else {
                 let mut body = Vec::new();
                 for c in &ui.comments {
                     body.push(Line::from(vec![
-                        Span::styled(format!("{:<14}", c.author), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!(" {}", c.created_at), Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!("{:<14}", c.author),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" {}", c.created_at),
+                            Style::default().fg(Color::DarkGray),
+                        ),
                     ]));
                     for seg in textwrap_lines(&c.body, area.width.saturating_sub(4) as usize) {
                         body.push(Line::from(Span::raw(format!("    {seg}"))));
@@ -1223,14 +1533,49 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             let c = &ui.confirm;
             let title = format!(" dispatch {} — confirm ", c.id);
             let mut body: Vec<Line> = Vec::new();
-            let cwd_style = if c.cwd_exists {
+            let cwd_style = if !c.cwd_probed {
+                Style::default().fg(Color::DarkGray)
+            } else if c.cwd_exists {
                 Style::default().fg(Color::Green)
             } else {
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
             };
+            let (mlabel, mstyle) = match &c.machine {
+                Some(m) => {
+                    let target = c
+                        .machines
+                        .iter()
+                        .find(|x| x.label == *m)
+                        .map(|x| x.target.clone())
+                        .unwrap_or_default();
+                    (
+                        format!("@{m} ({target})"),
+                        if c.machine_reachable {
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                        },
+                    )
+                }
+                None => ("<local>".into(), Style::default().fg(Color::DarkGray)),
+            };
+            body.push(Line::from(vec![
+                Span::styled("machine: ", Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(mlabel, mstyle),
+                Span::styled("  (m to cycle)", Style::default().fg(Color::DarkGray)),
+            ]));
             body.push(Line::from(vec![
                 Span::styled("cwd:     ", Style::default().add_modifier(Modifier::BOLD)),
-                Span::styled(if c.cwd.is_empty() { "<unset>".into() } else { c.cwd.clone() }, cwd_style),
+                Span::styled(
+                    if c.cwd.is_empty() {
+                        "<unset>".into()
+                    } else {
+                        c.cwd.clone()
+                    },
+                    cwd_style,
+                ),
             ]));
             body.push(Line::from(format!("harness: {}", c.harness)));
             body.push(Line::from(format!("timeout: {} min", c.timeout)));
@@ -1242,14 +1587,24 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             } else {
                 body.push(Line::from(vec![
                     Span::styled("space:   ", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(c.bound_workspace.clone(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                    Span::styled("  pinned (j/k + w changes)", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        c.bound_workspace.clone(),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "  pinned (j/k + w changes)",
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 ]));
             }
             if c.has_description {
                 body.push(Line::from(Span::styled(
                     "description (## Description, inlined into prompt):",
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 // Show the actual body (wrapped by the Paragraph), capped so a
                 // long note doesn't push the gate controls off-screen.
@@ -1257,11 +1612,17 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 let desc_lines: Vec<&str> = c.description.lines().collect();
                 let shown = desc_lines.len().min(MAX_DESC_LINES);
                 for dl in &desc_lines[..shown] {
-                    body.push(Line::from(Span::styled(format!("  {dl}"), Style::default().fg(Color::Green))));
+                    body.push(Line::from(Span::styled(
+                        format!("  {dl}"),
+                        Style::default().fg(Color::Green),
+                    )));
                 }
                 if desc_lines.len() > MAX_DESC_LINES {
                     body.push(Line::from(Span::styled(
-                        format!("  …({} more lines — e to open the full note)", desc_lines.len() - MAX_DESC_LINES),
+                        format!(
+                            "  …({} more lines — e to open the full note)",
+                            desc_lines.len() - MAX_DESC_LINES
+                        ),
                         Style::default().fg(Color::DarkGray),
                     )));
                 }
@@ -1298,7 +1659,13 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                     )));
                 } else {
                     for (i, w) in c.workspaces.iter().enumerate() {
-                        let marker = if i == c.ws_cursor { "▶" } else if w.focused { "*" } else { " " };
+                        let marker = if i == c.ws_cursor {
+                            "▶"
+                        } else if w.focused {
+                            "*"
+                        } else {
+                            " "
+                        };
                         let sty = if i == c.ws_cursor {
                             Style::default().bg(Color::DarkGray).fg(Color::Black)
                         } else if w.focused {
@@ -1307,7 +1674,17 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                             Style::default()
                         };
                         body.push(Line::from(Span::styled(
-                            format!(" {marker} {:<5} {:<20} {}", w.workspace_id, w.label, w.cwd),
+                            format!(
+                                " {marker} {:<5} {:<20} {}{}",
+                                w.workspace_id,
+                                w.label,
+                                w.cwd,
+                                if w.machine.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("  @{}", w.machine)
+                                }
+                            ),
                             sty,
                         )));
                     }
@@ -1324,9 +1701,18 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 )));
                 if !c.workspaces.is_empty() {
                     body.push(Line::from(""));
-                    body.push(Line::from(Span::styled("open workspaces (j/k choose, w pins space):", Style::default().fg(Color::DarkGray))));
+                    body.push(Line::from(Span::styled(
+                        "open workspaces (j/k choose, w pins space):",
+                        Style::default().fg(Color::DarkGray),
+                    )));
                     for (i, w) in c.workspaces.iter().take(8).enumerate() {
-                        let mark = if i == c.ws_cursor { "▶" } else if w.focused { "*" } else { " " };
+                        let mark = if i == c.ws_cursor {
+                            "▶"
+                        } else if w.focused {
+                            "*"
+                        } else {
+                            " "
+                        };
                         let sty = if i == c.ws_cursor {
                             Style::default().bg(Color::DarkGray).fg(Color::Black)
                         } else {
@@ -1349,44 +1735,99 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 ("> / 1", "ready [>]", false),
                 ("/ / 2", "started [/]", false),
                 ("! / 3", "blocked [!]", false),
-                ("v / 4", "review [?]  (agent stops here; human checks x)", false),
+                (
+                    "v / 4",
+                    "review [?]  (agent stops here; human checks x)",
+                    false,
+                ),
                 ("x / 5", "done [x]  (humans only)", false),
                 ("- / 6", "cancelled [-]", false),
                 ("", "", false),
                 ("TREE", "", false),
                 ("j / k  arrows", "move", false),
                 ("h / l", "fold / expand chain or group", false),
-                ("f", "filter: all → hide done/cancelled → only done/cancelled", false),
+                (
+                    "f",
+                    "filter: all → hide done/cancelled → only done/cancelled",
+                    false,
+                ),
                 ("g / G", "first / last row", false),
                 ("r", "reload from file", false),
                 ("?", "this help", false),
                 ("", "", false),
                 ("TASK ACTIONS", "", false),
                 ("a", "add a new sibling task after the selected node", false),
-                ("A", "add a new first child task under the selected node", false),
+                (
+                    "A",
+                    "add a new first child task under the selected node",
+                    false,
+                ),
                 ("E", "rename the task text (inline id preserved)", false),
                 ("d", "soft-delete: mark [-] cancelled (recoverable)", false),
-                ("D", "hard-delete: remove node + children (asks y; blocked if running)", true),
-                ("e", "open/create the task detail note (in Obsidian / detail view)", false),
+                (
+                    "D",
+                    "hard-delete: remove node + children (asks y; blocked if running)",
+                    true,
+                ),
+                (
+                    "e",
+                    "open/create the task detail note (in Obsidian / detail view)",
+                    false,
+                ),
                 ("c", "comments view; press c there to add a comment", false),
-                ("Enter", "dispatch gate — bind a herdr workspace, then confirm", true),
+                (
+                    "Enter",
+                    "dispatch gate — bind a herdr workspace, then confirm",
+                    true,
+                ),
                 ("", "", false),
                 ("DISPATCH BINDING (where an agent runs)", "", true),
-                ("• resolution order", "task detail frontmatter -> ancestor -> chain config -> default", false),
-                ("• no cwd bound?", "Enter shows open herdr workspaces; pick one to bind it", false),
-                ("• bind writes", "a cwd line into work/roadmap-details/<id>.md", false),
-                ("• safe", "binding never launches an agent; only y on the gate dispatches", false),
+                (
+                    "• resolution order",
+                    "task detail frontmatter -> ancestor -> chain config -> default",
+                    false,
+                ),
+                (
+                    "• no cwd bound?",
+                    "Enter shows open herdr workspaces; pick one to bind it",
+                    false,
+                ),
+                (
+                    "• bind writes",
+                    "a cwd line into work/roadmap-details/<id>.md",
+                    false,
+                ),
+                (
+                    "• safe",
+                    "binding never launches an agent; only y on the gate dispatches",
+                    false,
+                ),
                 ("", "", false),
-                ("CLI", "roadboard where <id> · roadboard bind <id> <cwd> · doctor", false),
+                (
+                    "CLI",
+                    "roadboard where <id> · roadboard bind <id> <cwd> · doctor",
+                    false,
+                ),
             ];
             let mut body = Vec::new();
             for (k, v, hot) in lines_text {
                 if k.is_empty() && v.is_empty() {
                     body.push(Line::from(""));
                 } else if v.is_empty() {
-                    body.push(Line::from(Span::styled(k, Style::default().fg(Color::Blue).add_modifier(Modifier::BOLD))));
+                    body.push(Line::from(Span::styled(
+                        k,
+                        Style::default()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::BOLD),
+                    )));
                 } else {
-                    let st = if hot { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default() };
+                    let st = if hot {
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
                     body.push(Line::from(vec![
                         Span::styled(format!("  {k:<14} "), Style::default().fg(Color::Cyan)),
                         Span::styled(v, st),
@@ -1405,7 +1846,11 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
 
     // Status sits above the legend; a composing/adding input gets its own row.
     let mut extra_idx: Option<usize> = None;
-    if ui.composing.is_some() || ui.adding.is_some() || ui.renaming.is_some() || ui.gate_input.is_some() {
+    if ui.composing.is_some()
+        || ui.adding.is_some()
+        || ui.renaming.is_some()
+        || ui.gate_input.is_some()
+    {
         extra_idx = Some(2);
     }
     let status_idx = 2 + extra_idx.map_or(0, |_| 1);
@@ -1423,21 +1868,33 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             ])
         } else if let Some((typed, child)) = &ui.adding {
             Line::from(vec![
-                Span::styled(if *child { " new child: " } else { " new task: " },
-                    Style::default().fg(Color::Black).bg(Color::Yellow)),
+                Span::styled(
+                    if *child {
+                        " new child: "
+                    } else {
+                        " new task: "
+                    },
+                    Style::default().fg(Color::Black).bg(Color::Yellow),
+                ),
                 Span::raw(typed.clone()),
                 Span::styled("▏", Style::default().fg(Color::Yellow)),
             ])
         } else if let Some((_, typed)) = &ui.renaming {
             Line::from(vec![
-                Span::styled(" rename: ", Style::default().fg(Color::Black).bg(Color::Magenta)),
+                Span::styled(
+                    " rename: ",
+                    Style::default().fg(Color::Black).bg(Color::Magenta),
+                ),
                 Span::raw(typed.clone()),
                 Span::styled("▏", Style::default().fg(Color::Magenta)),
             ])
         } else {
             let typed = ui.composing.clone().unwrap_or_default();
             Line::from(vec![
-                Span::styled(" comment: ", Style::default().fg(Color::Black).bg(Color::Green)),
+                Span::styled(
+                    " comment: ",
+                    Style::default().fg(Color::Black).bg(Color::Green),
+                ),
                 Span::raw(typed),
                 Span::styled("▏", Style::default().fg(Color::Green)),
             ])
@@ -1445,7 +1902,10 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         f.render_widget(Paragraph::new(line), chunks[idx]);
     }
 
-    let status = Paragraph::new(Line::from(Span::styled(&ui.status, Style::default().fg(Color::Black).bg(Color::Cyan))));
+    let status = Paragraph::new(Line::from(Span::styled(
+        &ui.status,
+        Style::default().fg(Color::Black).bg(Color::Cyan),
+    )));
     f.render_widget(status, chunks[status_idx]);
 
     // Persistent key legend (dim), so users always see what state keys do.
@@ -1462,12 +1922,15 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             View::Tree => "state:Space > / ! v x - | f filter | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
-            View::Confirm => "y review prompt · a description · i note · j/k choose · w pin space · b bind cwd · e edit · r reload · q cancel".to_string(),
+            View::Confirm => "y review prompt · a description · i note · j/k choose · w pin space · b bind cwd · m machine · e edit · r reload · q cancel".to_string(),
             View::Prompt => "y/Enter DISPATCH · i note · a description · j/k scroll · r reload · q/h back".to_string(),
             View::Help => "any key closes help".to_string(),
         }
     };
-    let legend = Paragraph::new(Line::from(Span::styled(legend_text, Style::default().fg(Color::DarkGray))));
+    let legend = Paragraph::new(Line::from(Span::styled(
+        legend_text,
+        Style::default().fg(Color::DarkGray),
+    )));
     f.render_widget(legend, chunks[1]);
 
     // Modal cold-start id prompt drawn over everything.
@@ -1484,12 +1947,20 @@ fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize)
     let h = (content_lines + 2).min(area.height.saturating_sub(2));
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 3;
-    let rect = ratatui::layout::Rect { x, y, width: w, height: h };
+    let rect = ratatui::layout::Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
     f.render_widget(Clear, rect);
     let para = Paragraph::new(vec![
         Line::from(Span::styled(
             "Unnumbered tasks detected",
-            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(format!("{n} task(s) on this roadmap have no id yet.")),
@@ -1497,9 +1968,21 @@ fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize)
         Line::from("add children, bind a workspace, or dispatch them."),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" y ", Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " y ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" assign  "),
-            Span::styled(" n ", Style::default().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " n ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" skip  "),
             Span::styled(" q ", Style::default().fg(Color::Black).bg(Color::DarkGray)),
             Span::raw(" quit"),
@@ -1573,11 +2056,19 @@ mod tests {
                 title: "C".into(),
                 line: 0,
                 children: vec![
-                    group(1, "grp", vec![task(Some("r1"), 2, "child", Mark::Started, vec![])]),
+                    group(
+                        1,
+                        "grp",
+                        vec![task(Some("r1"), 2, "child", Mark::Started, vec![])],
+                    ),
                     task(Some("r2"), 3, "solo", Mark::Open, vec![]),
                     task(Some("r3"), 4, "finished", Mark::Done, vec![]),
                     // A group whose every task is done: hidden by Active.
-                    group(5, "done-only", vec![task(Some("r4"), 6, "z", Mark::Cancelled, vec![])]),
+                    group(
+                        5,
+                        "done-only",
+                        vec![task(Some("r4"), 6, "z", Mark::Cancelled, vec![])],
+                    ),
                 ],
             }],
         }
@@ -1586,7 +2077,10 @@ mod tests {
     #[test]
     fn flatten_includes_header_and_all_nodes() {
         let rows = flatten(&sample(), &HashSet::new(), Filter::All);
-        let texts: Vec<_> = rows.iter().map(|r| (&r.text[..], r.depth, r.is_chain)).collect();
+        let texts: Vec<_> = rows
+            .iter()
+            .map(|r| (&r.text[..], r.depth, r.is_chain))
+            .collect();
         assert!(rows[0].is_chain);
         assert!(texts.contains(&("grp", 1, false)));
         assert!(texts.contains(&("child", 2, false)));

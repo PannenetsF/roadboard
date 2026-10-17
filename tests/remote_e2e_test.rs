@@ -1,0 +1,671 @@
+//! End-to-end test of the REMOTE report path against the REAL daemon:
+//!
+//!   shim appends a frame to the remote spool
+//!     → daemon RemoteSupervisor drains over the fake ssh bridge
+//!       → frame token/node validation + nonce dedup
+//!         → loopback Comment/Done daemon arms
+//!           → Obsidian gateway flips the mark in the vault file
+//!
+//! Plus G8 late-done: a run the daemon had marked `lost` is rescued when its
+//! done frame drains within the 24h window.
+//!
+//! The remote host is a temp HOME on THIS Mac (fake ssh executes POSIX scripts
+//! locally); no network, no real sshd, no real Obsidian. Env is process-global
+//! and mutated here, so tests run serialized within the binary.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use roadboard::client::Client;
+use roadboard::herdr_cli::MachineRec;
+use roadboard::protocol::Request;
+use roadboard::remote::SshBridge;
+
+static ENV_MUTEX: Mutex<()> = Mutex::new(());
+
+fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+const ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_STATE_HOME",
+    "ROADBOARD_REMOTE_TICK_MS",
+    "STUB_MACHINE_LIST",
+];
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn new() -> Self {
+        EnvGuard {
+            saved: ENV_VARS.iter().map(|v| (*v, std::env::var_os(v))).collect(),
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in &self.saved {
+            // SAFETY: restoring captured values while holding the env mutex.
+            unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+}
+
+fn write_exec(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// Fake ssh modelling real sshd: strip options + target, join the remote
+/// command argv with spaces, re-parse via `sh -c` (production sends one
+/// POSIX-single-quoted command string).
+const FAKE_SSH: &str = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -O) shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+target=$1; shift
+[ -n "$target" ] || exit 64
+cmd=""
+for w in "$@"; do
+  if [ -z "$cmd" ]; then cmd=$w; else cmd="$cmd $w"; fi
+done
+exec sh -c "$cmd"
+"#;
+
+/// Stub herdr for the remote e2e: catalog is read from the file named in
+/// `STUB_MACHINE_LIST`; status is a real reachable envelope; a forwarded
+/// `--machine fakebox pane list` reports the seeded pane as alive (so boot
+/// adoption keeps the open run) and an empty envelope otherwise.
+const STUB_HERDR: &str = r#"#!/bin/bash
+MACHINE=""
+if [ "$1" = "--machine" ]; then MACHINE="$2"; shift 2; fi
+if [ -z "$MACHINE" ] && [ "$1" = "machine" ] && [ "$2" = "list" ]; then
+  cat "$STUB_MACHINE_LIST"
+  exit 0
+fi
+if [ -z "$MACHINE" ] && [ "$1" = "machine" ] && [ "$2" = "status" ]; then
+  printf '%s\n' '[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","label":"fakebox","status":"reachable"}]'
+  exit 0
+fi
+if [ "$MACHINE" = "fakebox" ] && [ "$1" = "pane" ]; then
+  printf '%s\n' '{"id":2,"result":{"panes":[{"pane_id":"rp1","workspace_id":"ws1","terminal_title":"road-1","cwd":"/repo","agent":"claude","agent_status":"idle","focused":true}]}}'
+  exit 0
+fi
+if [ "$MACHINE" = "fakebox" ]; then
+  printf '%s\n' '{"id":1,"result":{}}'
+  exit 0
+fi
+echo '{"error":{"code":"unknown","message":"stub"}}'
+exit 1
+"#;
+
+struct Scratch {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    socket: PathBuf,
+    roadmap: PathBuf,
+    remote_home: PathBuf,
+    db: PathBuf,
+}
+
+fn setup() -> Scratch {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+
+    // Vault.
+    let work = root.join("vault").join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/roadmap.md"),
+        work.join("roadmap.md"),
+    )
+    .unwrap();
+
+    // Stub binaries: obsidian (offline gateway), herdr, ssh, pgrep.
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_exec(
+        &bin.join("obsidian"),
+        r##"#!/usr/bin/env python3
+import sys, json
+if any(a.startswith("code=") for a in sys.argv[1:]):
+    print("=> " + json.dumps({"ok": True, "via": "stub"}))
+"##,
+    );
+    let machine_json = root.join("machines.json");
+    std::fs::write(
+        &machine_json,
+        r#"[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","label":"fakebox","target":"fakebox","session":"default","enabled":true}]"#,
+    )
+    .unwrap();
+    write_exec(&bin.join("herdr"), STUB_HERDR);
+    write_exec(&bin.join("ssh"), FAKE_SSH);
+    let stub_bin = root.join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).unwrap();
+    write_exec(&stub_bin.join("pgrep"), "#!/bin/sh\nexit 1\n");
+
+    // Remote host dirs.
+    let remote_home = root.join("remote-home");
+    std::fs::create_dir_all(remote_home.join("repo")).unwrap();
+    let remote_state = remote_home.join(".local").join("state");
+    std::fs::create_dir_all(&remote_state).unwrap();
+
+    // Config + env.
+    let cfg_dir = root.join("config").join("roadboard");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "vault_name = \"obsidian\"\npath = \"{}\"\nobsidian_bin = \"{}\"\nherdr_bin = \"{}\"\n",
+            work.join("roadmap.md").display(),
+            bin.join("obsidian").display(),
+            bin.join("herdr").display(),
+        ),
+    )
+    .unwrap();
+
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut new_path = stub_bin.clone().into_os_string();
+    new_path.push(":");
+    new_path.push(&bin);
+    new_path.push(":");
+    new_path.push(old_path);
+    // SAFETY: serialized by ENV_MUTEX.
+    unsafe {
+        std::env::set_var("PATH", &new_path);
+        std::env::set_var("HOME", &remote_home);
+        std::env::set_var("XDG_DATA_HOME", root.join("data"));
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        std::env::set_var("XDG_STATE_HOME", &remote_state);
+        std::env::set_var("ROADBOARD_REMOTE_TICK_MS", "20");
+        std::env::set_var("STUB_MACHINE_LIST", &machine_json);
+    }
+
+    std::thread::spawn(|| {
+        let _ = roadboard::daemon::run();
+    });
+
+    Scratch {
+        socket: root.join("data").join("roadboard").join("roadboard.sock"),
+        roadmap: work.join("roadmap.md"),
+        remote_home,
+        db: root.join("data").join("roadboard").join("roadboard.db"),
+        root,
+        _tmp: tmp,
+    }
+}
+
+fn connect(socket: &Path) -> Client {
+    for _ in 0..100 {
+        if let Ok(c) = Client::connect(socket) {
+            return c;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("daemon socket never appeared: {}", socket.display());
+}
+
+/// Poll `f` until it holds or time out.
+fn wait_until<F: FnMut() -> bool>(mut f: F, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if f() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn fake_machine() -> MachineRec {
+    MachineRec {
+        id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        label: "fakebox".into(),
+        target: "fakebox".into(),
+        session: "default".into(),
+        enabled: true,
+    }
+}
+
+/// The remote XDG-state roadboard base used by discovery (`$XDG_STATE_HOME/
+/// roadboard`, with XDG_STATE_HOME redirected at the fake remote home).
+fn remote_base(s: &Scratch) -> PathBuf {
+    s.remote_home.join(".local").join("state").join("roadboard")
+}
+
+/// Seed an OPEN remote run for `node` directly in the ledger, plus its spool
+/// endpoint; provision the real shim and return run details.
+struct Seeded {
+    run_id: i64,
+    token: String,
+    spool: PathBuf,
+}
+
+fn seed_open_remote_run(s: &Scratch, node: &str, run_id: i64) -> Seeded {
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap(); // register nodes (FK)
+    let token = "0123456789abcdef0123456789abcdef".to_string();
+    let base = remote_base(s);
+    let spool = base.join("spool").join(node);
+    let base_s = base.to_string_lossy().into_owned();
+    let spool_s = spool.to_string_lossy().into_owned();
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,pane_id,\
+             timeout_deadline_ms,herdr_machine,report_token,remote_base) \
+             VALUES(?1,?2,'claude','/repo','{}','p','rp1',NULL,'fakebox',?3,?4)",
+            rusqlite::params![run_id, node, token, base_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO remote_endpoints(machine,node_id,spool_dir,reaped) VALUES('fakebox',?1,?2,0)",
+            rusqlite::params![node, spool_s],
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(&spool).unwrap();
+
+    // Provision the real shim on the "remote" host through the bridge.
+    let bridge = SshBridge::new(s.root.join("ctl"));
+    let m = fake_machine();
+    let rb = bridge.discover(&m).unwrap();
+    bridge.provision(&m, &rb).unwrap();
+    Seeded {
+        run_id,
+        token,
+        spool,
+    }
+}
+
+/// Invoke the provisioned shim "inside a remote pane" with the run's env. The
+/// shim is a local executable on the remote host (never reached over ssh), so
+/// run it directly; the test's HOME/XDG already point at the temp remote host.
+fn run_shim(s: &Scratch, seeded: &Seeded, node: &str, args: &[&str]) {
+    let shim = remote_base(s).join("bin").join("roadboard");
+    let out = std::process::Command::new(shim)
+        .args(args)
+        .env("ROADBOARD_RUN_ID", seeded.run_id.to_string())
+        .env("ROADBOARD_NODE_ID", node)
+        .env("ROADBOARD_TOKEN", &seeded.token)
+        .env("ROADBOARD_SPOOL", &seeded.spool)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "shim exited {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Append a raw frame straight into the live spool (used for frames the shim
+/// CLI can't express, e.g. an attacker-controlled token).
+fn append_raw_frame(spool: &Path, frame: &str) {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(spool.join("spool.ndjson"))
+        .unwrap();
+    writeln!(f, "{frame}").unwrap();
+}
+
+#[test]
+fn remote_comment_and_done_drain_flip_the_vault_mark() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let seeded = seed_open_remote_run(&s, "r1", 101);
+
+    // 1) A remote comment drains through to the ledger.
+    run_shim(&s, &seeded, "r1", &["comment", "remote progress note"]);
+    let mut client = connect(&s.socket);
+    wait_until(
+        || {
+            client
+                .call(&Request::ListComments { id: "r1".into() })
+                .map(|v| v.as_array().is_some_and(|a| a.len() == 1))
+                .unwrap_or(false)
+        },
+        "comment drain",
+    );
+    let comments = client
+        .call(&Request::ListComments { id: "r1".into() })
+        .unwrap();
+    assert_eq!(comments[0]["body"], "remote progress note");
+    assert_eq!(comments[0]["author"], "agent:101");
+
+    // 2) done --outcome ok drains and flips r1 to review (?) — authority stays
+    //    in the vault file, written through the Obsidian gateway.
+    run_shim(
+        &s,
+        &seeded,
+        "r1",
+        &["done", "--outcome", "ok", "--summary", "shipped"],
+    );
+    wait_until(
+        || {
+            std::fs::read_to_string(&s.roadmap)
+                .unwrap()
+                .contains("- [?] task one")
+        },
+        "r1 -> review mark",
+    );
+    // The run is closed with outcome ok.
+    wait_until(
+        || {
+            let conn = rusqlite::Connection::open(&s.db).unwrap();
+            conn.query_row("SELECT status,outcome FROM runs WHERE id=101", [], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, Option<String>>(1).unwrap(),
+                ))
+            })
+            .map(|(st, out)| st == "done" && out.as_deref() == Some("ok"))
+            .unwrap_or(false)
+        },
+        "run 101 finished ok",
+    );
+}
+
+#[test]
+fn duplicate_nonce_is_deduped_and_forged_token_is_dropped() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let seeded = seed_open_remote_run(&s, "r1", 202);
+
+    // One legitimate frame plus a forged frame (bad token) with its own nonce.
+    let frame = r#"{"v":1,"run":202,"node":"r1","seq":1,"nonce":"ffffffffffffffff","ts":1,"verb":"comment","body_b64":"b25jZQ==","tok":"0123456789abcdef0123456789abcdef"}"#;
+    append_raw_frame(&seeded.spool, frame);
+    let forged = r#"{"v":1,"run":202,"node":"r1","seq":2,"nonce":"eeeeeeeeeeeeeeee","ts":2,"verb":"comment","body_b64":"ZmFrZQ==","tok":"00000000000000000000000000000000"}"#;
+    append_raw_frame(&seeded.spool, forged);
+
+    let mut client = connect(&s.socket);
+    wait_until(
+        || {
+            client
+                .call(&Request::ListComments { id: "r1".into() })
+                .map(|v| {
+                    let a = v.as_array().unwrap();
+                    // exactly one agent comment + one system spoof warning
+                    a.len() == 2
+                        && a.iter()
+                            .any(|c| c["body"] == "once" && c["author"] == "agent:202")
+                        && a.iter().any(|c| {
+                            c["author"] == "system"
+                                && c["body"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .contains("mismatched token")
+                        })
+                })
+                .unwrap_or(false)
+        },
+        "dedup + forged-token comments",
+    );
+
+    // A delayed duplicate of the legitimate nonce (leftover drain replay) adds
+    // nothing: nonce — not seq — is the dedup authority.
+    let leftover = seeded.spool.join("spool.ndjson.drain-replay-1");
+    std::fs::write(&leftover, format!("{frame}\n")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let comments = client
+        .call(&Request::ListComments { id: "r1".into() })
+        .unwrap();
+    assert_eq!(
+        comments.as_array().unwrap().len(),
+        2,
+        "replayed nonce must not duplicate"
+    );
+}
+
+#[test]
+fn late_done_rescues_a_lost_run_within_the_window_g8() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+
+    // r2 is a task the daemon had given up on: a terminal `lost` run that ended
+    // recently (no open run, within 24h). Register an endpoint so the
+    // supervisor drains its spool.
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+    let base = remote_base(&s);
+    let spool = base.join("spool").join("r2");
+    std::fs::create_dir_all(&spool).unwrap();
+    let base_s = base.to_string_lossy().into_owned();
+    let spool_s = spool.to_string_lossy().into_owned();
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,status,\
+             started_at,ended_at,outcome,herdr_machine,report_token,remote_base) \
+             VALUES(303,'r2','claude','/repo','{}','p','lost',\
+             datetime('now','-2 hours'),datetime('now','-2 hours'),'timeout',\
+             'fakebox','0123456789abcdef0123456789abcdef',?1)",
+            rusqlite::params![base_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO remote_endpoints(machine,node_id,spool_dir,reaped) VALUES('fakebox','r2',?1,0)",
+            rusqlite::params![spool_s],
+        )
+        .unwrap();
+    }
+    let bridge = SshBridge::new(s.root.join("ctl"));
+    let m = fake_machine();
+    bridge.provision(&m, &bridge.discover(&m).unwrap()).unwrap();
+    let seeded = Seeded {
+        run_id: 303,
+        token: "0123456789abcdef0123456789abcdef".into(),
+        spool: spool.clone(),
+    };
+    run_shim(
+        &s,
+        &seeded,
+        "r2",
+        &[
+            "done",
+            "--outcome",
+            "ok",
+            "--summary",
+            "finished after reconnect",
+        ],
+    );
+
+    // The late done is accepted: mark flips to review and a system note records
+    // the rescue.
+    wait_until(
+        || {
+            std::fs::read_to_string(&s.roadmap)
+                .unwrap()
+                .contains("- [?] ready task")
+        },
+        "r2 late-done -> review mark",
+    );
+    let comments = client
+        .call(&Request::ListComments { id: "r2".into() })
+        .unwrap();
+    assert!(
+        comments.as_array().unwrap().iter().any(|c| c["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("late done received")),
+        "expected late-rescue system comment: {comments}"
+    );
+}
+
+#[test]
+fn old_run_token_cannot_act_on_the_nodes_newer_open_run() {
+    // Security regression (#2/#5): a frame carrying a valid token for an older,
+    // closed run must be dropped once the node has a NEWER open run — never
+    // retargeted onto it by the daemon's stale-run fallback (which would flip
+    // the new run's mark / spoof an agent comment, possibly cross-machine).
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+    let base = remote_base(&s);
+    let spool = base.join("spool").join("r1");
+    std::fs::create_dir_all(&spool).unwrap();
+    let base_s = base.to_string_lossy().into_owned();
+    let spool_s = spool.to_string_lossy().into_owned();
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        // Run 401 ended `failed` with token T1.
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,status,\
+             started_at,ended_at,outcome,herdr_machine,report_token,remote_base) \
+             VALUES(401,'r1','claude','/repo','{}','p','failed',\
+             datetime('now','-1 hour'),datetime('now','-1 hour'),'fail',\
+             'fakebox','11111111111111111111111111111111',?1)",
+            rusqlite::params![base_s],
+        )
+        .unwrap();
+        // Run 402 is the node's CURRENTLY OPEN run with a different token.
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,pane_id,\
+             herdr_machine,report_token,remote_base) \
+             VALUES(402,'r1','claude','/repo','{}','p','rp1',\
+             'fakebox','22222222222222222222222222222222',?1)",
+            rusqlite::params![base_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO remote_endpoints(machine,node_id,spool_dir,reaped) VALUES('fakebox','r1',?1,0)",
+            rusqlite::params![spool_s],
+        )
+        .unwrap();
+    }
+    let bridge = SshBridge::new(s.root.join("ctl"));
+    let m = fake_machine();
+    bridge.provision(&m, &bridge.discover(&m).unwrap()).unwrap();
+
+    // A stale agent on the old run reports a comment AND a successful done,
+    // both valid under token T1.
+    let old = Seeded {
+        run_id: 401,
+        token: "11111111111111111111111111111111".into(),
+        spool: spool.clone(),
+    };
+    run_shim(&s, &old, "r1", &["comment", "spoof from the old run"]);
+    run_shim(
+        &s,
+        &old,
+        "r1",
+        &["done", "--outcome", "ok", "--summary", "hijack"],
+    );
+
+    // Give the supervisor time to drain.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+
+    // The vault mark must NOT have flipped to review, and run 402 stays open
+    // with no agent-authored comment from run 401.
+    let roadmap = std::fs::read_to_string(&s.roadmap).unwrap();
+    assert!(
+        roadmap.contains("- [ ] task one"),
+        "new run must not be completed by the old token:\n{roadmap}"
+    );
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let (status, ended): (String, Option<String>) = conn
+        .query_row("SELECT status,ended_at FROM runs WHERE id=402", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(status, "running", "newer run must stay running");
+    assert!(ended.is_none(), "newer run must not be ended");
+    let agent_comments: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM comments WHERE node_id='r1' AND author LIKE 'agent:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(agent_comments, 0, "no agent comment from the stale run");
+}
+
+#[test]
+fn undeliverable_frame_is_retried_then_quarantined_not_lost_silently() {
+    // #3/#12: a frame whose daemon arm keeps failing (here the node exists in
+    // the ledger/FK but was deleted from the vault, so the Comment arm returns
+    // NotFound) must NOT have its only copy deleted on the first error. It is
+    // retried, then quarantined with a VISIBLE system comment while the run is
+    // left intact — never silently blackholed.
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+    // Register r3 in the ledger directly (FK) WITHOUT it being in the vault.
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        conn.execute(
+            "INSERT INTO nodes(id,kind,chain,ord,indent,mark,text) VALUES('r3','task','C',9,'',' ','x')",
+            [],
+        )
+        .unwrap();
+    }
+    let seeded = seed_open_remote_run(&s, "r3", 606);
+    run_shim(&s, &seeded, "r3", &["comment", "cannot be delivered"]);
+
+    // Past the retry+quarantine window (tick is 20ms, quarantine at 6 tries).
+    wait_until(
+        || {
+            let conn = rusqlite::Connection::open(&s.db).unwrap();
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM comments WHERE node_id='r3' AND author='system'
+                     AND body LIKE '%quarantined%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            n == 1
+        },
+        "quarantine system comment",
+    );
+
+    // The frame was never applied as the requested agent comment…
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let agent_comments: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM comments WHERE node_id='r3' AND author LIKE 'agent:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(agent_comments, 0);
+    // …and the run is still open (a failed report never decides its outcome).
+    let open: Option<String> = conn
+        .query_row("SELECT ended_at FROM runs WHERE id=606", [], |r| r.get(0))
+        .unwrap();
+    assert!(open.is_none(), "run must remain open after quarantine");
+}

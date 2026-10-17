@@ -67,11 +67,17 @@ read_json() {
 JSON
 }
 case "\$1" in
+  --machine)
+    # The sandbox is local-only: remote forwarding is refused.
+    echo "SANDBOX REFUSED: remote --machine dispatch is disabled" >&2; exit 3 ;;
   status|workspace|pane)
     if [ "\$1" = "pane" ] && [ "\$2" = "split" ]; then
       echo "SANDBOX REFUSED: pane split (dispatch disabled)" >&2; exit 3
     fi
     read_json ;;
+  machine)
+    # Empty catalog / no reachable machines: the TUI gate stays on Local.
+    echo '[]' ;;
   agent)
     echo "SANDBOX REFUSED: agent dispatch is disabled" >&2; exit 3 ;;
   *)
@@ -113,7 +119,7 @@ build_if_needed() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   reset) reset ;;
-  doctor|show|tui|pane|set|detail|run|comment|done|runs|comments|where|bind|bind-space|add|rename|delete|desc|preview|skill|daemon)
+  doctor|show|tui|pane|set|detail|run|comment|done|runs|comments|where|bind|bind-machine|bind-space|machine|add|rename|delete|desc|preview|skill|daemon)
     [ -d "$SB" ] || reset
     build_if_needed
     env_sandbox

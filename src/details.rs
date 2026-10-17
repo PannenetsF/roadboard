@@ -79,7 +79,10 @@ fn is_description_heading(line: &str) -> bool {
     // Exactly two hashes: `### Description` is a different heading, not this one.
     t.starts_with("## ")
         && !t.starts_with("###")
-        && t[3..].trim_end_matches('#').trim().eq_ignore_ascii_case("description")
+        && t[3..]
+            .trim_end_matches('#')
+            .trim()
+            .eq_ignore_ascii_case("description")
 }
 
 /// First ATX-heading line at or after `start + 1` that ends the section, with
@@ -102,7 +105,10 @@ fn section_end(lines: &[&str], start: usize) -> usize {
 fn is_atx_heading(line: &str) -> bool {
     let t = line.trim_start();
     let hashes = t.bytes().take_while(|b| *b == b'#').count();
-    (1..=6).contains(&hashes) && t.as_bytes().get(hashes).is_some_and(|b| *b == b' ' || *b == b'\t')
+    (1..=6).contains(&hashes)
+        && t.as_bytes()
+            .get(hashes)
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
 }
 
 /// Replace the `## Description` section body, or append the section at the end.
@@ -204,19 +210,44 @@ pub fn set_binding(
     key: &str,
     value: &str,
 ) -> RoadResult<()> {
-    if !matches!(key, "cwd" | "harness" | "timeout_minutes" | "workspace") {
+    if !matches!(
+        key,
+        "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine"
+    ) {
         return Err(RoadError::Other(format!("unknown binding key {key}")));
+    }
+    set_bindings(gateway, roadmap_abs, id, title, &[(key, value)])
+}
+
+/// Set several scalar frontmatter keys in ONE read-modify-write (used by the
+/// remote TUI bind which records machine+cwd atomically). Only known binding
+/// keys are accepted.
+pub fn set_bindings(
+    gateway: &Gateway,
+    roadmap_abs: &Path,
+    id: &str,
+    title: &str,
+    pairs: &[(&str, &str)],
+) -> RoadResult<()> {
+    for (k, _) in pairs {
+        if !matches!(
+            *k,
+            "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine"
+        ) {
+            return Err(RoadError::Other(format!("unknown binding key {k}")));
+        }
     }
     let rel = rel_path(roadmap_abs, id)?;
     // Ensure the note exists first so we can read-modify-write it.
     gateway.ensure_detail(&rel, &initial_content(id, title))?;
     let abs = gateway.vault_root.join(&rel);
-    let text = std::fs::read_to_string(&abs)?;
-    let updated = upsert_frontmatter(&text, key, value);
-    // Write through the gateway's confined direct path (detail files are normal
-    // vault notes; reuse ensure_detail's confinement by writing the file via a
-    // small gateway helper).
-    gateway.write_detail(&rel, &updated)?;
+    let mut text = std::fs::read_to_string(&abs)?;
+    for (k, v) in pairs {
+        if !v.trim().is_empty() {
+            text = upsert_frontmatter(&text, k, v);
+        }
+    }
+    gateway.write_detail(&rel, &text)?;
     Ok(())
 }
 
@@ -252,7 +283,6 @@ fn upsert_frontmatter(text: &str, key: &str, value: &str) -> String {
     format!("---\n{new_line}\n---\n{text}")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{extract_description, upsert_description_section, upsert_frontmatter};
@@ -265,7 +295,10 @@ mod tests {
         let fm = parse_frontmatter(&out);
         assert_eq!(fm.get("cwd").map(String::as_str), Some("/repo"));
         // list line preserved intact
-        assert!(out.contains("- roadboard-detail"), "list line clobbered: {out}");
+        assert!(
+            out.contains("- roadboard-detail"),
+            "list line clobbered: {out}"
+        );
         // body preserved and closing fence intact
         assert!(out.contains("# Title"), "body lost: {out}");
         assert_eq!(out.matches("---").count(), 2, "fences:\n{out}");
@@ -283,14 +316,20 @@ mod tests {
     fn creates_frontmatter_when_absent() {
         let text = "# Just a heading\n\ntext\n";
         let out = upsert_frontmatter(text, "cwd", "/repo");
-        assert!(out.starts_with("---\ncwd: \"/repo\"\n---\n"), "create failed: {out}");
+        assert!(
+            out.starts_with("---\ncwd: \"/repo\"\n---\n"),
+            "create failed: {out}"
+        );
         assert!(out.contains("# Just a heading"));
     }
 
     #[test]
     fn extracts_description_body_verbatim_until_next_heading() {
         let text = "---\nid: r1\n---\n# Title\n\n## Notes\nkeep out\n\n## Description\nLine one\nLine two\n\n## Other\nnope\n";
-        assert_eq!(extract_description(text).as_deref(), Some("Line one\nLine two"));
+        assert_eq!(
+            extract_description(text).as_deref(),
+            Some("Line one\nLine two")
+        );
     }
 
     #[test]
@@ -299,13 +338,19 @@ mod tests {
         let text = "## Description\nbody\n### Sub\ndeeper\n";
         assert_eq!(extract_description(text).as_deref(), Some("body"));
         // EOF terminates too.
-        assert_eq!(extract_description("## Description\ntail\n").as_deref(), Some("tail"));
+        assert_eq!(
+            extract_description("## Description\ntail\n").as_deref(),
+            Some("tail")
+        );
     }
 
     #[test]
     fn heading_inside_fence_is_ignored() {
         let text = "## Description\n```\n## Description\nfake\n```\nreal body\n## Next\n";
-        assert_eq!(extract_description(text).as_deref(), Some("```\n## Description\nfake\n```\nreal body"));
+        assert_eq!(
+            extract_description(text).as_deref(),
+            Some("```\n## Description\nfake\n```\nreal body")
+        );
     }
 
     #[test]

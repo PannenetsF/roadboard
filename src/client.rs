@@ -28,7 +28,10 @@ impl Client {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Err(RoadError::Protocol(format!("daemon not reachable: {}", last.unwrap())))
+        Err(RoadError::Protocol(format!(
+            "daemon not reachable: {}",
+            last.unwrap()
+        )))
     }
 
     /// Send a request and read frames until the matching response (skipping
@@ -100,6 +103,10 @@ fn request_id(req: &Request) -> u64 {
         Request::PreviewPrompt { .. } => 19,
         Request::BindWorkspace { .. } => 20,
         Request::Hello { .. } => 21,
+        Request::BindMachine { .. } => 22,
+        Request::RemoteStatus => 23,
+        Request::RemoteProvision { .. } => 24,
+        Request::RemoteReap { .. } => 25,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,

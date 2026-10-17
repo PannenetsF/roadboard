@@ -16,6 +16,7 @@ use crate::model::Tree;
 use crate::obsidian::{Edit, Gateway};
 use crate::paths::Paths;
 use crate::prompt;
+use crate::remote::{MachineCatalog, SshBridge};
 use crate::store::Store;
 
 const PANE_PREFIX: &str = "road-";
@@ -26,6 +27,9 @@ pub struct Dispatcher<'a> {
     pub herdr: &'a HerdrCli,
     pub gateway: &'a Gateway,
     pub store: &'a Mutex<Store>,
+    /// Present only when the daemon was wired for remote machines.
+    pub catalog: Option<&'a MachineCatalog>,
+    pub ssh: Option<&'a SshBridge>,
 }
 
 impl<'a> Dispatcher<'a> {
@@ -41,25 +45,35 @@ impl<'a> Dispatcher<'a> {
         cwd_override: Option<&str>,
         resume: bool,
         operator_note: Option<&str>,
+        machine_override: Option<&str>,
     ) -> RoadResult<i64> {
-        let r = tree.find(id).ok_or_else(|| RoadError::NotFound(id.into()))?;
+        let r = tree
+            .find(id)
+            .ok_or_else(|| RoadError::NotFound(id.into()))?;
         if r.node.kind != crate::model::NodeKind::Task {
-            return Err(RoadError::Dispatch("group nodes cannot be dispatched".into()));
+            return Err(RoadError::Dispatch(
+                "group nodes cannot be dispatched".into(),
+            ));
         }
         if stage.is_some_and(|s| s.require_children_done) && r.node.has_open_task_children() {
-            return Err(RoadError::Dispatch("node has unfinished task children".into()));
+            return Err(RoadError::Dispatch(
+                "node has unfinished task children".into(),
+            ));
         }
         if self.store.lock().unwrap().open_run(id)?.is_some() {
             return Err(RoadError::Dispatch("node already has an open run".into()));
         }
 
         // Resolve execution location: own detail frontmatter → ancestor detail
-        // → chain config → global defaults. A per-dispatch CLI --cwd still wins
-        // (explicit operator override).
+        // → chain config → global defaults. Per-dispatch CLI overrides (same
+        // precedence tier) still win.
         let roadmap = self.cfg.path.clone();
         let resolved = crate::binding::resolve(tree, self.cfg, id, &|node_id| {
             crate::paths::detail_path(&roadmap, node_id)
         });
+        let machine = machine_override
+            .map(str::to_string)
+            .or(resolved.machine.clone());
         let cwd = match cwd_override {
             Some(c) => PathBuf::from(c),
             None => resolved
@@ -67,7 +81,10 @@ impl<'a> Dispatcher<'a> {
                 .clone()
                 .ok_or_else(|| RoadError::Dispatch("no cwd resolved; bind one in the detail note/chain config or open the target workspace".into()))?,
         };
-        if !cwd.is_dir() {
+        // Local runs validate against THIS Mac's filesystem. Remote cwds are
+        // validated on the remote host over ssh later (herdr itself does NOT
+        // validate --cwd and silently falls back to $HOME).
+        if machine.is_none() && !cwd.is_dir() {
             return Err(RoadError::Dispatch(format!(
                 "dispatch cwd does not exist: {} — bind a valid cwd in the detail note or chain config",
                 cwd.display()
@@ -88,6 +105,19 @@ impl<'a> Dispatcher<'a> {
         let built = self.build_prompt(tree, id, stage, operator_note, &store)?;
         drop(store);
 
+        if let Some(label) = &machine {
+            return self.dispatch_remote(
+                id,
+                label,
+                harness,
+                timeout_ms,
+                &cwd,
+                &built,
+                resolved.workspace.as_deref(),
+                resume,
+            );
+        }
+
         // Persist the run (with prompt snapshots) before launching anything.
         let run_id = self.store.lock().unwrap().create_run(
             id,
@@ -100,6 +130,9 @@ impl<'a> Dispatcher<'a> {
             None,
             workspace_id,
             Some(timeout_ms),
+            None,
+            None,
+            None,
         )?;
 
         // Write the system-prompt snapshot file (harness --append-system-prompt-file).
@@ -142,17 +175,20 @@ impl<'a> Dispatcher<'a> {
             // still alive. Matching by an exact stored pane_id avoids the
             // road-1 ⊂ road-10 substring collision; we never infer ownership from
             // a terminal title.
-            let prior_pane = self.store.lock().unwrap().last_pane_id(id)?;
+            let prior_pane = self.store.lock().unwrap().last_pane_id(id, None)?;
             let had_prior_pane = prior_pane.is_some();
             // A matched live pane that ALREADY hosts one of our agents is an idle
             // conversation: we continue it with another `agent prompt` and must
             // NOT `agent start` (herdr rejects that with agent_pane_busy). Only a
             // bare shell needs a fresh `agent start`.
             let matched = prior_pane.and_then(|pid| {
-                panes
-                    .iter()
-                    .find(|p| p.pane_id == pid)
-                    .map(|p| (p.pane_id.clone(), !p.agent.is_empty(), p.session_id().map(str::to_string)))
+                panes.iter().find(|p| p.pane_id == pid).map(|p| {
+                    (
+                        p.pane_id.clone(),
+                        !p.agent.is_empty(),
+                        p.session_id().map(str::to_string),
+                    )
+                })
             });
             let (pane_id, reuse_agent_session) = match matched {
                 // Alive pane with an attached agent → continue that session.
@@ -181,7 +217,9 @@ impl<'a> Dispatcher<'a> {
                         };
                         envs.insert("PATH".into(), path);
                     }
-                    let newpane = self.herdr.create_tab(&ws, Some(&cwd), &envs, &label, false)?;
+                    let newpane = self
+                        .herdr
+                        .create_tab(&ws, Some(&cwd), &envs, &label, false)?;
                     (newpane, None)
                 }
             };
@@ -194,9 +232,7 @@ impl<'a> Dispatcher<'a> {
                 agent_args.push("--append-system-prompt-file".into());
                 agent_args.push(sys_file.to_string_lossy().into_owned());
             }
-            if resume
-                && let Some(sid) = self.store.lock().unwrap().last_session_id(id)?
-            {
+            if resume && let Some(sid) = self.store.lock().unwrap().last_session_id(id, None)? {
                 agent_args.push("--resume".into());
                 agent_args.push(sid);
             }
@@ -218,7 +254,9 @@ impl<'a> Dispatcher<'a> {
                 label.clone()
             };
 
-            let session = self.herdr.agent_start(&agent_name, harness, &pane_id, &agent_args)?;
+            let session = self
+                .herdr
+                .agent_start(&agent_name, harness, &pane_id, &agent_args)?;
             Ok((pane_id, label, session))
         })();
 
@@ -235,24 +273,40 @@ impl<'a> Dispatcher<'a> {
                 return Err(e);
             }
         };
-        self.store.lock().unwrap().attach_pane(run_id, &pane_id, &label, session.as_deref())?;
+        self.store
+            .lock()
+            .unwrap()
+            .attach_pane(run_id, &pane_id, &label, session.as_deref())?;
 
         // Submit and wait. A wait timeout does NOT kill the agent: mark the run
         // lost and leave the agent visible for a human to take over.
         let deadline = std::time::Duration::from_millis(timeout_ms.max(1) as u64);
-        match self.herdr.agent_prompt_wait(&pane_id, &built.prompt, deadline) {
+        match self
+            .herdr
+            .agent_prompt_wait(&pane_id, &built.prompt, deadline)
+        {
             Ok(state) => {
                 if state == "blocked" {
                     self.store.lock().unwrap().add_comment(
-                        id, Some(run_id), "system",
+                        id,
+                        Some(run_id),
+                        "system",
                         "agent reported blocked without calling roadboard done",
                     )?;
                 }
             }
             Err(e) => {
-                self.store.lock().unwrap().add_comment(id, Some(run_id), "system", &format!("wait ended: {e}"))?;
+                self.store.lock().unwrap().add_comment(
+                    id,
+                    Some(run_id),
+                    "system",
+                    &format!("wait ended: {e}"),
+                )?;
                 self.store.lock().unwrap().finish_run(
-                    run_id, "lost", Some("timeout"), Some("wait timeout; agent left running"),
+                    run_id,
+                    "lost",
+                    Some("timeout"),
+                    Some("wait timeout; agent left running"),
                 )?;
             }
         }
@@ -316,16 +370,31 @@ impl<'a> Dispatcher<'a> {
         require_children: bool,
     ) -> RoadResult<()> {
         let tree = crate::reconcile::load(&self.cfg.path)?.tree;
-        let r = tree.find(id).ok_or_else(|| RoadError::NotFound(id.into()))?;
+        let r = tree
+            .find(id)
+            .ok_or_else(|| RoadError::NotFound(id.into()))?;
         if ok && require_children && r.node.has_open_task_children() {
-            return Err(RoadError::Dispatch("cannot complete: unfinished children".into()));
+            return Err(RoadError::Dispatch(
+                "cannot complete: unfinished children".into(),
+            ));
         }
         // Success → review (?) — a human checks the final box. Failure → blocked (!).
         let mark = if ok { '?' } else { '!' };
         let cur = r.node.mark.as_ref().map(crate::model::Mark::as_char);
-        self.gateway.apply(&[Edit::SetMark { anchor: id.into(), expected: cur, mark }])?;
-        let (status, outcome) = if ok { ("done", "ok") } else { ("failed", "fail") };
-        self.store.lock().unwrap().finish_run(run_id, status, Some(outcome), summary)?;
+        self.gateway.apply(&[Edit::SetMark {
+            anchor: id.into(),
+            expected: cur,
+            mark,
+        }])?;
+        let (status, outcome) = if ok {
+            ("done", "ok")
+        } else {
+            ("failed", "fail")
+        };
+        self.store
+            .lock()
+            .unwrap()
+            .finish_run(run_id, status, Some(outcome), summary)?;
         Ok(())
     }
 
@@ -334,43 +403,399 @@ impl<'a> Dispatcher<'a> {
     /// cwd is the longest prefix (e.g. the repo root for a worktree target).
     /// Returns None when no open workspace matches.
     pub fn workspace_for_cwd(&self, cwd: &std::path::Path) -> RoadResult<Option<String>> {
-        let panes = self.herdr.panes(None)?;
-        // Exact match first.
-        if let Some(p) = panes.iter().find(|p| std::path::Path::new(&p.cwd) == cwd) {
-            return Ok(Some(p.workspace_id.clone()));
-        }
-        // Longest cwd-prefix match (dispatch cwd is inside that pane's tree).
-        let mut best: Option<(usize, String)> = None;
-        for p in &panes {
-            let pc = std::path::Path::new(&p.cwd);
-            if cwd.starts_with(pc) {
-                let len = p.cwd.len();
-                if best.as_ref().is_none_or(|(l, _)| len > *l) {
-                    best = Some((len, p.workspace_id.clone()));
-                }
-            }
-        }
-        Ok(best.map(|(_, ws)| ws))
+        workspace_for_cwd_on(self.herdr, cwd)
     }
 
     /// Distinct open workspaces with one representative cwd each, for the
     /// "pick a space to bind" prompt. Best-effort: returns [] when herdr is
     /// unavailable.
     pub fn open_workspaces(&self) -> Vec<OpenWorkspace> {
-        let panes = match self.herdr.panes(None) {
-            Ok(p) => p,
-            Err(_) => return Vec::new(),
-        };
-        let mut out: Vec<OpenWorkspace> = Vec::new();
-        for p in panes {
-            if p.cwd.is_empty() || out.iter().any(|w: &OpenWorkspace| w.workspace_id == p.workspace_id) {
-                continue;
+        open_workspaces_on(self.herdr)
+    }
+}
+
+// ---- herdr-scoped workspace helpers (work for local AND remote clients) ----
+
+fn workspace_for_cwd_on(hc: &HerdrCli, cwd: &std::path::Path) -> RoadResult<Option<String>> {
+    let panes = hc.panes(None)?;
+    if let Some(p) = panes.iter().find(|p| std::path::Path::new(&p.cwd) == cwd) {
+        return Ok(Some(p.workspace_id.clone()));
+    }
+    let mut best: Option<(usize, String)> = None;
+    for p in &panes {
+        let pc = std::path::Path::new(&p.cwd);
+        if cwd.starts_with(pc) {
+            let len = p.cwd.len();
+            if best.as_ref().is_none_or(|(l, _)| len > *l) {
+                best = Some((len, p.workspace_id.clone()));
             }
-            let label = p.terminal_title.clone();
-            out.push(OpenWorkspace { workspace_id: p.workspace_id.clone(), cwd: p.cwd.clone(), focused: p.focused, label });
         }
-        out.sort_by(|a, b| b.focused.cmp(&a.focused).then_with(|| a.workspace_id.cmp(&b.workspace_id)));
-        out
+    }
+    Ok(best.map(|(_, ws)| ws))
+}
+
+pub(crate) fn open_workspaces_on(hc: &HerdrCli) -> Vec<OpenWorkspace> {
+    let panes = match hc.panes(None) {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let mut out: Vec<OpenWorkspace> = Vec::new();
+    for p in panes {
+        if p.cwd.is_empty()
+            || out
+                .iter()
+                .any(|w: &OpenWorkspace| w.workspace_id == p.workspace_id)
+        {
+            continue;
+        }
+        out.push(OpenWorkspace {
+            workspace_id: p.workspace_id.clone(),
+            cwd: p.cwd.clone(),
+            focused: p.focused,
+            label: p.terminal_title.clone(),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.focused
+            .cmp(&a.focused)
+            .then_with(|| a.workspace_id.cmp(&b.workspace_id))
+    });
+    out
+}
+
+/// Remote cwd matching is string-based (the path does not exist on this Mac):
+/// exact, else longest-prefix over the REMOTE panes' cwds. The bound cwd may
+/// be `~`/`~/x`; herdr reports absolute pane cwds, so expand the tilde against
+/// the discovered remote HOME before comparing (the raw value is still what
+/// gets sent on the wire).
+pub(crate) fn remote_workspace_for_cwd(
+    hc: &HerdrCli,
+    cwd: &str,
+    remote_home: Option<&str>,
+) -> RoadResult<Option<String>> {
+    let cwd_raw = cwd.trim_end_matches('/');
+    let expanded = remote_home
+        .map(|h| crate::remote::expand_remote_tilde(cwd_raw, h))
+        .unwrap_or_else(|| cwd_raw.to_string());
+    let cwd = expanded.trim_end_matches('/');
+    let panes = hc.panes(None)?;
+    if let Some(p) = panes.iter().find(|p| p.cwd.trim_end_matches('/') == cwd) {
+        return Ok(Some(p.workspace_id.clone()));
+    }
+    let mut best: Option<(usize, String)> = None;
+    for p in &panes {
+        let pc = p.cwd.trim_end_matches('/');
+        if cwd.starts_with(&format!("{pc}/")) || cwd == pc {
+            let len = pc.len();
+            if best.as_ref().is_none_or(|(l, _)| len > *l) {
+                best = Some((len, p.workspace_id.clone()));
+            }
+        }
+    }
+    Ok(best.map(|(_, ws)| ws))
+}
+
+impl<'a> Dispatcher<'a> {
+    /// Remote dispatch path. Mirrors the local flow but targets a remote herdr
+    /// server, validates the cwd over ssh, stages the system prompt remotely,
+    /// and injects the spool/token env (no local socket). Everything after the
+    /// run row is created runs inside a cancel-on-failure closure, matching the
+    /// local contract.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_remote(
+        &self,
+        id: &str,
+        label: &str,
+        harness: &str,
+        timeout_ms: i64,
+        cwd: &std::path::Path,
+        built: &prompt::BuiltPrompt,
+        pinned_workspace: Option<&str>,
+        resume: bool,
+    ) -> RoadResult<i64> {
+        let (catalog, ssh) = match (self.catalog, self.ssh) {
+            (Some(c), Some(s)) => (c, s),
+            _ => {
+                return Err(RoadError::Dispatch(
+                    "remote support is not wired in this daemon".into(),
+                ));
+            }
+        };
+        // Hard-resolve the machine BEFORE creating a run row.
+        let m = catalog.resolve(label)?;
+        if !HerdrCli::machine_status(&self.cfg.herdr_bin, &m.label).unwrap_or(false) {
+            return Err(RoadError::Herdr(format!(
+                "machine {} unreachable; reconnect with `herdr machine reconnect {}`",
+                m.label, m.label
+            )));
+        }
+        let rb = ssh.discover(&m)?;
+        // Cache discovery for the supervisor.
+        let _ = self
+            .store
+            .lock()
+            .unwrap()
+            .cache_machine(&crate::store::MachineCacheRow {
+                label: m.label.clone(),
+                profile_id: Some(m.id.clone()),
+                target: Some(m.target.clone()),
+                remote_home: Some(rb.home.clone()),
+                remote_base: Some(rb.base.clone()),
+                login_path: Some(rb.login_path.clone()),
+            });
+        // Provision the shim+skill and validate the REMOTE cwd before any run.
+        ssh.provision(&m, &rb)?;
+
+        let cwd_str = cwd.to_string_lossy();
+        if !ssh.cwd_exists(&m, &cwd_str)? {
+            return Err(RoadError::Dispatch(format!(
+                "remote cwd does not exist on {}: {cwd_str}",
+                m.label
+            )));
+        }
+
+        let token = crate::remote::new_token()?;
+        let run_id = self.store.lock().unwrap().create_run(
+            id,
+            "run",
+            harness,
+            &cwd_str,
+            &serde_json::to_string(&self.cfg.dispatch.extra_agent_args).unwrap_or_default(),
+            &built.prompt,
+            built.system.as_deref(),
+            None,
+            None,
+            Some(timeout_ms),
+            Some(&m.label),
+            Some(&token),
+            Some(&rb.base),
+        )?;
+
+        // Stage the system prompt on the REMOTE host (the harness reads a
+        // remote path; the Mac snapshot file is unusable there).
+        let prepared = ssh.prepare_run(&m, &rb, id, run_id, built.system.as_deref())?;
+        let _ = self
+            .store
+            .lock()
+            .unwrap()
+            .endpoint_upsert(&m.label, id, &prepared.spool);
+
+        let hc = self.herdr.clone().with_machine(m.label.clone());
+
+        let launch: RoadResult<(String, String, Option<String>)> = (|| {
+            // Fail-closed bring-up (G4): shim + a no-op remote call succeed.
+            ssh.bringup_probe(&m, &rb)?;
+
+            // Workspace resolution against the REMOTE server. The client's
+            // HERDR_WORKSPACE_ID is deliberately ignored (it is a LOCAL id).
+            let ws = match pinned_workspace {
+                Some(w) => {
+                    let known: Vec<String> = hc
+                        .workspaces()?
+                        .into_iter()
+                        .map(|w| w.workspace_id)
+                        .collect();
+                    if !known.iter().any(|x| x == w) {
+                        return Err(RoadError::Herdr(format!(
+                            "pinned workspace {w:?} not open on {}; open: {}",
+                            m.label,
+                            known.join(", ")
+                        )));
+                    }
+                    w.to_string()
+                }
+                None => remote_workspace_for_cwd(&hc, &cwd_str, Some(&rb.home))?
+                    .or_else(|| hc.focused_workspace().ok().flatten())
+                    .ok_or_else(|| {
+                        RoadError::Herdr(format!(
+                            "no open workspace on {} matches {cwd_str}",
+                            m.label
+                        ))
+                    })?,
+            };
+
+            let label2 = format!("{PANE_PREFIX}{}", id.trim_start_matches('r'));
+            let prior_pane = self
+                .store
+                .lock()
+                .unwrap()
+                .last_pane_id(id, Some(&m.label))?;
+            let had_prior_pane = prior_pane.is_some();
+            let matched = prior_pane.and_then(|pid| {
+                hc.panes(Some(&ws))
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.pane_id == pid)
+                    .map(|p| {
+                        (
+                            p.pane_id.clone(),
+                            !p.agent.is_empty(),
+                            p.session_id().map(str::to_string),
+                        )
+                    })
+            });
+            let (pane_id, reuse_agent_session) = match matched {
+                Some((pid, true, sess)) => (pid, sess),
+                Some((pid, false, _)) => (pid, None),
+                None => {
+                    let mut envs = HashMap::new();
+                    envs.insert("ROADBOARD_NODE_ID".into(), id.to_string());
+                    envs.insert("ROADBOARD_RUN_ID".into(), run_id.to_string());
+                    envs.insert("ROADBOARD_TOKEN".into(), token.clone());
+                    envs.insert("ROADBOARD_SPOOL".into(), prepared.spool.clone());
+                    // Prepend the remote roadboard bin to the DISCOVERED login
+                    // PATH (never a fixed list — G3 preserves nix-profile).
+                    let path = format!("{}/bin:{}", rb.base, rb.login_path);
+                    envs.insert("PATH".into(), path);
+                    let newpane = hc.create_tab(
+                        &ws,
+                        Some(std::path::Path::new(&cwd_str[..])),
+                        &envs,
+                        &label2,
+                        false,
+                    )?;
+
+                    // G4: herdr silently falls back to $HOME for a bad cwd.
+                    // Confirm the new pane really landed in the intended dir.
+                    let actual = hc
+                        .panes(Some(&ws))?
+                        .into_iter()
+                        .find(|p| p.pane_id == newpane)
+                        .map(|p| p.cwd)
+                        .unwrap_or_default();
+                    if !ssh.cwd_guard(&rb.home, &cwd_str, &actual) {
+                        let _ = hc.close_pane(&newpane);
+                        return Err(RoadError::Herdr(format!(
+                            "remote tab landed in {actual:?}, not {cwd_str:?} (cwd guard); tab closed"
+                        )));
+                    }
+                    (newpane, None)
+                }
+            };
+
+            let mut agent_args = self.cfg.dispatch.extra_agent_args.clone();
+            if let Some(staged) = &prepared.staged {
+                agent_args.push("--append-system-prompt-file".into());
+                agent_args.push(staged.clone());
+            }
+            if resume
+                && let Some(sid) = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .last_session_id(id, Some(&m.label))?
+            {
+                agent_args.push("--resume".into());
+                agent_args.push(sid);
+            }
+            if let Some(sess) = reuse_agent_session {
+                return Ok((pane_id, label2, Some(sess)));
+            }
+            let agent_name = if had_prior_pane {
+                format!("{label2}-{run_id}")
+            } else {
+                label2.clone()
+            };
+            let session = hc.agent_start(&agent_name, harness, &pane_id, &agent_args)?;
+            Ok((pane_id, label2, session))
+        })();
+
+        let (pane_id, pane_label, session) = match launch {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.store.lock().unwrap().finish_run(
+                    run_id,
+                    "cancelled",
+                    Some("cancelled"),
+                    Some(&format!("launch failed: {e}")),
+                );
+                return Err(e);
+            }
+        };
+        self.store.lock().unwrap().attach_pane(
+            run_id,
+            &pane_id,
+            &pane_label,
+            session.as_deref(),
+        )?;
+
+        // Submit WITHOUT --wait and poll the remote pane status. A long blocking
+        // wait over the ssh bridge can be torn down on idle and falsely mark a
+        // healthy agent lost.
+        if let Err(e) = hc.agent_prompt_nowait(&pane_id, &built.prompt) {
+            self.store.lock().unwrap().finish_with_comment(
+                run_id,
+                id,
+                "lost",
+                Some("timeout"),
+                Some("prompt submission failed"),
+                &format!("agent prompt failed: {e}; agent/tab left for inspection"),
+            )?;
+            return Ok(run_id);
+        }
+
+        let deadline = std::time::Duration::from_millis(timeout_ms.max(1) as u64);
+        let started = std::time::Instant::now();
+        // First poll 5s after submission, then every 10s. Tests override with
+        // ROADBOARD_REMOTE_POLL_MS so the settle loop doesn't burn real seconds.
+        let mut interval = remote_poll_interval(5_000);
+        let mut failed_probes = 0u32;
+        loop {
+            std::thread::sleep(interval);
+            interval = remote_poll_interval(10_000);
+            match hc
+                .panes(None)
+                .map(|ps| ps.into_iter().find(|p| p.pane_id == pane_id))
+            {
+                Ok(Some(p)) => {
+                    failed_probes = 0;
+                    match p.agent_status.as_str() {
+                        "idle" | "done" => return Ok(run_id),
+                        "blocked" => {
+                            self.store.lock().unwrap().add_comment(
+                                id,
+                                Some(run_id),
+                                "system",
+                                "agent reported blocked without calling roadboard done",
+                            )?;
+                            return Ok(run_id);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    failed_probes += 1;
+                    if started.elapsed() >= deadline {
+                        if failed_probes >= 6 {
+                            // Contact lost: keep the run OPEN; the supervisor
+                            // drains the agent's eventual reports on reconnect.
+                            self.store.lock().unwrap().add_comment(
+                                id, Some(run_id), "system",
+                                "contact with the remote machine was lost near the deadline; \
+                                 run stays open and agent reports will still be ingested on reconnect",
+                            )?;
+                            return Ok(run_id);
+                        }
+                        self.store.lock().unwrap().finish_run(
+                            run_id,
+                            "lost",
+                            Some("timeout"),
+                            Some("wait timeout; agent left running"),
+                        )?;
+                        return Ok(run_id);
+                    }
+                }
+            }
+            if started.elapsed() >= deadline {
+                self.store.lock().unwrap().finish_run(
+                    run_id,
+                    "lost",
+                    Some("timeout"),
+                    Some("wait timeout; agent left running"),
+                )?;
+                return Ok(run_id);
+            }
+        }
     }
 }
 
@@ -381,4 +806,15 @@ pub struct OpenWorkspace {
     pub cwd: String,
     pub focused: bool,
     pub label: String,
+}
+
+/// Poll cadence for the remote agent-settle loop. Defaults to 5s for the first
+/// poll and 10s subsequently; `ROADBOARD_REMOTE_POLL_MS` shrinks BOTH for tests.
+fn remote_poll_interval(default_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var("ROADBOARD_REMOTE_POLL_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default_ms),
+    )
 }

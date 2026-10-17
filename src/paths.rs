@@ -14,7 +14,9 @@ pub struct Paths {
 
 impl Default for Paths {
     fn default() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
         let data_dir = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local").join("share"))
@@ -23,7 +25,10 @@ impl Default for Paths {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"))
             .join("roadboard");
-        Paths { data_dir, config_dir }
+        Paths {
+            data_dir,
+            config_dir,
+        }
     }
 }
 
@@ -55,10 +60,17 @@ impl Paths {
     }
     /// Per-run system-prompt snapshot, kept outside the vault.
     pub fn run_prompt(&self, run_id: i64) -> PathBuf {
-        self.data_dir.join("prompts").join(format!("run-{run_id}.md"))
+        self.data_dir
+            .join("prompts")
+            .join(format!("run-{run_id}.md"))
     }
     pub fn log_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
+    }
+    /// 0700 dir holding roadboard's OWN ssh ControlMaster sockets (deliberately
+    /// separate from herdr's private `/tmp/hssh-*` master).
+    pub fn ssh_dir(&self) -> PathBuf {
+        self.data_dir.join("ssh")
     }
 
     /// Create the data/config/prompt/log dirs (idempotent).
@@ -67,6 +79,7 @@ impl Paths {
             &self.data_dir,
             &self.config_dir,
             &self.data_dir.join("prompts"),
+            &self.ssh_dir(),
             &self.log_dir(),
         ] {
             std::fs::create_dir_all(d)?;
@@ -83,14 +96,21 @@ impl Paths {
 
 /// Default vault config path used when config.toml omits `path`.
 pub fn default_vault_path() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Documents").join("obsidian").join("work").join("roadmap.md")
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join("Documents")
+        .join("obsidian")
+        .join("work")
+        .join("roadmap.md")
 }
 
 /// Default working directory for dispatched agents (work code lives outside the
 /// vault).
 pub fn default_cwd() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     home.join("Documents").join("workspace")
 }
 

@@ -34,7 +34,8 @@ fn open_store() -> (Store, TempDir, PathBuf) {
 /// A short-lived second connection to the same DB, for "manual" assertions.
 fn probe(path: &Path) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(path).expect("probe open");
-    conn.busy_timeout(Duration::from_secs(5)).expect("probe busy_timeout");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("probe busy_timeout");
     conn
 }
 
@@ -73,7 +74,9 @@ fn index_exists(path: &Path, name: &str) -> bool {
 
 fn parent_of(path: &Path, id: &str) -> Option<String> {
     probe(path)
-        .query_row("SELECT parent_id FROM nodes WHERE id=?1", [id], |r| r.get(0))
+        .query_row("SELECT parent_id FROM nodes WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
         .expect("query parent_id")
 }
 
@@ -102,18 +105,21 @@ fn schema_initializes_once_and_is_idempotent_on_reopen() {
     // First open: schema created, version recorded, core objects present.
     {
         let _store = Store::open(&path).expect("first open");
-        assert_eq!(schema_version(&path).as_deref(), Some("1"));
+        assert_eq!(schema_version(&path).as_deref(), Some("2"));
         for tbl in ["meta", "nodes", "runs", "comments", "file_revs"] {
             assert!(table_exists(&path, tbl), "table {tbl} missing after init");
         }
-        assert!(index_exists(&path, "idx_runs_one_open"), "partial unique index missing");
+        assert!(
+            index_exists(&path, "idx_runs_one_open"),
+            "partial unique index missing"
+        );
         assert!(index_exists(&path, "idx_nodes_parent"));
     }
 
     // Reopen: no error, version unchanged, objects not duplicated.
     {
         let _store = Store::open(&path).expect("reopen");
-        assert_eq!(schema_version(&path).as_deref(), Some("1"));
+        assert_eq!(schema_version(&path).as_deref(), Some("2"));
         for tbl in ["meta", "nodes", "runs", "comments", "file_revs"] {
             assert!(table_exists(&path, tbl), "table {tbl} missing after reopen");
         }
@@ -127,15 +133,12 @@ fn migration_path_future_version_is_rejected() {
     // Establish a v1 DB.
     {
         let _store = Store::open(&path).expect("init v1");
-        assert_eq!(schema_version(&path).as_deref(), Some("1"));
+        assert_eq!(schema_version(&path).as_deref(), Some("2"));
     }
 
     // Simulate a newer binary having stamped a future schema version.
     let n = probe(&path)
-        .execute(
-            "UPDATE meta SET value='99' WHERE key='schema_version'",
-            [],
-        )
+        .execute("UPDATE meta SET value='99' WHERE key='schema_version'", [])
         .expect("bump schema_version");
     assert_eq!(n, 1);
 
@@ -147,6 +150,192 @@ fn migration_path_future_version_is_rejected() {
         }
         Ok(_) => panic!("future schema version must be rejected"),
     }
+}
+
+/// The exact v1 DDL (pre-remote-machines), kept verbatim so the v1→v2
+/// migration is exercised against the real historical shape — including its
+/// pre-existing rows, which must survive.
+const V1_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nodes (
+  id            TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL DEFAULT 'task',
+  chain         TEXT NOT NULL,
+  parent_id     TEXT REFERENCES nodes(id),
+  ord           INTEGER NOT NULL,
+  line_no       INTEGER,
+  indent        TEXT NOT NULL DEFAULT '',
+  mark           TEXT NOT NULL DEFAULT ' ',
+  text          TEXT NOT NULL,
+  detail_path   TEXT,
+  current_stage TEXT,
+  first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  seen_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id, ord);
+CREATE TABLE IF NOT EXISTS runs (
+  id                      INTEGER PRIMARY KEY,
+  node_id                 TEXT NOT NULL REFERENCES nodes(id),
+  stage                   TEXT NOT NULL DEFAULT 'run',
+  harness                 TEXT NOT NULL,
+  cwd                     TEXT,
+  argv_json               TEXT NOT NULL,
+  prompt_snapshot         TEXT NOT NULL,
+  system_prompt_snapshot  TEXT,
+  detail_snapshot         TEXT,
+  herdr_workspace_id      TEXT,
+  pane_id                 TEXT,
+  pane_label              TEXT,
+  session_id              TEXT,
+  status                  TEXT NOT NULL DEFAULT 'running'
+                            CHECK (status IN ('running','done','failed','cancelled','lost')),
+  started_at              TEXT NOT NULL DEFAULT (datetime('now')),
+  timeout_deadline_ms     INTEGER,
+  timeout_paused_at_ms    INTEGER,
+  ended_at                TEXT,
+  outcome                 TEXT CHECK (outcome IN (NULL,'ok','fail','cancelled','lost','timeout')),
+  result_summary          TEXT,
+  log_path                TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_open ON runs(node_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_runs_node ON runs(node_id, started_at);
+CREATE TABLE IF NOT EXISTS comments (
+  id         INTEGER PRIMARY KEY,
+  node_id    TEXT NOT NULL REFERENCES nodes(id),
+  run_id     INTEGER REFERENCES runs(id),
+  author     TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_comments_node ON comments(node_id, created_at);
+CREATE TABLE IF NOT EXISTS file_revs (
+  mtime_ms INTEGER NOT NULL,
+  size     INTEGER NOT NULL,
+  sha256   TEXT NOT NULL,
+  source   TEXT NOT NULL,
+  parsed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"#;
+
+#[test]
+fn migration_v1_to_v2_preserves_rows_and_adds_remote_objects() {
+    let (_dir, path) = temp_db();
+
+    // Build a genuine v1 database: DDL + stamp + one open local run.
+    {
+        let conn = probe(&path);
+        conn.execute_batch(V1_SCHEMA).expect("seed v1 schema");
+        conn.execute(
+            "INSERT INTO meta(key,value) VALUES('schema_version','1')",
+            [],
+        )
+        .expect("stamp v1");
+        conn.execute(
+            "INSERT INTO nodes(id,kind,chain,ord,indent,mark,text)
+             VALUES('r1','task','C',0,'',' ','old task')",
+            [],
+        )
+        .expect("seed node");
+        conn.execute(
+            "INSERT INTO runs(node_id,harness,cwd,argv_json,prompt_snapshot,pane_id)
+             VALUES('r1','claude','/tmp','[]','prompt','w3:p1')",
+            [],
+        )
+        .expect("seed open run");
+    }
+
+    // Opening migrates once…
+    {
+        let store = Store::open(&path).expect("migrating open");
+        assert_eq!(schema_version(&path).as_deref(), Some("2"));
+        // …and the historical local run survives, machine-scoped NULL.
+        let run = store
+            .get_run(1)
+            .expect("query migrated run")
+            .expect("run 1 exists");
+        assert_eq!(run.node_id, "r1");
+        assert!(
+            run.machine.is_none(),
+            "old run must be local: {:?}",
+            run.machine
+        );
+        // Local-only identity lookups still find it (NULL-safe scoping).
+        assert_eq!(
+            store
+                .last_pane_id("r1", None)
+                .expect("last pane")
+                .as_deref(),
+            Some("w3:p1")
+        );
+        assert_eq!(
+            store
+                .last_pane_id("r1", Some("ec2-fyq"))
+                .expect("remote pane lookup"),
+            None,
+            "a remote machine must never match a local pane id",
+        );
+    }
+
+    // New remote objects exist and are functional (nonce dedup).
+    {
+        let store = Store::open(&path).expect("reopen v2");
+        assert!(table_exists(&path, "remote_endpoints"));
+        assert!(table_exists(&path, "remote_reports"));
+        assert!(table_exists(&path, "machines"));
+        assert!(!store.report_seen(1, "abc123").expect("first nonce unseen"));
+        assert!(store.report_seen(1, "abc123").expect("second nonce dup"));
+        // Reopen stays v2 (idempotent, no error).
+    }
+    assert_eq!(schema_version(&path).as_deref(), Some("2"));
+}
+
+#[test]
+fn boot_reset_clears_only_unconfirmed_report_nonces() {
+    let (store, _dir, path) = open_store();
+    store
+        .upsert_node("r1", "task", "C", None, 0, 0, "", ' ', "t")
+        .unwrap();
+    // Four runs: open; recent `lost`; old `lost` (>24h); normally done.
+    let conn = probe(&path);
+    conn.execute(
+        "INSERT INTO runs(id,node_id,harness,argv_json,prompt_snapshot,status,\
+         started_at,ended_at,outcome,herdr_machine)
+         VALUES (1,'r1','c','{}','p','running',datetime('now'),NULL,NULL,'m'),
+                (2,'r1','c','{}','p','lost',datetime('now','-2 hours'),\
+                 datetime('now','-2 hours'),'timeout','m'),
+                (3,'r1','c','{}','p','lost',datetime('now','-30 hours'),\
+                 datetime('now','-30 hours'),'timeout','m'),
+                (4,'r1','c','{}','p','done',datetime('now','-1 hour'),\
+                 datetime('now','-1 hour'),'ok','m')",
+        [],
+    )
+    .unwrap();
+    for id in 1..=4 {
+        conn.execute(
+            "INSERT INTO remote_reports(run_id,nonce) VALUES(?1,'n')",
+            [id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let cleared = store.reset_unconfirmed_reports().expect("reset");
+    assert_eq!(cleared, 2, "open + recent-lost nonces are cleared");
+
+    let conn = probe(&path);
+    let remaining: Vec<i64> = conn
+        .prepare("SELECT run_id FROM remote_reports ORDER BY run_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // Old-lost and normally-done runs keep their nonces (replays are acks).
+    assert_eq!(remaining, vec![3, 4]);
 }
 
 // ---- node registry ---------------------------------------------------------
@@ -162,7 +351,10 @@ fn upsert_node_insert_vs_update_and_seen_timestamps() {
     assert!(is_new, "first upsert must report new");
     let (first_seen, seen_insert) = read_seen(&path, "r1");
     assert!(!first_seen.is_empty());
-    assert_eq!(first_seen, seen_insert, "on insert, seen_at == first_seen_at");
+    assert_eq!(
+        first_seen, seen_insert,
+        "on insert, seen_at == first_seen_at"
+    );
 
     // Let the wall clock advance so a seen_at refresh is observable.
     std::thread::sleep(Duration::from_millis(1100));
@@ -170,11 +362,24 @@ fn upsert_node_insert_vs_update_and_seen_timestamps() {
     // Second sighting: not new, snapshot overwritten, first_seen preserved,
     // seen_at refreshed.
     let is_new = store
-        .upsert_node("r1", "task", "Chain", None, 0, 9, "\t", 'x', "do thing (edited)")
+        .upsert_node(
+            "r1",
+            "task",
+            "Chain",
+            None,
+            0,
+            9,
+            "\t",
+            'x',
+            "do thing (edited)",
+        )
         .expect("update");
     assert!(!is_new, "second upsert must report existing");
     let (first_seen_2, seen_update) = read_seen(&path, "r1");
-    assert_eq!(first_seen_2, first_seen, "first_seen_at must be preserved across update");
+    assert_eq!(
+        first_seen_2, first_seen,
+        "first_seen_at must be preserved across update"
+    );
     assert!(
         seen_update > seen_insert,
         "seen_at should refresh on update: {seen_insert} -> {seen_update}"
@@ -218,13 +423,17 @@ fn reconcile_tree_survives_reparse() {
     let (store, _dir, path) = open_store();
 
     let doc1 = include_str!("fixtures/store/reparse_v1.md");
-    store.reconcile_tree(&parser::parse(doc1)).expect("reconcile 1");
+    store
+        .reconcile_tree(&parser::parse(doc1))
+        .expect("reconcile 1");
     assert_eq!(parent_of(&path, "r2"), Some("r1".to_string()));
 
     // Re-parse with an edited r1 and a brand-new id'd node. Parent chains must
     // hold and the edited snapshot must land.
     let doc2 = include_str!("fixtures/store/reparse_v2.md");
-    store.reconcile_tree(&parser::parse(doc2)).expect("reconcile 2");
+    store
+        .reconcile_tree(&parser::parse(doc2))
+        .expect("reconcile 2");
 
     assert_eq!(parent_of(&path, "r1"), None);
     assert_eq!(parent_of(&path, "r2"), Some("r1".to_string()));
@@ -246,16 +455,24 @@ fn second_open_run_rejected_until_finish_clears() {
         .expect("seed node");
 
     let run1 = store
-        .create_run("r1", "run", "claude", "/tmp", "[]", "prompt", None, None, None, None)
+        .create_run(
+            "r1", "run", "claude", "/tmp", "[]", "prompt", None, None, None, None, None, None, None,
+        )
         .expect("first run");
     assert_eq!(run1, 1);
 
     // A second concurrent open run for the same node is rejected by the
     // partial unique index idx_runs_one_open.
     let err = store
-        .create_run("r1", "run", "claude", "/tmp", "[]", "prompt2", None, None, None, None)
+        .create_run(
+            "r1", "run", "claude", "/tmp", "[]", "prompt2", None, None, None, None, None, None,
+            None,
+        )
         .expect_err("partial unique index must reject a second open run");
-    assert!(matches!(err, RoadError::Sqlite(_)), "expected sqlite error, got: {err}");
+    assert!(
+        matches!(err, RoadError::Sqlite(_)),
+        "expected sqlite error, got: {err}"
+    );
 
     // open_run sees the still-running one.
     let open = store.open_run("r1").expect("open_run");
@@ -267,15 +484,24 @@ fn second_open_run_rejected_until_finish_clears() {
         .finish_run(run1, "done", Some("ok"), Some("all good"))
         .expect("finish");
     assert!(
-        store.open_run("r1").expect("open_run after finish").is_none(),
+        store
+            .open_run("r1")
+            .expect("open_run after finish")
+            .is_none(),
         "no open run should remain after finish"
     );
 
     // Now a new run can be opened for the same node.
     let run2 = store
-        .create_run("r1", "run", "claude", "/tmp", "[]", "prompt3", None, None, None, None)
+        .create_run(
+            "r1", "run", "claude", "/tmp", "[]", "prompt3", None, None, None, None, None, None,
+            None,
+        )
         .expect("run after finish");
-    assert!(run2 > run1, "new run id should be greater than the finished one");
+    assert!(
+        run2 > run1,
+        "new run id should be greater than the finished one"
+    );
 }
 
 #[test]
@@ -286,17 +512,49 @@ fn attach_pane_and_list_runs_ordering() {
         .expect("seed node");
 
     let r1 = store
-        .create_run("r1", "run", "claude", "/a", "[]", "p1", None, None, Some("ws1"), None)
+        .create_run(
+            "r1",
+            "run",
+            "claude",
+            "/a",
+            "[]",
+            "p1",
+            None,
+            None,
+            Some("ws1"),
+            None,
+            None,
+            None,
+            None,
+        )
         .expect("run 1");
     store
         .attach_pane(r1, "pane-1", "label-1", Some("sess-1"))
         .expect("attach 1");
-    store.finish_run(r1, "done", Some("ok"), None).expect("finish 1");
+    store
+        .finish_run(r1, "done", Some("ok"), None)
+        .expect("finish 1");
 
     let r2 = store
-        .create_run("r1", "run", "codex", "/b", "[]", "p2", None, None, Some("ws2"), None)
+        .create_run(
+            "r1",
+            "run",
+            "codex",
+            "/b",
+            "[]",
+            "p2",
+            None,
+            None,
+            Some("ws2"),
+            None,
+            None,
+            None,
+            None,
+        )
         .expect("run 2");
-    store.attach_pane(r2, "pane-2", "label-2", None).expect("attach 2");
+    store
+        .attach_pane(r2, "pane-2", "label-2", None)
+        .expect("attach 2");
 
     let runs = store.list_runs("r1").expect("list_runs");
     assert_eq!(runs.len(), 2, "both runs should be listed");
@@ -345,7 +603,10 @@ fn list_comments_excludes_soft_deleted_and_orders_by_id() {
     // Manually soft-delete c2 (set deleted_at), as an external/retention path
     // would.
     let n = probe(&path)
-        .execute("UPDATE comments SET deleted_at=datetime('now') WHERE id=?1", [c2])
+        .execute(
+            "UPDATE comments SET deleted_at=datetime('now') WHERE id=?1",
+            [c2],
+        )
         .expect("soft delete c2");
     assert_eq!(n, 1);
 

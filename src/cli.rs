@@ -9,7 +9,10 @@ use crate::paths::Paths;
 use crate::protocol::{CommentReq, DispatchReq, DoneReq, NodeTarget, Outcome, Request};
 
 #[derive(Parser)]
-#[command(name = "roadboard", about = "7-state task tree over an Obsidian roadmap")]
+#[command(
+    name = "roadboard",
+    about = "7-state task tree over an Obsidian roadmap"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub cmd: Cmd,
@@ -55,6 +58,9 @@ pub enum Cmd {
         /// One-shot instructions for this run (inlined into the prompt).
         #[arg(long)]
         note: Option<String>,
+        /// Dispatch onto a saved REMOTE herdr machine (`herdr machine list`).
+        #[arg(long)]
+        machine: Option<String>,
     },
     /// Write the detail note's `## Description` section (what gets sent to an agent).
     Desc { id: String, text: String },
@@ -83,13 +89,32 @@ pub enum Cmd {
     },
     /// List runs for a node (JSON).
     Runs { id: String },
-    /// Show where a node would dispatch (cwd/harness/timeout/workspace) without
-    /// launching an agent — the pre-dispatch confirmation.
-    Where { id: String },
+    /// Show where a node would dispatch (cwd/harness/timeout/workspace/machine)
+    /// without launching an agent — the pre-dispatch confirmation.
+    Where {
+        id: String,
+        /// Preview resolution AS IF the node were bound to this machine.
+        #[arg(long)]
+        machine: Option<String>,
+    },
     /// Bind a node's dispatch cwd (writes it into its detail frontmatter).
-    Bind { id: String, cwd: String },
+    /// With --machine the cwd is validated on that remote herdr machine.
+    Bind {
+        id: String,
+        cwd: String,
+        #[arg(long)]
+        machine: Option<String>,
+    },
+    /// Bind a node to a saved remote herdr machine label (frontmatter `machine`).
+    #[command(name = "bind-machine")]
+    BindMachine { id: String, machine: String },
     /// Pin a node's herdr workspace id (wins over the current workspace).
     BindSpace { id: String, workspace: String },
+    /// Remote herdr machines: catalog, provisioning and reaping.
+    Machine {
+        #[command(subcommand)]
+        what: MachineCmd,
+    },
     /// Create a new task next to (--sibling, default) or under (--child) a node.
     Add {
         id: String,
@@ -150,6 +175,21 @@ pub enum DaemonCmd {
     Stop,
 }
 
+#[derive(Subcommand)]
+pub enum MachineCmd {
+    /// Saved remote machines + reachability (JSON).
+    List,
+    /// Connectivity, discovery and shim version for one machine.
+    Doctor { machine: String },
+    /// Install/refresh the roadboard shim + skill on a machine (usually
+    /// automatic on first remote dispatch; use to pre-provision).
+    Provision { machine: String },
+    /// Remove a node's remote spool when its runs are long finished.
+    Reap { machine: String },
+    /// Print the POSIX sh shim that gets installed on remote machines.
+    Shim,
+}
+
 pub fn execute(cli: Cli) -> RoadResult<()> {
     let paths = Paths::default();
     match cli.cmd {
@@ -194,20 +234,39 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             })
         }
         Cmd::Detail { id } => with_daemon(&paths, |c| {
-            let v = c.call(&Request::OpenDetail { target: NodeTarget::Id(id) })?;
+            let v = c.call(&Request::OpenDetail {
+                target: NodeTarget::Id(id),
+            })?;
             println!("{v}");
             Ok(())
         }),
-        Cmd::Run { id, stage, cwd, resume, note } => with_daemon(&paths, |c| {
+        Cmd::Run {
+            id,
+            stage,
+            cwd,
+            resume,
+            note,
+            machine,
+        } => with_daemon(&paths, |c| {
             // Capture the workspace from THIS client's env and carry both cwd
             // and workspace in the request body; the daemon must not rely on its
-            // own spawn-time environment.
-            let workspace = std::env::var("HERDR_WORKSPACE_ID").ok();
+            // own spawn-time environment. A LOCAL workspace id can never name a
+            // pane on a remote server, so it is intentionally dropped for
+            // `--machine` runs (remote dispatch matches cwd remotely).
+            let workspace = if machine.is_some() {
+                None
+            } else {
+                std::env::var("HERDR_WORKSPACE_ID").ok()
+            };
             // Warn (non-fatal) when there is no description to inline.
-            if let Ok(v) = c.call(&Request::ResolveBinding { id: id.clone() })
-                && !v["has_description"].as_bool().unwrap_or(false)
+            if let Ok(v) = c.call(&Request::ResolveBinding {
+                id: id.clone(),
+                machine: machine.clone(),
+            }) && !v["has_description"].as_bool().unwrap_or(false)
             {
-                eprintln!("warning: node {id} has no `## Description` section; the run prompt will omit it (use `roadboard desc {id} <text>`)");
+                eprintln!(
+                    "warning: node {id} has no `## Description` section; the run prompt will omit it (use `roadboard desc {id} <text>`)"
+                );
             }
             let v = c.call(&Request::Dispatch(DispatchReq {
                 id,
@@ -217,6 +276,7 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
                 resume,
                 workspace,
                 note,
+                machine,
             }))?;
             println!("{v}");
             Ok(())
@@ -239,18 +299,38 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
         Cmd::Comment { body, node, run } => with_daemon(&paths, |c| {
             // In a dispatched pane, default node/run from the injected environment.
             let node = node.or_else(|| std::env::var("ROADBOARD_NODE_ID").ok());
-            let run = run.or_else(|| std::env::var("ROADBOARD_RUN_ID").ok().and_then(|v| v.parse().ok()));
-            let v = c.call(&Request::Comment(CommentReq { run_id: run, node_id: node, body }))?;
+            let run = run.or_else(|| {
+                std::env::var("ROADBOARD_RUN_ID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            });
+            let v = c.call(&Request::Comment(CommentReq {
+                run_id: run,
+                node_id: node,
+                body,
+            }))?;
             println!("{v}");
             Ok(())
         }),
-        Cmd::Done { outcome, summary, run } => with_daemon(&paths, |c| {
+        Cmd::Done {
+            outcome,
+            summary,
+            run,
+        } => with_daemon(&paths, |c| {
             let out = match outcome {
                 OutcomeArg::Ok => Outcome::Ok,
                 OutcomeArg::Fail => Outcome::Fail,
             };
-            let run = run.or_else(|| std::env::var("ROADBOARD_RUN_ID").ok().and_then(|v| v.parse().ok()));
-            let v = c.call(&Request::Done(DoneReq { run_id: run, outcome: out, summary }))?;
+            let run = run.or_else(|| {
+                std::env::var("ROADBOARD_RUN_ID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            });
+            let v = c.call(&Request::Done(DoneReq {
+                run_id: run,
+                outcome: out,
+                summary,
+            }))?;
             println!("{v}");
             Ok(())
         }),
@@ -259,13 +339,21 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{v}");
             Ok(())
         }),
-        Cmd::Where { id } => with_daemon(&paths, |c| {
-            let v = c.call(&Request::ResolveBinding { id })?;
+        Cmd::Where { id, machine } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::ResolveBinding { id, machine })?;
             print_binding(&v);
             Ok(())
         }),
-        Cmd::Bind { id, cwd } => with_daemon(&paths, |c| {
-            let v = c.call(&Request::BindCwd { id, cwd })?;
+        Cmd::Bind { id, cwd, machine } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::BindCwd { id, cwd, machine })?;
+            if let Some(w) = v["warning"].as_str() {
+                eprintln!("warning: {w}");
+            }
+            println!("bound: {v}");
+            Ok(())
+        }),
+        Cmd::BindMachine { id, machine } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::BindMachine { id, machine })?;
             println!("bound: {v}");
             Ok(())
         }),
@@ -274,8 +362,63 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("bound: {v}");
             Ok(())
         }),
+        Cmd::Machine { what } => match what {
+            MachineCmd::List => with_daemon(&paths, |c| {
+                let v = c.call(&Request::RemoteStatus)?;
+                for m in v["machines"].as_array().cloned().unwrap_or_default() {
+                    let reach = if m["reachable"].as_bool().unwrap_or(false) {
+                        "reachable"
+                    } else {
+                        "OFFLINE "
+                    };
+                    let enabled = if m["enabled"].as_bool().unwrap_or(true) {
+                        ""
+                    } else {
+                        " [disabled]"
+                    };
+                    println!(
+                        "{reach}  {:<16} {:<28} base={}{}",
+                        m["label"].as_str().unwrap_or("?"),
+                        m["target"].as_str().unwrap_or(""),
+                        m["remote_base"].as_str().unwrap_or("(not provisioned)"),
+                        enabled,
+                    );
+                }
+                Ok(())
+            }),
+            MachineCmd::Doctor { machine } => with_daemon(&paths, |c| {
+                let v = c.call(&Request::RemoteProvision {
+                    machine: machine.clone(),
+                })?;
+                println!("machine: {}", v["machine"].as_str().unwrap_or(&machine));
+                println!("base:    {}", v["base"].as_str().unwrap_or("?"));
+                println!("shim:    {}", v["shim"].as_str().unwrap_or("?"));
+                Ok(())
+            }),
+            MachineCmd::Provision { machine } => with_daemon(&paths, |c| {
+                let v = c.call(&Request::RemoteProvision { machine })?;
+                println!("provisioned: {v}");
+                Ok(())
+            }),
+            MachineCmd::Reap { machine } => with_daemon(&paths, |c| {
+                let v = c.call(&Request::RemoteReap { machine })?;
+                println!("reaped: {v}");
+                Ok(())
+            }),
+            MachineCmd::Shim => {
+                std::io::Write::write_all(
+                    &mut std::io::stdout(),
+                    &crate::remote_shim::shim_bytes(),
+                )?;
+                Ok(())
+            }
+        },
         Cmd::Add { id, text, child } => with_daemon(&paths, |c| {
-            let v = c.call(&Request::AddTask { target_id: id, text, as_child: child })?;
+            let v = c.call(&Request::AddTask {
+                target_id: id,
+                text,
+                as_child: child,
+            })?;
             println!("added: {v}");
             Ok(())
         }),
@@ -299,7 +442,11 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!();
             Ok(())
         }
-        Cmd::Init { path, vault, install_skill } => init_config(&paths, &path, vault.as_deref(), install_skill),
+        Cmd::Init {
+            path,
+            vault,
+            install_skill,
+        } => init_config(&paths, &path, vault.as_deref(), install_skill),
         Cmd::Setup => crate::skill::install(),
         Cmd::Doctor => doctor(&paths),
         Cmd::SocketPath => {
@@ -311,8 +458,14 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
 
 /// Validate the chosen roadmap path and write the config file. Details dir is
 /// derived, never separately configured.
-fn init_config(paths: &Paths, roadmap: &str, vault: Option<&str>, install_skill: bool) -> RoadResult<()> {
-    let roadmap = std::fs::canonicalize(roadmap).unwrap_or_else(|_| std::path::PathBuf::from(roadmap));
+fn init_config(
+    paths: &Paths,
+    roadmap: &str,
+    vault: Option<&str>,
+    install_skill: bool,
+) -> RoadResult<()> {
+    let roadmap =
+        std::fs::canonicalize(roadmap).unwrap_or_else(|_| std::path::PathBuf::from(roadmap));
     if !roadmap.is_file() {
         return Err(crate::RoadError::Other(format!(
             "roadmap not found: {}. Create it first (an .md with ## chain headings and - [ ] tasks).",
@@ -352,7 +505,10 @@ fn init_config(paths: &Paths, roadmap: &str, vault: Option<&str>, install_skill:
 
     println!("wrote {}", cfg_file.display());
     println!("roadmap:       {}", roadmap.display());
-    println!("details dir:   {} (created lazily per task)", details.display());
+    println!(
+        "details dir:   {} (created lazily per task)",
+        details.display()
+    );
     if let Some(v) = vault {
         println!("vault:         {v}");
     }
@@ -396,34 +552,66 @@ where
 /// Human-readable pre-dispatch resolution (from ResolveBinding).
 fn print_binding(v: &serde_json::Value) {
     let id = v["id"].as_str().unwrap_or("?");
-    let cwd_exists = v["cwd_exists"].as_bool().unwrap_or(false);
+    let machine = v["machine"].as_str();
+    let cwd_exists = v["cwd_exists"].as_bool();
     let needs_binding = v["needs_binding"].as_bool().unwrap_or(false);
     println!("node:    {}", id);
+    match machine {
+        Some(m) => println!(
+            "machine: @{m} ({})",
+            if v["machine_reachable"].as_bool().unwrap_or(false) {
+                "reachable"
+            } else {
+                "OFFLINE"
+            }
+        ),
+        None => println!("machine: <local>"),
+    }
     match v["cwd"].as_str() {
-        Some(cwd) => println!("cwd:     {cwd}{}", if cwd_exists { "" } else { "   ⚠ MISSING DIR" }),
+        Some(cwd) => {
+            let tag = match cwd_exists {
+                Some(true) => "",
+                Some(false) => "   ⚠ MISSING DIR",
+                None => "   (not probed — checked at dispatch)",
+            };
+            println!("cwd:     {cwd}{tag}");
+        }
         None => println!("cwd:     <unset>"),
     }
+    if let Some(err) = v["machine_error"].as_str() {
+        eprintln!("machine error: {err}");
+    }
     println!("harness: {}", v["harness"].as_str().unwrap_or("-"));
-    println!("timeout: {} min", v["timeout_minutes"].as_u64().unwrap_or(0));
+    println!(
+        "timeout: {} min",
+        v["timeout_minutes"].as_u64().unwrap_or(0)
+    );
     match v["bound_workspace"].as_str() {
         Some(ws) => println!("space:   {ws}  (pinned — beats your current workspace)"),
         None => println!("space:   <not pinned; falls back to current workspace, then cwd match>"),
     }
     if let Some(s) = v["sources"].as_object() {
-        for k in ["cwd", "harness", "timeout_minutes", "workspace"] {
+        for k in ["cwd", "harness", "timeout_minutes", "workspace", "machine"] {
             if let Some(src) = s.get(k).and_then(|x| x.as_str()) {
                 println!("  {k} <- {src}");
             }
         }
     }
 
-    // Open workspaces the user could reuse / bind to.
+    // Open workspaces the user could reuse / bind to (on the effective server).
     if let Some(ws) = v["open_workspaces"].as_array()
         && !ws.is_empty()
     {
-        println!("open workspaces:");
+        println!(
+            "open workspaces{}:",
+            machine.map(|m| format!(" on @{m}")).unwrap_or_default()
+        );
         for w in ws {
-            let mark = if w["focused"].as_bool().unwrap_or(false) { "*" } else { " " };
+            let mark = if w["focused"].as_bool().unwrap_or(false) {
+                "*"
+            } else {
+                " "
+            };
             println!(
                 " {mark} {:<5} {:<24} {}",
                 w["workspace_id"].as_str().unwrap_or("?"),
@@ -438,7 +626,18 @@ fn print_binding(v: &serde_json::Value) {
     if needs_binding {
         println!();
         println!("⚠ no valid cwd is bound to this node/ancestor/chain. Fix one of:");
-        println!("  • open the target herdr workspace, then bind it: roadboard bind {id} <cwd>");
+        match machine {
+            Some(m) => {
+                println!(
+                    "  • open the target herdr workspace on @{m}, then bind: roadboard bind {id} <remote-cwd> --machine {m}"
+                );
+            }
+            None => {
+                println!(
+                    "  • open the target herdr workspace, then bind it: roadboard bind {id} <cwd>"
+                );
+            }
+        }
         println!("  • add a cwd line to the detail note frontmatter (roadboard detail {id})");
         println!("  • set a [[chains]] cwd for this chain in ~/.config/roadboard/config.toml");
     } else if let Some(m) = v["workspace"]["matched"].as_str() {
@@ -480,7 +679,11 @@ fn doctor(paths: &Paths) -> RoadResult<()> {
     if let Ok(cfg) = crate::config::Config::load(&paths.config_file()) {
         println!("roadmap:  {}", cfg.path.display());
         let details = crate::paths::details_dir(&cfg.path);
-        let state = if details.is_dir() { "exists" } else { "not created yet" };
+        let state = if details.is_dir() {
+            "exists"
+        } else {
+            "not created yet"
+        };
         println!("details:  {} ({state})", details.display());
     }
     match Client::connect(&paths.client_socket()) {
@@ -490,6 +693,13 @@ fn doctor(paths: &Paths) -> RoadResult<()> {
         },
         Err(e) => println!("daemon:   down ({e})"),
     }
-    println!("obsidian: {}", if crate::obsidian::running() { "running" } else { "not detected" });
+    println!(
+        "obsidian: {}",
+        if crate::obsidian::running() {
+            "running"
+        } else {
+            "not detected"
+        }
+    );
     Ok(())
 }

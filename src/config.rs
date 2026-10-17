@@ -43,6 +43,11 @@ pub struct ChainBinding {
     /// Pinned herdr workspace id for tasks under this chain; beats the
     /// workspace the TUI/client happens to run in.
     pub workspace: Option<String>,
+    /// Remote herdr machine label for the whole chain. A node bound (directly
+    /// or by inheritance) to a machine runs over `herdr --machine <label>`;
+    /// its `cwd` is interpreted on that remote host. None = local.
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 impl Default for Config {

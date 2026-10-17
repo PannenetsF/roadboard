@@ -108,6 +108,7 @@ default_timeout_minutes = 30
 # cwd = "~/Documents/workspace/lg-torch"
 # harness = "claude"
 # timeout_minutes = 45
+# machine = "ec2-fyq"                 # every task in the chain runs on this remote host
 
 # Optional pipeline stages (phase C)
 [[stages]]
@@ -155,6 +156,58 @@ workspace, M0 reuses an already-open workspace operating in that cwd (exact
 match, else the longest cwd prefix); it never creates a new workspace and falls
 back to the focused workspace only when nothing matches.
 
+## Remote machines
+
+A node can dispatch onto a **saved remote herdr machine** (herdr ≥ 0.9.5,
+registered with `herdr machine add`). The agent then runs on that host over
+herdr's own SSH forwarding, while every mark transition stays under the Mac
+daemon's authority — the remote host never holds a roadboard daemon, Rust
+binary, or tunnel.
+
+Bind a machine the same way as a cwd — own note, ancestor note, chain config,
+or a one-shot override:
+
+```yaml
+---
+id: r12
+machine: ec2-fyq          # a `herdr machine list` label
+cwd: ~/work/repo          # interpreted ON THE REMOTE HOST (not expanded on the Mac)
+---
+```
+
+```sh
+roadboard bind-machine r12 ec2-fyq        # write machine: into the detail note
+roadboard bind r12 ~/work/repo --machine ec2-fyq   # validate the cwd remotely, bind both
+roadboard where r12 --machine ec2-fyq     # preview as if bound (reachability, remote cwd)
+roadboard run r12 --machine ec2-fyq       # one-shot override for a single dispatch
+roadboard machine list                    # saved labels + reachability (JSON)
+roadboard machine doctor ec2-fyq          # connectivity, discovered base, shim version
+roadboard machine provision ec2-fyq       # pre-install shim + skill (normally automatic)
+```
+
+In the TUI confirm gate, `m` cycles **Local → each enabled machine → Local**;
+workspace rows show their `@machine`, and remote namespaces never mix with
+local ones.
+
+**How reports get back (spool-and-poll).** On first remote dispatch roadboard
+provisions a small POSIX-sh shim and a copy of the agent skill under the
+remote `$XDG_STATE_HOME/roadboard/`. The agent calls the *same* verbs —
+`roadboard comment` / `roadboard done`; the shim appends one frame per call to
+a per-node spool. The Mac daemon drains the spool over its **own** SSH
+ControlMaster (never herdr's), checks a per-run 32-hex token, dedups by random
+nonce, and feeds the frames through the same Comment/Done arms a local agent
+uses. Consequences worth knowing:
+
+- reports survive disconnects and daemon restarts (frames are spooled until
+  drained; drain files are replayed and nonce-deduped);
+- a `done` arriving within 24h after a run was declared `lost` is still
+  accepted (late-done rescue);
+- cwd is fail-closed: dispatch SSH-checks the directory and re-checks the
+  pane's actual cwd after creation (herdr silently falls back to `$HOME`),
+  cancelling on mismatch;
+- pane/session IDs are machine-scoped — a remote `w3:p1` can never be confused
+  with a local `w3:p1`.
+
 ## Usage
 
 - In herdr, press the bound key to open the popup tree: `j/k` move, `h/l` fold,
@@ -164,8 +217,9 @@ back to the focused workspace only when nothing matches.
   `roadboard run r12`, `roadboard runs r12`, `roadboard comments r12`,
   `roadboard skill`, `roadboard doctor`.
 - Install the skill for agents (`roadboard setup`); on dispatch the environment
-  carries `ROADBOARD_NODE_ID / ROADBOARD_RUN_ID / ROADBOARD_SOCKET`. The agent
-  reports with `roadboard comment "…"` and
+  carries `ROADBOARD_NODE_ID / ROADBOARD_RUN_ID` (plus `ROADBOARD_TOKEN /
+  ROADBOARD_SPOOL` on a remote machine — no socket there; the shim spools
+  reports). The agent reports with `roadboard comment "…"` and
   `roadboard done --outcome ok|fail --summary "…"`.
 
 ## Development

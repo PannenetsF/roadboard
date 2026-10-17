@@ -9,11 +9,13 @@
 //!      currently focused herdr workspace).
 //!
 //! Detail frontmatter is a tiny, deliberately hand-parsed subset of YAML: only
-//! top-level scalar keys `cwd`, `harness`, `timeout_minutes` are read, so the
-//! project needs no YAML dependency.
+//! top-level scalar keys `cwd`, `harness`, `timeout_minutes`, `workspace`,
+//! `machine` are read, so the project needs no YAML dependency.
 //!
-//! Bindings are machine-local execution settings living partly in vault detail
-//! notes. A `~` prefix in `cwd` is expanded from $HOME.
+//! Bindings are execution settings living partly in vault detail notes. A `~`
+//! prefix in `cwd` is expanded from $HOME of the machine that runs the agent:
+//! when the node is bound to a remote machine the tilde is LEFT UNTOUCHED (the
+//! remote herdr server / remote shell expands it), never against this Mac.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,9 @@ pub struct ResolvedBinding {
     /// Pinned herdr workspace id (detail/ancestor/chain). When set it beats the
     /// workspace the dispatching client runs in.
     pub workspace: Option<String>,
+    /// Remote herdr machine label (detail/ancestor/chain). None = the local
+    /// server. When set, `cwd` is a REMOTE path and is not tilde-expanded here.
+    pub machine: Option<String>,
     /// Where each field came from, for the dry-run preview/debugging.
     pub sources: Sources,
 }
@@ -40,6 +45,7 @@ pub struct Sources {
     pub harness: Option<BindingSource>,
     pub timeout_minutes: Option<BindingSource>,
     pub workspace: Option<BindingSource>,
+    pub machine: Option<BindingSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,8 +94,14 @@ pub fn parse_frontmatter(text: &str) -> HashMap<String, String> {
         // Only read scalar `key: value`; nested maps/lists are ignored.
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
-            if matches!(key, "cwd" | "harness" | "timeout_minutes" | "workspace") {
-                out.insert(key.to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string());
+            if matches!(
+                key,
+                "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine"
+            ) {
+                out.insert(
+                    key.to_string(),
+                    v.trim().trim_matches('"').trim_matches('\'').to_string(),
+                );
             }
         }
     }
@@ -121,12 +133,7 @@ fn detail_binding(detail_abs: &Path) -> Option<HashMap<String, String>> {
 /// Resolve execution settings for node `id`. `detail_for(id) -> PathBuf` maps a
 /// node id to its detail note (provided by the caller so this module stays
 /// filesystem-layout agnostic).
-pub fn resolve<F>(
-    tree: &Tree,
-    cfg: &Config,
-    id: &str,
-    detail_for: &F,
-) -> ResolvedBinding
+pub fn resolve<F>(tree: &Tree, cfg: &Config, id: &str, detail_for: &F) -> ResolvedBinding
 where
     F: Fn(&str) -> PathBuf,
 {
@@ -172,6 +179,13 @@ where
                 out.workspace = Some(w.trim().to_string());
                 out.sources.workspace = Some(BindingSource::Chain);
             }
+            if out.machine.is_none()
+                && let Some(m) = &ch.machine
+                && !m.trim().is_empty()
+            {
+                out.machine = Some(m.trim().to_string());
+                out.sources.machine = Some(BindingSource::Chain);
+            }
         }
     }
 
@@ -192,11 +206,22 @@ where
         out.sources.timeout_minutes = Some(BindingSource::Defaults);
     }
 
+    // Tilde expansion is decided by the FINAL machine: expand against THIS
+    // Mac's $HOME only for a local binding. A remote cwd keeps its leading `~`
+    // verbatim for the remote server/shell to expand.
+    if out.machine.is_none()
+        && let Some(c) = out.cwd.take()
+    {
+        out.cwd = Some(expand_tilde(&c.to_string_lossy()));
+    }
+
     out
 }
 
 fn apply_detail(out: &mut ResolvedBinding, detail_abs: PathBuf, id: &str, ancestor: bool) {
-    let Some(fm) = detail_binding(&detail_abs) else { return };
+    let Some(fm) = detail_binding(&detail_abs) else {
+        return;
+    };
     let src = if ancestor {
         BindingSource::Ancestor(id.to_string())
     } else {
@@ -206,7 +231,10 @@ fn apply_detail(out: &mut ResolvedBinding, detail_abs: PathBuf, id: &str, ancest
         && let Some(c) = fm.get("cwd")
         && !c.trim().is_empty()
     {
-        out.cwd = Some(expand_tilde(c));
+        // Keep the cwd RAW here (no tilde expansion): the final machine in
+        // resolve() decides whether to expand it against this Mac or pass it
+        // verbatim to a remote host.
+        out.cwd = Some(PathBuf::from(c.trim()));
         out.sources.cwd = Some(src.clone());
     }
     if out.harness.is_none()
@@ -228,7 +256,14 @@ fn apply_detail(out: &mut ResolvedBinding, detail_abs: PathBuf, id: &str, ancest
         && !w.trim().is_empty()
     {
         out.workspace = Some(w.trim().to_string());
-        out.sources.workspace = Some(src);
+        out.sources.workspace = Some(src.clone());
+    }
+    if out.machine.is_none()
+        && let Some(mch) = fm.get("machine")
+        && !mch.trim().is_empty()
+    {
+        out.machine = Some(mch.trim().to_string());
+        out.sources.machine = Some(src);
     }
 }
 
@@ -237,7 +272,11 @@ impl ResolvedBinding {
     pub fn describe(&self) -> Vec<String> {
         let mut v = Vec::new();
         if let Some(c) = &self.cwd {
-            v.push(format!("cwd     {}  ({})", c.display(), src(&self.sources.cwd)));
+            v.push(format!(
+                "cwd     {}  ({})",
+                c.display(),
+                src(&self.sources.cwd)
+            ));
         } else {
             v.push("cwd     <unset — will use focused workspace or fail>".into());
         }
@@ -245,10 +284,22 @@ impl ResolvedBinding {
             v.push(format!("harness {}  ({})", h, src(&self.sources.harness)));
         }
         if let Some(t) = self.timeout_minutes {
-            v.push(format!("timeout {} min  ({})", t, src(&self.sources.timeout_minutes)));
+            v.push(format!(
+                "timeout {} min  ({})",
+                t,
+                src(&self.sources.timeout_minutes)
+            ));
         }
         if let Some(w) = &self.workspace {
-            v.push(format!("workspace {}  ({})", w, src(&self.sources.workspace)));
+            v.push(format!(
+                "workspace {}  ({})",
+                w,
+                src(&self.sources.workspace)
+            ));
+        }
+        match &self.machine {
+            Some(m) => v.push(format!("machine @{}  ({})", m, src(&self.sources.machine))),
+            None => v.push("machine <local>".into()),
         }
         v
     }
@@ -340,15 +391,20 @@ mod tests {
             harness: Some("codex".into()),
             timeout_minutes: Some(9),
             workspace: None,
+            machine: None,
         };
         let c = cfg("/default", Some(chain));
-        let r2 = resolve(&tree, &c, "r2", &|id: &str| details.join(format!("{id}.md")));
+        let r2 = resolve(&tree, &c, "r2", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
         assert_eq!(r2.cwd.unwrap(), std::path::PathBuf::from("/child"));
         // harness inherited from ancestor r1 (pi), timeout from chain (9).
         assert_eq!(r2.harness.as_deref(), Some("pi"));
         assert_eq!(r2.timeout_minutes, Some(9));
 
-        let r1 = resolve(&tree, &c, "r1", &|id: &str| details.join(format!("{id}.md")));
+        let r1 = resolve(&tree, &c, "r1", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
         assert_eq!(r1.cwd.unwrap(), std::path::PathBuf::from("/parent"));
         assert_eq!(r1.harness.as_deref(), Some("pi"));
         assert_eq!(r1.timeout_minutes, Some(9));
@@ -375,11 +431,17 @@ mod tests {
             harness: None,
             timeout_minutes: None,
             workspace: Some("wR".into()),
+            machine: None,
         };
         let c = cfg("/default", Some(chain));
-        let r = resolve(&tree, &c, "r7", &|id: &str| details.join(format!("{id}.md")));
+        let r = resolve(&tree, &c, "r7", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
         assert_eq!(r.workspace.as_deref(), Some("wS"));
-        assert!(matches!(r.sources.workspace, Some(BindingSource::Detail(_))));
+        assert!(matches!(
+            r.sources.workspace,
+            Some(BindingSource::Detail(_))
+        ));
     }
 
     #[test]
@@ -402,11 +464,97 @@ mod tests {
             harness: None,
             timeout_minutes: None,
             workspace: Some("wR".into()),
+            machine: None,
         };
         let c = cfg("/default", Some(chain));
-        let r = resolve(&tree, &c, "r8", &|id: &str| details.join(format!("{id}.md")));
+        let r = resolve(&tree, &c, "r8", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
         assert_eq!(r.workspace.as_deref(), Some("wR"));
         assert!(matches!(r.sources.workspace, Some(BindingSource::Chain)));
+    }
+
+    #[test]
+    fn remote_machine_keeps_remote_tilde_verbatim() {
+        let t = tempfile::tempdir().unwrap();
+        let details = t.path().join("roadmap-details");
+        fs::create_dir_all(&details).unwrap();
+        // Detail binds BOTH machine and a ~ cwd; the tilde must survive for the
+        // REMOTE host instead of being expanded against this Mac's HOME.
+        fs::write(
+            details.join("r1.md"),
+            "---\nid: r1\nmachine: ec2-a\ncwd: ~/repo\n---\n",
+        )
+        .unwrap();
+        let tree = Tree {
+            title: None,
+            line_count: 0,
+            chains: vec![Chain {
+                title: "C".into(),
+                line: 0,
+                children: vec![task(Some("r1"), "t", vec![])],
+            }],
+        };
+        let c = cfg("/default", None);
+        let r = resolve(&tree, &c, "r1", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
+        assert_eq!(r.machine.as_deref(), Some("ec2-a"));
+        assert_eq!(r.cwd.unwrap().to_string_lossy(), "~/repo");
+        assert!(matches!(r.sources.machine, Some(BindingSource::Detail(_))));
+        assert!(matches!(r.sources.cwd, Some(BindingSource::Detail(_))));
+    }
+
+    #[test]
+    fn chain_machine_is_inherited_and_local_tilde_expands() {
+        let t = tempfile::tempdir().unwrap();
+        let details = t.path().join("roadmap-details");
+        fs::create_dir_all(&details).unwrap();
+        // A child with NO detail inherits the chain machine.
+        let tree = Tree {
+            title: None,
+            line_count: 0,
+            chains: vec![Chain {
+                title: "C".into(),
+                line: 0,
+                children: vec![task(Some("r2"), "t", vec![])],
+            }],
+        };
+        let chain = ChainBinding {
+            name: "C".into(),
+            cwd: Some("~/chain-repo".into()),
+            harness: None,
+            timeout_minutes: None,
+            workspace: None,
+            machine: Some("ec2-b".into()),
+        };
+        let c = cfg("/default", Some(chain));
+        let r = resolve(&tree, &c, "r2", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
+        assert_eq!(r.machine.as_deref(), Some("ec2-b"));
+        // Remote tilde stays verbatim.
+        assert_eq!(r.cwd.unwrap().to_string_lossy(), "~/chain-repo");
+        assert!(matches!(r.sources.machine, Some(BindingSource::Chain)));
+
+        // Same chain cwd with NO machine: local tilde expands against $HOME.
+        let local_chain = ChainBinding {
+            name: "C".into(),
+            cwd: Some("~/chain-repo".into()),
+            harness: None,
+            timeout_minutes: None,
+            workspace: None,
+            machine: None,
+        };
+        let c2 = cfg("/default", Some(local_chain));
+        let r2 = resolve(&tree, &c2, "r2", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert_eq!(
+            r2.cwd.unwrap().to_string_lossy(),
+            format!("{home}/chain-repo")
+        );
     }
 
     #[test]
@@ -429,9 +577,12 @@ mod tests {
             harness: None,
             timeout_minutes: None,
             workspace: None,
+            machine: None,
         };
         let c = cfg("/default", Some(chain));
-        let r = resolve(&tree, &c, "r9", &|id: &str| details.join(format!("{id}.md")));
+        let r = resolve(&tree, &c, "r9", &|id: &str| {
+            details.join(format!("{id}.md"))
+        });
         assert_eq!(r.cwd.unwrap(), std::path::PathBuf::from("/chain"));
         assert_eq!(r.harness.as_deref(), Some("claude")); // defaults
         assert_eq!(r.timeout_minutes, Some(30)); // defaults

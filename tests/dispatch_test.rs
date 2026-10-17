@@ -17,6 +17,7 @@ use roadboard::error::RoadError;
 use roadboard::herdr_cli::HerdrCli;
 use roadboard::obsidian::Gateway;
 use roadboard::paths::Paths;
+use roadboard::remote::{MachineCatalog, SshBridge};
 use roadboard::store::Store;
 
 /// Serializes tests that touch process-global state (PATH, STUB_* env).
@@ -74,6 +75,12 @@ printf '%s\\n' '{\"ok\":false,\"kind\":\"Error\",\"message\":\"stub obsidian: ne
 ///   STUB_PROMPT_STATE agent prompt result carries this state (default idle)
 ///   STUB_PROMPT_ERROR agent prompt returns an error envelope
 ///   STUB_START_ERROR  agent start returns agent_name_taken
+///
+/// REMOTE mode (exercised by the remote-dispatch tests):
+///   STUB_STATE_DIR         per-test state dir; enables persisted tabs +
+///                          machine verbs (without it, legacy in-memory mode)
+///   STUB_MACHINE_OFFLINE   `machine status` reports unreachable
+///   STUB_FORCE_CWD         created tabs report this cwd (G4 guard failure)
 const STUB_HERDR: &str = r#"#!/bin/bash
 if [ -n "${STUB_LOG:-}" ]; then
   for a in "$@"; do
@@ -84,8 +91,49 @@ if [ -n "${STUB_LOG:-}" ]; then
   printf '%s\n' "---" >> "$STUB_LOG"
 fi
 
+# Global --machine <label> prefix (remote forwarding).
+MACHINE=""
+if [ "$1" = "--machine" ]; then
+  MACHINE="$2"; shift 2
+fi
+
 cmd="$1"
 sub="$2"
+
+# ---- unprefixed machine management (never forwarded) ----
+if [ -z "$MACHINE" ] && [ "$cmd" = "machine" ]; then
+  if [ "$sub" = "list" ]; then
+    if [ -n "${STUB_STATE_DIR:-}" ] && [ -f "$STUB_STATE_DIR/machine-list.json" ]; then
+      cat "$STUB_STATE_DIR/machine-list.json"
+    else
+      printf '%s\n' '[]'
+    fi
+    exit 0
+  elif [ "$sub" = "status" ]; then
+    label="$3"
+    if [ -n "${STUB_MACHINE_OFFLINE:-}" ]; then st="unreachable"; else st="reachable"; fi
+    printf '[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","label":"%s","status":"%s"}]\n' "$label" "$st"
+    exit 0
+  fi
+fi
+
+# ---- persisted tab state (remote mode) ----
+pane_dir=""
+[ -n "${STUB_STATE_DIR:-}" ] && pane_dir="$STUB_STATE_DIR/panes"
+persisted_panes_json() {
+  # Emit JSON pane objects for every persisted tab on ws1.
+  [ -n "$pane_dir" ] || return 0
+  for f in "$pane_dir"/*; do
+    [ -e "$f" ] || continue
+    id=$(basename "$f")
+    cwd=$(sed -n '1p' "$f"); label=$(sed -n '2p' "$f")
+    agent=$(sed -n '3p' "$f"); status=$(sed -n '4p' "$f")
+    sid=""
+    [ -n "$agent" ] && sid='"agent_session":{"value":"22222222-3333-4444-5555-666666666666"},'
+    printf ',{"pane_id":"%s","workspace_id":"ws1","terminal_title":"%s","cwd":"%s","agent":"%s","agent_status":"%s",%s"focused":false}' \
+      "$id" "$label" "$cwd" "$agent" "$status" "$sid"
+  done
+}
 
 case "$cmd" in
   workspace)
@@ -96,7 +144,9 @@ case "$cmd" in
   pane)
     case "$sub" in
       list)
-        if [ -n "${STUB_PANE_TITLE:-}" ]; then
+        if [ -n "$pane_dir" ]; then
+          printf '{"id":2,"result":{"panes":[{"pane_id":"p1","workspace_id":"ws1","terminal_title":"shell","cwd":"/tmp","agent":"","agent_status":"","focused":true}%s]}}\n' "$(persisted_panes_json)"
+        elif [ -n "${STUB_PANE_TITLE:-}" ]; then
           agent="${STUB_PANE_AGENT:-}"; status="${STUB_PANE_STATUS:-}"
           sid=""; [ -n "$agent" ] && sid='"agent_session":{"value":"22222222-3333-4444-5555-666666666666"},'
           printf '{"id":2,"result":{"panes":[{"pane_id":"p9","workspace_id":"ws1","terminal_title":"%s","cwd":"/tmp","agent":"%s","agent_status":"%s",%s"focused":true}]}}\n' "$STUB_PANE_TITLE" "$agent" "$status" "$sid"
@@ -110,22 +160,64 @@ case "$cmd" in
       rename)
         printf '%s\n' '{"id":4,"result":{}}'
         ;;
+      close)
+        # $3 = pane id; remove the persisted tab.
+        [ -n "$pane_dir" ] && rm -f "$pane_dir/$3"
+        printf '%s\n' '{"id":7,"result":{}}'
+        ;;
     esac
     ;;
   tab)
     case "$sub" in
       create)
-        printf '%s\n' '{"id":3,"result":{"root_pane":{"pane_id":"p2"},"type":"tab_created"}}'
+        if [ -n "$pane_dir" ]; then
+          mkdir -p "$pane_dir"
+          cwd=""; label="road-x"
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              --cwd) cwd="$2"; shift 2 ;;
+              --label) label="$2"; shift 2 ;;
+              *) shift ;;
+            esac
+          done
+          [ -n "${STUB_FORCE_CWD:-}" ] && cwd="$STUB_FORCE_CWD"
+          n=$(ls "$pane_dir" 2>/dev/null | wc -l | tr -d ' ')
+          id="rp$((n+1))"
+          # Four lines: cwd, label, agent (blank), status (blank). All four
+          # MUST exist: BSD sed's "4s/.../" does not append a missing line.
+          printf '%s\n%s\n\n\n' "$cwd" "$label" > "$pane_dir/$id"
+          printf '{"id":3,"result":{"root_pane":{"pane_id":"%s"},"type":"tab_created"}}\n' "$id"
+        else
+          printf '%s\n' '{"id":3,"result":{"root_pane":{"pane_id":"p2"},"type":"tab_created"}}'
+        fi
         ;;
     esac
     ;;
   agent)
     case "$sub" in
       start)
-        if [ -n "${STUB_START_ERROR:-}" ]; then
-          printf '%s\n' '{"id":5,"error":{"code":"agent_name_taken","message":"agent name road-1 is already used; status=Done"}}'
-        else
+        if [ -z "${STUB_START_ERROR:-}" ]; then
+          if [ -n "$pane_dir" ]; then
+            # $4 = name ... --pane <id> --kind <k>: find the pane id.
+            pid=""; prev=""
+            for a in "$@"; do
+              [ "$prev" = "--pane" ] && pid="$a"
+              prev="$a"
+            done
+            kind=""; prev=""
+            for a in "$@"; do
+              [ "$prev" = "--kind" ] && kind="$a"
+              prev="$a"
+            done
+            if [ -n "$pid" ] && [ -f "$pane_dir/$pid" ]; then
+              sed -i '' "3s/.*/$kind/" "$pane_dir/$pid" 2>/dev/null || true
+              # Instantly settled stub agent.
+              sed -i '' "4s/.*/idle/" "$pane_dir/$pid" 2>/dev/null || true
+            fi
+          fi
           printf '%s\n' '{"id":5,"result":{"agent":{"agent_session":{"value":"11111111-2222-3333-4444-555555555555"}}}}'
+        else
+          printf '%s\n' '{"id":5,"error":{"code":"agent_name_taken","message":"agent name road-1 is already used; status=Done"}}'
         fi
         ;;
       prompt)
@@ -139,6 +231,29 @@ case "$cmd" in
     esac
     ;;
 esac
+"#;
+
+/// A fake `ssh` that models REAL sshd: options and the target are stripped,
+/// the remote argv is joined with spaces and re-parsed by a fresh `sh -c`
+/// (production sends one POSIX-single-quoted command string). The remote
+/// POSIX-sh scripts run for real against a temp "remote HOME", so
+/// provisioning, cwd checks and spool drain are genuinely exercised.
+const FAKE_SSH: &str = r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    -O) shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+target=$1; shift
+[ -n "$target" ] || exit 64
+cmd=""
+for w in "$@"; do
+  if [ -z "$cmd" ]; then cmd=$w; else cmd="$cmd $w"; fi
+done
+exec sh -c "$cmd"
 "#;
 
 fn write_exec(path: &Path, content: &str) {
@@ -201,7 +316,9 @@ fn setup() -> Env {
     // column instead of returning None — see frozen_change_requests — so the
     // orchestration tests need a non-NULL value. This also exercises the
     // prompt's detail-pointer section.)
-    store.set_detail_path("r1", "work/roadmap-details/r1.md").unwrap();
+    store
+        .set_detail_path("r1", "work/roadmap-details/r1.md")
+        .unwrap();
 
     // Config: dispatch defaults under the tempdir; herdr resolved via PATH.
     let cwd = tmp.path().join("cwd");
@@ -210,14 +327,26 @@ fn setup() -> Env {
         path: roadmap.clone(),
         herdr_bin: "herdr".into(),
         obsidian_bin: bin_dir.join("obsidian").to_string_lossy().into_owned(),
-        dispatch: DispatchConfig { cwd, default_timeout_minutes: 1, ..Default::default() },
+        dispatch: DispatchConfig {
+            cwd,
+            default_timeout_minutes: 1,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
     // Offline gateway: stub obsidian binary, never the real app.
     let gateway = Gateway::new(&cfg.obsidian_bin, "vault", &roadmap).unwrap();
 
-    Env { _tmp: tmp, cfg, paths, store: Mutex::new(store), gateway, roadmap, bin_dir }
+    Env {
+        _tmp: tmp,
+        cfg,
+        paths,
+        store: Mutex::new(store),
+        gateway,
+        roadmap,
+        bin_dir,
+    }
 }
 
 fn tree_of(env: &Env) -> roadboard::model::Tree {
@@ -231,6 +360,8 @@ fn dispatcher<'e>(env: &'e Env, herdr: &'e HerdrCli) -> Dispatcher<'e> {
         herdr,
         gateway: &env.gateway,
         store: &env.store,
+        catalog: None,
+        ssh: None,
     }
 }
 
@@ -244,7 +375,9 @@ fn read_invocations(log: &Path) -> Vec<Vec<String>> {
         if line == "---" {
             out.push(std::mem::take(&mut cur));
         } else {
-            let decoded = base64::engine::general_purpose::STANDARD.decode(line.trim()).unwrap();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(line.trim())
+                .unwrap();
             cur.push(String::from_utf8(decoded).unwrap());
         }
     }
@@ -274,17 +407,32 @@ fn stage_manual(name: &str) -> Stage {
 #[test]
 fn rejects_unknown_node() {
     let env = setup();
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r999", None, None, None, false, None).unwrap_err();
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let err = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r999", None, None, None, false, None, None)
+        .unwrap_err();
     assert!(matches!(err, RoadError::NotFound(_)), "{err}");
 }
 
 #[test]
 fn rejects_group_node() {
     let env = setup();
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r2", None, None, None, false, None).unwrap_err();
-    assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("group")), "{err}");
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let err = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r2", None, None, None, false, None, None)
+        .unwrap_err();
+    assert!(
+        matches!(err, RoadError::Dispatch(ref m) if m.contains("group")),
+        "{err}"
+    );
 }
 
 #[test]
@@ -292,9 +440,27 @@ fn rejects_open_children_when_required() {
     let env = setup();
     let mut stage = stage_manual("impl");
     stage.require_children_done = true;
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false, None).unwrap_err();
-    assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("unfinished")), "{err}");
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let err = dispatcher(&env, &herdr)
+        .dispatch(
+            &tree_of(&env),
+            "r1",
+            Some(&stage),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, RoadError::Dispatch(ref m) if m.contains("unfinished")),
+        "{err}"
+    );
 }
 
 #[test]
@@ -304,11 +470,34 @@ fn rejects_when_open_run_exists() {
     env.store
         .lock()
         .unwrap()
-        .create_run("r1", "run", "claude", "/tmp", "[]", "snapshot", None, None, None, Some(60_000))
+        .create_run(
+            "r1",
+            "run",
+            "claude",
+            "/tmp",
+            "[]",
+            "snapshot",
+            None,
+            None,
+            None,
+            Some(60_000),
+            None,
+            None,
+            None,
+        )
         .unwrap();
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let err = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap_err();
-    assert!(matches!(err, RoadError::Dispatch(ref m) if m.contains("already has an open run")), "{err}");
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let err = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
+        .unwrap_err();
+    assert!(
+        matches!(err, RoadError::Dispatch(ref m) if m.contains("already has an open run")),
+        "{err}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -331,9 +520,22 @@ fn happy_path_dispatches_with_stub_herdr() {
     let mut stage = stage_manual("impl");
     stage.system_prompt_file = Some(sys_file_src);
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
     let run_id = dispatcher(&env, &herdr)
-        .dispatch(&tree_of(&env), "r1", Some(&stage), None, None, false, None)
+        .dispatch(
+            &tree_of(&env),
+            "r1",
+            Some(&stage),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
         .unwrap();
     assert!(run_id > 0);
 
@@ -358,17 +560,38 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert_eq!(tab[1], "create");
     assert_eq!(tab[2], "--workspace");
     assert_eq!(tab[3], "ws1");
-    assert!(tab.windows(2).any(|w| w == ["--label", "road-1"]), "{tab:?}");
+    assert!(
+        tab.windows(2).any(|w| w == ["--label", "road-1"]),
+        "{tab:?}"
+    );
     let cwd_idx = tab.iter().position(|a| a == "--cwd").unwrap();
     assert_eq!(tab[cwd_idx + 1], env.cfg.dispatch.cwd.to_string_lossy());
-    let envs: Vec<&str> = tab.iter().filter(|a| a.starts_with("ROADBOARD_")).map(String::as_str).collect();
+    let envs: Vec<&str> = tab
+        .iter()
+        .filter(|a| a.starts_with("ROADBOARD_"))
+        .map(String::as_str)
+        .collect();
     assert!(envs.contains(&"ROADBOARD_NODE_ID=r1"), "{envs:?}");
-    assert!(envs.iter().any(|e| e.starts_with("ROADBOARD_RUN_ID=")), "{envs:?}");
-    assert!(envs.iter().any(|e| e.starts_with("ROADBOARD_SOCKET=")), "{envs:?}");
+    assert!(
+        envs.iter().any(|e| e.starts_with("ROADBOARD_RUN_ID=")),
+        "{envs:?}"
+    );
+    assert!(
+        envs.iter().any(|e| e.starts_with("ROADBOARD_SOCKET=")),
+        "{envs:?}"
+    );
     assert_eq!(tab.last().map(String::as_str), Some("--no-focus"));
     // The caller's working tab is never split or renamed.
-    assert!(!inv.iter().any(|a| a.first().map(String::as_str) == Some("pane") && a.get(1).map(String::as_str) == Some("split")));
-    assert!(!inv.iter().any(|a| a.first().map(String::as_str) == Some("pane") && a.get(1).map(String::as_str) == Some("rename")));
+    assert!(
+        !inv.iter()
+            .any(|a| a.first().map(String::as_str) == Some("pane")
+                && a.get(1).map(String::as_str) == Some("split"))
+    );
+    assert!(
+        !inv.iter()
+            .any(|a| a.first().map(String::as_str) == Some("pane")
+                && a.get(1).map(String::as_str) == Some("rename"))
+    );
 
     // 5. agent start with the system-prompt snapshot file.
     let start = &inv[4];
@@ -377,12 +600,21 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert_eq!(start[2], "road-1");
     assert!(start.contains(&"--kind".to_string()));
     assert!(start.contains(&"claude".to_string()));
-    let asp = start.iter().position(|a| a == "--append-system-prompt-file").unwrap();
+    let asp = start
+        .iter()
+        .position(|a| a == "--append-system-prompt-file")
+        .unwrap();
     let sys_snapshot = PathBuf::from(&start[asp + 1]);
-    assert!(sys_snapshot.to_string_lossy().contains("prompts/run-"), "{sys_snapshot:?}");
+    assert!(
+        sys_snapshot.to_string_lossy().contains("prompts/run-"),
+        "{sys_snapshot:?}"
+    );
     let sys_text = std::fs::read_to_string(&sys_snapshot).unwrap();
     assert!(sys_text.starts_with("STAGE SYSTEM PROMPT"));
-    assert!(sys_text.contains("## roadboard protocol"), "system snapshot carries the protocol trailer");
+    assert!(
+        sys_text.contains("## roadboard protocol"),
+        "system snapshot carries the protocol trailer"
+    );
 
     // 6. agent prompt with the fully assembled text.
     let prompt_call = &inv[5];
@@ -404,7 +636,11 @@ fn happy_path_dispatches_with_stub_herdr() {
     // Closeout reminder sits at the end of the user prompt; the full protocol
     // trailer is in the system snapshot file.
     assert!(text.contains("(When the task goal is met"));
-    assert!(std::fs::read_to_string(&sys_snapshot).unwrap().contains("## roadboard protocol"));
+    assert!(
+        std::fs::read_to_string(&sys_snapshot)
+            .unwrap()
+            .contains("## roadboard protocol")
+    );
     assert!(prompt_call.contains(&"--wait".to_string()));
     assert!(prompt_call.contains(&"--timeout".to_string()));
 
@@ -413,7 +649,10 @@ fn happy_path_dispatches_with_stub_herdr() {
     assert_eq!(row.id, run_id);
     assert_eq!(row.pane_id.as_deref(), Some("p2"));
     assert_eq!(row.pane_label.as_deref(), Some("road-1"));
-    assert_eq!(row.session_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
+    assert_eq!(
+        row.session_id.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
     assert_eq!(row.prompt_snapshot, *text);
     assert_eq!(row.status, "running");
 }
@@ -437,16 +676,41 @@ fn reuses_existing_road_pane() {
             .lock()
             .unwrap()
             .create_run(
-                "r1", "run", "claude", "/tmp", "{}", "old prompt", None, None, Some("ws1"),
+                "r1",
+                "run",
+                "claude",
+                "/tmp",
+                "{}",
+                "old prompt",
+                None,
+                None,
+                Some("ws1"),
                 Some(60_000),
+                None,
+                None,
+                None,
             )
             .unwrap();
-        env.store.lock().unwrap().attach_pane(1, "p9", "road-1", None).unwrap();
-        env.store.lock().unwrap().finish_run(1, "done", Some("ok"), None).unwrap();
+        env.store
+            .lock()
+            .unwrap()
+            .attach_pane(1, "p9", "road-1", None)
+            .unwrap();
+        env.store
+            .lock()
+            .unwrap()
+            .finish_run(1, "done", Some("ok"), None)
+            .unwrap();
     }
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let run_id = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
+        .unwrap();
 
     let inv = read_invocations(&log);
     // global cwd-match list, ws-list, scoped list, start, prompt — no split/rename.
@@ -482,21 +746,61 @@ fn continues_idle_agent_pane_without_restarting_agent() {
         env.store
             .lock()
             .unwrap()
-            .create_run("r1", "run", "claude", "/tmp", "{}", "old", None, None, Some("ws1"), Some(60_000))
+            .create_run(
+                "r1",
+                "run",
+                "claude",
+                "/tmp",
+                "{}",
+                "old",
+                None,
+                None,
+                Some("ws1"),
+                Some(60_000),
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        env.store.lock().unwrap().attach_pane(1, "p9", "road-1", None).unwrap();
-        env.store.lock().unwrap().finish_run(1, "done", Some("ok"), None).unwrap();
+        env.store
+            .lock()
+            .unwrap()
+            .attach_pane(1, "p9", "road-1", None)
+            .unwrap();
+        env.store
+            .lock()
+            .unwrap()
+            .finish_run(1, "done", Some("ok"), None)
+            .unwrap();
     }
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let run_id = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
+        .unwrap();
 
     let inv = read_invocations(&log);
-    let starts = inv.iter().filter(|a| a.first().map(String::as_str) == Some("agent") && a.get(1).map(String::as_str) == Some("start")).count();
-    assert_eq!(starts, 0, "must not restart an agent already on the pane: {inv:?}");
+    let starts = inv
+        .iter()
+        .filter(|a| {
+            a.first().map(String::as_str) == Some("agent")
+                && a.get(1).map(String::as_str) == Some("start")
+        })
+        .count();
+    assert_eq!(
+        starts, 0,
+        "must not restart an agent already on the pane: {inv:?}"
+    );
     let prompt = inv
         .iter()
-        .find(|a| a.first().map(String::as_str) == Some("agent") && a.get(1).map(String::as_str) == Some("prompt"))
+        .find(|a| {
+            a.first().map(String::as_str) == Some("agent")
+                && a.get(1).map(String::as_str) == Some("prompt")
+        })
         .expect("must send a prompt to the idle pane");
     assert_eq!(prompt[2], "p9");
 
@@ -504,7 +808,10 @@ fn continues_idle_agent_pane_without_restarting_agent() {
     let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
     assert_eq!(row.id, run_id);
     assert_eq!(row.pane_id.as_deref(), Some("p9"));
-    assert_eq!(row.session_id.as_deref(), Some("22222222-3333-4444-5555-666666666666"));
+    assert_eq!(
+        row.session_id.as_deref(),
+        Some("22222222-3333-4444-5555-666666666666")
+    );
 }
 
 #[test]
@@ -521,14 +828,26 @@ fn does_not_reuse_other_nodes_pane_by_title() {
     // A live pane whose title would have substring-collided under the old rule.
     env_guard.set("STUB_PANE_TITLE", "road-10");
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
+        .unwrap();
 
     let inv = read_invocations(&log);
     // No stored pane for r1 → it gets its own tab (p9/road-10 is never adopted
     // by title); a pane split of the caller's tab must not happen.
-    assert!(inv.iter().any(|a| a[0..2] == ["tab", "create"]), "expected a tab create: {inv:?}");
-    assert!(!inv.iter().any(|a| a[0..2] == ["pane", "split"]), "must not split the working tab: {inv:?}");
+    assert!(
+        inv.iter().any(|a| a[0..2] == ["tab", "create"]),
+        "expected a tab create: {inv:?}"
+    );
+    assert!(
+        !inv.iter().any(|a| a[0..2] == ["pane", "split"]),
+        "must not split the working tab: {inv:?}"
+    );
 }
 
 #[test]
@@ -542,12 +861,20 @@ fn blocked_state_records_system_comment() {
     env_guard.set("STUB_LOG", &log.to_string_lossy());
     env_guard.set("STUB_PROMPT_STATE", "blocked");
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let run_id = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
+        .unwrap();
 
     let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
     assert!(
-        comments.iter().any(|c| c.author == "system" && c.body.contains("blocked")),
+        comments
+            .iter()
+            .any(|c| c.author == "system" && c.body.contains("blocked")),
         "{comments:?}"
     );
     // The run stays open for a human to take over.
@@ -566,8 +893,14 @@ fn wait_error_marks_run_lost() {
     env_guard.set("STUB_LOG", &log.to_string_lossy());
     env_guard.set("STUB_PROMPT_ERROR", "1");
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
-    let run_id = dispatcher(&env, &herdr).dispatch(&tree_of(&env), "r1", None, None, None, false, None).unwrap();
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let run_id = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
+        .unwrap();
 
     let runs = env.store.lock().unwrap().list_runs("r1").unwrap();
     let row = runs.iter().find(|r| r.id == run_id).unwrap();
@@ -575,7 +908,9 @@ fn wait_error_marks_run_lost() {
     assert_eq!(row.outcome.as_deref(), Some("timeout"));
     let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
     assert!(
-        comments.iter().any(|c| c.author == "system" && c.body.contains("wait ended")),
+        comments
+            .iter()
+            .any(|c| c.author == "system" && c.body.contains("wait ended")),
         "{comments:?}"
     );
 }
@@ -593,9 +928,13 @@ fn agent_start_failure_cancels_run_instead_of_leaking_open_run() {
     env_guard.set("STUB_LOG", &log.to_string_lossy());
     env_guard.set("STUB_START_ERROR", "1");
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
     let err = dispatcher(&env, &herdr)
-        .dispatch(&tree_of(&env), "r1", None, None, None, false, None)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
         .expect_err("agent_start error must propagate");
     assert!(err.to_string().contains("agent_name_taken"), "{err}");
 
@@ -626,20 +965,39 @@ fn inlines_description_section_and_operator_note_without_file_path() {
     )
     .unwrap();
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
     dispatcher(&env, &herdr)
-        .dispatch(&tree_of(&env), "r1", None, None, None, false, Some("only touch src/foo.rs"))
+        .dispatch(
+            &tree_of(&env),
+            "r1",
+            None,
+            None,
+            None,
+            false,
+            Some("only touch src/foo.rs"),
+            None,
+        )
         .unwrap();
 
     let inv = read_invocations(&log);
     let prompt_call = inv
         .iter()
-        .find(|a| a.first().map(String::as_str) == Some("agent") && a.get(1).map(String::as_str) == Some("prompt"))
+        .find(|a| {
+            a.first().map(String::as_str) == Some("agent")
+                && a.get(1).map(String::as_str) == Some("prompt")
+        })
         .unwrap();
     let text = &prompt_call[3];
 
     // The description section body is inlined verbatim under its heading.
-    assert!(text.contains("## Description\nDo the first thing.\nThen verify it."), "{text}");
+    assert!(
+        text.contains("## Description\nDo the first thing.\nThen verify it."),
+        "{text}"
+    );
     // Other sections never leave the file.
     assert!(!text.contains("secret other section"), "{text}");
     assert!(!text.contains("must not appear"), "{text}");
@@ -647,7 +1005,10 @@ fn inlines_description_section_and_operator_note_without_file_path() {
     assert!(!text.contains("First read the task detail note"), "{text}");
     assert!(!text.contains("roadmap-details/"), "{text}");
     // Operator note is present, placed after Stage/checklist context.
-    assert!(text.contains("## Operator note\nonly touch src/foo.rs"), "{text}");
+    assert!(
+        text.contains("## Operator note\nonly touch src/foo.rs"),
+        "{text}"
+    );
     // Note still precedes the closeout reminder.
     let i_note = text.find("## Operator note").unwrap();
     let i_close = text.find("(When the task goal is met").unwrap();
@@ -666,15 +1027,29 @@ fn preview_builds_prompt_without_creating_a_run_or_touching_herdr() {
     std::fs::create_dir_all(&detail_dir).unwrap();
     std::fs::write(detail_dir.join("r1.md"), "## Description\npreview body\n").unwrap();
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
     let (prompt, _sys) = dispatcher(&env, &herdr)
         .preview_prompt(&tree_of(&env), "r1", None, Some("scoped note"))
         .unwrap();
     assert!(prompt.contains("## Description\npreview body"));
     assert!(prompt.contains("## Operator note\nscoped note"));
     // No run persisted and no herdr invocation (the stub log is never created).
-    assert!(env.store.lock().unwrap().list_runs("r1").unwrap().is_empty());
-    assert!(!log.exists(), "herdr must not be called (stub log {log:?} absent)");
+    assert!(
+        env.store
+            .lock()
+            .unwrap()
+            .list_runs("r1")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !log.exists(),
+        "herdr must not be called (stub log {log:?} absent)"
+    );
 }
 
 #[test]
@@ -688,14 +1063,450 @@ fn bound_workspace_beats_the_clients_current_workspace() {
     // The note pins ws1 even though the caller reports being in wsZZ.
     let detail_dir = env.roadmap.parent().unwrap().join("roadmap-details");
     std::fs::create_dir_all(&detail_dir).unwrap();
-    std::fs::write(detail_dir.join("r1.md"), "---\nid: r1\nworkspace: ws1\n---\n").unwrap();
+    std::fs::write(
+        detail_dir.join("r1.md"),
+        "---\nid: r1\nworkspace: ws1\n---\n",
+    )
+    .unwrap();
 
-    let herdr = HerdrCli { bin: "herdr".into(), socket: None };
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
     dispatcher(&env, &herdr)
-        .dispatch(&tree_of(&env), "r1", None, Some("wsZZ"), None, false, None)
+        .dispatch(
+            &tree_of(&env),
+            "r1",
+            None,
+            Some("wsZZ"),
+            None,
+            false,
+            None,
+            None,
+        )
         .unwrap();
 
     let inv = read_invocations(&log);
-    assert!(inv.iter().any(|a| a == &vec!["pane", "list", "--workspace", "ws1"]), "{inv:?}");
-    assert!(!inv.iter().any(|a| a.iter().any(|x| x == "wsZZ")), "client ws must be ignored: {inv:?}");
+    assert!(
+        inv.iter()
+            .any(|a| a == &vec!["pane", "list", "--workspace", "ws1"]),
+        "{inv:?}"
+    );
+    assert!(
+        !inv.iter().any(|a| a.iter().any(|x| x == "wsZZ")),
+        "client ws must be ignored: {inv:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Remote dispatch (stub herdr machine verbs + fake ssh executing remote
+// scripts locally against a temp "remote HOME"). Serialized via ENV_MUTEX.
+// ---------------------------------------------------------------------------
+
+struct RemoteEnv {
+    env: Env,
+    state_dir: PathBuf,
+    remote_home: PathBuf,
+    remote_repo: PathBuf,
+}
+
+fn setup_remote() -> RemoteEnv {
+    let env = setup();
+    // Fake ssh on PATH (the stub herdr stays first via prepend_path in the
+    // caller; ssh resolution does not care about ordering).
+    write_exec(&env.bin_dir.join("ssh"), FAKE_SSH);
+    let state_dir = env._tmp.path().join("mstate");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("machine-list.json"),
+        r#"[{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","label":"fakebox","target":"fakebox","session":"default","enabled":true}]"#,
+    )
+    .unwrap();
+    let remote_home = env._tmp.path().join("remote-home");
+    let remote_repo = remote_home.join("repo");
+    std::fs::create_dir_all(&remote_repo).unwrap();
+    RemoteEnv {
+        env,
+        state_dir,
+        remote_home,
+        remote_repo,
+    }
+}
+
+/// Bind r1 to the remote machine + remote repo via its detail frontmatter.
+fn bind_r1_remote(re: &RemoteEnv) {
+    let detail_dir = re.env.roadmap.parent().unwrap().join("roadmap-details");
+    std::fs::create_dir_all(&detail_dir).unwrap();
+    std::fs::write(
+        detail_dir.join("r1.md"),
+        format!(
+            "---\nid: r1\nmachine: fakebox\ncwd: {}\n---\n",
+            re.remote_repo.to_string_lossy()
+        ),
+    )
+    .unwrap();
+}
+
+fn remote_dispatcher<'e>(
+    env: &'e Env,
+    herdr: &'e HerdrCli,
+    catalog: &'e MachineCatalog,
+    ssh: &'e SshBridge,
+) -> Dispatcher<'e> {
+    Dispatcher {
+        cfg: &env.cfg,
+        paths: &env.paths,
+        herdr,
+        gateway: &env.gateway,
+        store: &env.store,
+        catalog: Some(catalog),
+        ssh: Some(ssh),
+    }
+}
+
+#[test]
+fn remote_dispatch_happy_path_provisions_stages_and_marks_run() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = EnvGuard::new();
+    let re = setup_remote();
+    g.prepend_path(&re.env.bin_dir);
+    let log = re.env._tmp.path().join("herdr-argv.log");
+    g.set("STUB_LOG", &log.to_string_lossy());
+    g.set("STUB_STATE_DIR", &re.state_dir.to_string_lossy());
+    g.set("HOME", &re.remote_home.to_string_lossy());
+    g.set(
+        "XDG_STATE_HOME",
+        &re.remote_home
+            .join(".local")
+            .join("state")
+            .to_string_lossy(),
+    );
+    g.set("ROADBOARD_REMOTE_POLL_MS", "5");
+    bind_r1_remote(&re);
+
+    let catalog = MachineCatalog::new("herdr".into());
+    let ssh = SshBridge::new(re.env._tmp.path().join("ctl"));
+    let run_id = remote_dispatcher(
+        &re.env,
+        &HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        },
+        &catalog,
+        &ssh,
+    )
+    .dispatch(&tree_of(&re.env), "r1", None, None, None, false, None, None)
+    .expect("remote dispatch");
+    assert!(run_id > 0);
+
+    // Run row is machine-scoped with a token + remote base.
+    let row = re
+        .env
+        .store
+        .lock()
+        .unwrap()
+        .get_run(run_id)
+        .unwrap()
+        .expect("run row");
+    assert_eq!(row.machine.as_deref(), Some("fakebox"));
+    assert_eq!(row.report_token.as_deref().map(str::len), Some(32));
+    assert!(row.remote_base.is_some());
+    // Pane identity is scoped to the REMOTE server (stub ids rpN).
+    assert_eq!(
+        re.env
+            .store
+            .lock()
+            .unwrap()
+            .last_pane_id("r1", Some("fakebox"))
+            .unwrap()
+            .as_deref(),
+        Some("rp1")
+    );
+    // A local pane lookup must NOT find the remote pane id (per-server ids).
+    assert_eq!(
+        re.env
+            .store
+            .lock()
+            .unwrap()
+            .last_pane_id("r1", None)
+            .unwrap(),
+        None
+    );
+    // The stub agent settles idle: the run stays OPEN (the agent later reports
+    // done through the spool, not via a local socket).
+    assert!(
+        re.env
+            .store
+            .lock()
+            .unwrap()
+            .open_run("r1")
+            .unwrap()
+            .is_some()
+    );
+
+    // Shim provisioned on the "remote" host, spool + staged system prompt exist.
+    let base = re.remote_home.join(".local/state/roadboard");
+    assert!(base.join("bin/roadboard").exists(), "shim bin missing");
+    assert!(base.join("spool/r1").is_dir(), "node spool missing");
+
+    // Forwarded verbs ride the global --machine prefix; prompt is NEVER --wait.
+    let inv = read_invocations(&log);
+    assert!(
+        inv.iter()
+            .any(|a| a.iter().take(2).eq(["--machine", "fakebox"])),
+        "expected a --machine fakebox-prefixed call: {inv:?}"
+    );
+    assert!(
+        !inv.iter().any(|a| a.iter().any(|x| x == "--wait")),
+        "remote prompt must not block with --wait: {inv:?}"
+    );
+    // create_tab (after the prefix) carried the spool/token env, never a socket.
+    let tab = inv
+        .iter()
+        .find(|a| {
+            a.iter()
+                .zip(a.iter().skip(1))
+                .any(|(x, y)| x == "tab" && y == "create")
+        })
+        .expect("tab create invocation");
+    assert!(
+        tab.iter().any(|e| e.starts_with("ROADBOARD_SPOOL=")),
+        "{tab:?}"
+    );
+    assert!(
+        tab.iter().any(|e| e.starts_with("ROADBOARD_TOKEN=")),
+        "{tab:?}"
+    );
+    assert!(
+        !tab.iter().any(|e| e.starts_with("ROADBOARD_SOCKET=")),
+        "no local socket on remote: {tab:?}"
+    );
+}
+
+#[test]
+fn remote_dispatch_rejects_unreachable_machine_before_creating_run() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = EnvGuard::new();
+    let re = setup_remote();
+    g.prepend_path(&re.env.bin_dir);
+    g.set("STUB_STATE_DIR", &re.state_dir.to_string_lossy());
+    g.set("HOME", &re.remote_home.to_string_lossy());
+    g.set(
+        "XDG_STATE_HOME",
+        &re.remote_home
+            .join(".local")
+            .join("state")
+            .to_string_lossy(),
+    );
+    g.set("STUB_MACHINE_OFFLINE", "1");
+    bind_r1_remote(&re);
+
+    let catalog = MachineCatalog::new("herdr".into());
+    let ssh = SshBridge::new(re.env._tmp.path().join("ctl"));
+    let err = remote_dispatcher(
+        &re.env,
+        &HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        },
+        &catalog,
+        &ssh,
+    )
+    .dispatch(&tree_of(&re.env), "r1", None, None, None, false, None, None)
+    .expect_err("offline machine must fail");
+    assert!(err.to_string().contains("unreachable"), "{err}");
+    // Fail-closed: nothing provisioned, no run, no endpoint.
+    assert!(
+        !re.remote_home
+            .join(".local/state/roadboard/bin/roadboard")
+            .exists()
+    );
+    assert!(
+        re.env
+            .store
+            .lock()
+            .unwrap()
+            .open_remote_runs()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        re.env
+            .store
+            .lock()
+            .unwrap()
+            .active_endpoints()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn remote_dispatch_unknown_machine_is_rejected() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = EnvGuard::new();
+    let re = setup_remote();
+    g.prepend_path(&re.env.bin_dir);
+    g.set("STUB_STATE_DIR", &re.state_dir.to_string_lossy());
+    g.set("HOME", &re.remote_home.to_string_lossy());
+    g.set(
+        "XDG_STATE_HOME",
+        &re.remote_home
+            .join(".local")
+            .join("state")
+            .to_string_lossy(),
+    );
+
+    let catalog = MachineCatalog::new("herdr".into());
+    let ssh = SshBridge::new(re.env._tmp.path().join("ctl"));
+    let err = remote_dispatcher(
+        &re.env,
+        &HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        },
+        &catalog,
+        &ssh,
+    )
+    .dispatch(
+        &tree_of(&re.env),
+        "r1",
+        None,
+        None,
+        None,
+        false,
+        None,
+        Some("ghost"),
+    )
+    .expect_err("unknown machine must fail");
+    assert!(err.to_string().contains("no herdr machine"), "{err}");
+}
+
+#[test]
+fn remote_dispatch_cwd_guard_closes_tab_and_cancels_run() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = EnvGuard::new();
+    let re = setup_remote();
+    g.prepend_path(&re.env.bin_dir);
+    g.set("STUB_STATE_DIR", &re.state_dir.to_string_lossy());
+    g.set("HOME", &re.remote_home.to_string_lossy());
+    g.set(
+        "XDG_STATE_HOME",
+        &re.remote_home
+            .join(".local")
+            .join("state")
+            .to_string_lossy(),
+    );
+    g.set("STUB_FORCE_CWD", "/root");
+    g.set("ROADBOARD_REMOTE_POLL_MS", "5");
+    bind_r1_remote(&re);
+
+    let catalog = MachineCatalog::new("herdr".into());
+    let ssh = SshBridge::new(re.env._tmp.path().join("ctl"));
+    let err = remote_dispatcher(
+        &re.env,
+        &HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        },
+        &catalog,
+        &ssh,
+    )
+    .dispatch(&tree_of(&re.env), "r1", None, None, None, false, None, None)
+    .expect_err("cwd-guard failure surfaces an error (the run is cancelled in-band)");
+    assert!(err.to_string().contains("cwd guard"), "{err}");
+    // The run created for the failed launch was cancelled, not left open.
+    let run = re
+        .env
+        .store
+        .lock()
+        .unwrap()
+        .list_runs("r1")
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("a cancelled run row exists");
+    assert_eq!(run.status, "cancelled", "guard failure must cancel the run");
+    // The rogue tab was closed via pane close.
+    let panes = re.state_dir.join("panes");
+    assert!(
+        !panes.join("rp1").exists(),
+        "tab must be closed after guard failure"
+    );
+}
+
+#[test]
+fn remote_dispatch_missing_remote_cwd_fails_after_provision() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = EnvGuard::new();
+    let re = setup_remote();
+    g.prepend_path(&re.env.bin_dir);
+    g.set("STUB_STATE_DIR", &re.state_dir.to_string_lossy());
+    g.set("HOME", &re.remote_home.to_string_lossy());
+    g.set(
+        "XDG_STATE_HOME",
+        &re.remote_home
+            .join(".local")
+            .join("state")
+            .to_string_lossy(),
+    );
+    // Bind to a remote path that does NOT exist on the remote host.
+    let detail_dir = re.env.roadmap.parent().unwrap().join("roadmap-details");
+    std::fs::create_dir_all(&detail_dir).unwrap();
+    std::fs::write(
+        detail_dir.join("r1.md"),
+        format!(
+            "---\nid: r1\nmachine: fakebox\ncwd: {}/nope\n---\n",
+            re.remote_home.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let catalog = MachineCatalog::new("herdr".into());
+    let ssh = SshBridge::new(re.env._tmp.path().join("ctl"));
+    let err = remote_dispatcher(
+        &re.env,
+        &HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        },
+        &catalog,
+        &ssh,
+    )
+    .dispatch(&tree_of(&re.env), "r1", None, None, None, false, None, None)
+    .expect_err("missing remote cwd must fail");
+    assert!(
+        err.to_string().contains("remote cwd does not exist"),
+        "{err}"
+    );
+    // Provisioning happened (shim present) but no run/endpoint was created.
+    assert!(
+        re.remote_home
+            .join(".local/state/roadboard/bin/roadboard")
+            .exists()
+    );
+    assert!(
+        re.env
+            .store
+            .lock()
+            .unwrap()
+            .open_remote_runs()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        re.env
+            .store
+            .lock()
+            .unwrap()
+            .active_endpoints()
+            .unwrap()
+            .is_empty()
+    );
 }

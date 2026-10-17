@@ -1,0 +1,1079 @@
+//! Remote-machine support. All authority (vault, DB, mark transitions) stays
+//! on the Mac daemon; the remote host only holds a POSIX sh reporting shim and
+//! a per-node spool. This module owns:
+//!   - the herdr machine catalog (`herdr machine list/status --json`),
+//!   - roadboard's OWN ssh ControlMaster (never herdr's),
+//!   - lazy provisioning of the shim/skill and system-prompt staging,
+//!   - the spool drain + frame validation,
+//!   - the daemon-global [`RemoteSupervisor`] thread (adoption + drain).
+//!
+//! FROZEN wire/FS contract: docs/REMOTE-CONTRACT.md.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+
+use crate::client::Client;
+use crate::error::{RoadError, RoadResult};
+use crate::herdr_cli::{HerdrCli, MachineRec};
+use crate::paths::Paths;
+use crate::protocol::{CommentReq, DoneReq, Outcome, Request};
+use crate::store::Store;
+
+/// POSIX single-quote a word for one re-parse by the remote login shell:
+/// wrap in `'…'`, closing the quote around each embedded `'` as `'\''`.
+/// Byte-exact regardless of spaces, newlines or metacharacters.
+fn sh_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Catalog
+// ---------------------------------------------------------------------------
+
+/// Cached view of `herdr machine list --json` (30s TTL).
+pub struct MachineCatalog {
+    bin: String,
+    cache: Mutex<Option<(Instant, Vec<MachineRec>)>>,
+}
+
+impl MachineCatalog {
+    pub fn new(bin: String) -> Self {
+        MachineCatalog {
+            bin,
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub fn bin(&self) -> &str {
+        &self.bin
+    }
+
+    pub fn list(&self) -> RoadResult<Vec<MachineRec>> {
+        if let Some((at, rows)) = self.cache.lock().unwrap().as_ref()
+            && at.elapsed() < Duration::from_secs(30)
+        {
+            return Ok(rows.clone());
+        }
+        let rows = HerdrCli::machine_list(&self.bin)?;
+        *self.cache.lock().unwrap() = Some((Instant::now(), rows.clone()));
+        Ok(rows)
+    }
+
+    /// Force a refresh (machine added/renamed since the TTL window).
+    pub fn refresh(&self) -> RoadResult<Vec<MachineRec>> {
+        *self.cache.lock().unwrap() = None;
+        self.list()
+    }
+
+    /// Resolve by exact label, else by 32-hex profile id. Errors distinguish a
+    /// missing label from a disabled machine.
+    pub fn resolve(&self, selector: &str) -> RoadResult<MachineRec> {
+        let rows = self.list()?;
+        if let Some(m) = rows
+            .iter()
+            .find(|m| m.label == selector || m.id == selector)
+        {
+            if !m.enabled {
+                return Err(RoadError::Other(format!(
+                    "machine {selector:?} is disabled; enable it with `herdr machine enable {selector}`"
+                )));
+            }
+            return Ok(m.clone());
+        }
+        let labels: Vec<String> = rows.iter().map(|m| m.label.clone()).collect();
+        Err(RoadError::Other(format!(
+            "no herdr machine {selector:?}; known: [{}] — bind a saved label (herdr machine list)",
+            labels.join(", ")
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery records + frames
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct RemoteBase {
+    pub home: String,
+    /// ${XDG_STATE_HOME:-$HOME/.local/state}/roadboard
+    pub base: String,
+    /// The remote interactive login PATH (sh -lc); roadboard prepends its bin.
+    pub login_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedRun {
+    pub rb: RemoteBase,
+    /// Remote spool dir for the node.
+    pub spool: String,
+    /// Remote staged system-prompt path, if a system prompt exists.
+    pub staged: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameVerb {
+    Comment,
+    Done,
+}
+
+/// One decoded, NOT-YET-AUTHORIZED spool frame. Token/node are checked by the
+/// supervisor before any daemon arm sees it.
+#[derive(Clone, Debug)]
+pub struct RemoteFrame {
+    pub run: i64,
+    pub node: String,
+    #[allow(dead_code)]
+    pub seq: u64,
+    pub nonce: String,
+    pub verb: FrameVerb,
+    pub body: Option<String>,
+    pub outcome: Option<String>,
+    pub summary: Option<String>,
+    pub token: String,
+}
+
+/// One drained file (a leftover `*.drain-*` or the live file just renamed) and
+/// the frames decoded from it. The drain file is deleted only after its frames
+/// are processed, so a daemon crash leaves it for replay.
+#[derive(Clone, Debug, Default)]
+pub struct DrainBatch {
+    pub file: String,
+    pub frames: Vec<RemoteFrame>,
+}
+
+/// The one v1 report transport. Kept as a trait so a future collector does
+/// not ripple through dispatch/daemon (GRAFT G5).
+pub trait ReportTransport: Send + Sync {
+    /// Fetch all pending frames for one node spool, grouped per drain file.
+    /// Leftover `*.drain-*` files from a crashed drain are replayed first.
+    fn drain(&self, m: &MachineRec, spool: &str) -> RoadResult<Vec<DrainBatch>>;
+    /// Delete drain files that have been fully processed.
+    fn cleanup(&self, m: &MachineRec, spool: &str, files: &[String]) -> RoadResult<()>;
+    /// Cheap liveness/connectivity probe.
+    fn health(&self, m: &MachineRec) -> RoadResult<()>;
+    /// Remove the node's spool dir and named staged files (post-reap).
+    fn gc(&self, m: &MachineRec, spool: &str, staged: &[String]) -> RoadResult<()>;
+}
+
+// ---------------------------------------------------------------------------
+// SSH bridge
+// ---------------------------------------------------------------------------
+
+pub struct SshBridge {
+    control_dir: PathBuf,
+}
+
+/// Fixed ssh options. No -F (the user's ssh config supplies host/key); no
+/// ForwardAgent; non-interactive (a lapsed key fails fast, never hangs).
+const SSH_OPTS: &[&str] = &[
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "NumberOfPasswordPrompts=0",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPersist=600",
+    "-o",
+    "ConnectTimeout=8",
+    "-o",
+    "ConnectionAttempts=1",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+];
+
+impl SshBridge {
+    pub fn new(control_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&control_dir);
+        SshBridge { control_dir }
+    }
+
+    fn control_path(&self) -> String {
+        self.control_dir
+            .join("cm-%C")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn ssh(&self, m: &MachineRec) -> Command {
+        let mut c = Command::new("ssh");
+        for o in SSH_OPTS {
+            c.arg(o);
+        }
+        c.arg("-o")
+            .arg(format!("ControlPath={}", self.control_path()));
+        c.arg(&m.target);
+        c
+    }
+
+    /// Run remote argv, returning (exit, stdout, stderr). Multiplexed calls are
+    /// fast (~0.04s over the shared master).
+    fn run_output(
+        &self,
+        m: &MachineRec,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> RoadResult<(i32, String, String)> {
+        let mut cmd = self.ssh(m);
+        cmd.args(args);
+        if stdin.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RoadError::Other(format!("ssh spawn: {e}")))?;
+        if let Some(bytes) = stdin
+            && let Some(mut inp) = child.stdin.take()
+        {
+            let _ = inp.write_all(bytes);
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| RoadError::Other(format!("ssh wait: {e}")))?;
+        Ok((
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
+    /// `ssh target <cmd>` where `<cmd>` is ONE argument. OpenSSH joins the
+    /// remote-command argv with UNQUOTED spaces and sshd re-parses the result
+    /// with the login shell, so every word (script and positionals) is wrapped
+    /// in POSIX single quotes and the whole command is sent as a single argv
+    /// element. Sending `sh -c script -- args…` as separate elements mangles
+    /// every multiline script on any real sshd (verified against a local
+    /// throwaway sshd).
+    fn sh(
+        &self,
+        m: &MachineRec,
+        script: &str,
+        positional: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> RoadResult<String> {
+        let mut words: Vec<&str> = vec!["sh", "-c", script, "--"];
+        words.extend(positional);
+        let quoted = words
+            .iter()
+            .map(|w| sh_quote(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (code, out, err) = self.run_output(m, &[quoted.as_str()], stdin)?;
+        if code != 0 {
+            return Err(RoadError::Other(format!(
+                "remote exited {code}: {}",
+                err.trim()
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Discover HOME, the XDG-state roadboard base, and the login PATH.
+    pub fn discover(&self, m: &MachineRec) -> RoadResult<RemoteBase> {
+        let script = r#"
+home=$HOME
+base=${XDG_STATE_HOME:-$HOME/.local/state}
+base=$base/roadboard
+lp=$(sh -lc 'printf %s "$PATH"' 2>/dev/null)
+printf '%s\n%s\n%s\n' "$home" "$base" "$lp"
+"#;
+        let out = self.sh(m, script, &[], None)?;
+        let mut lines = out.lines();
+        let home = lines.next().unwrap_or("").to_string();
+        let base = lines.next().unwrap_or("").to_string();
+        let login_path = lines.next().unwrap_or("").to_string();
+        if home.is_empty() || base.is_empty() {
+            return Err(RoadError::Other(
+                "remote discovery returned empty HOME/base".into(),
+            ));
+        }
+        Ok(RemoteBase {
+            home,
+            base,
+            login_path,
+        })
+    }
+
+    /// Install the shim + agent skill, verifying the shim via `__version`.
+    pub fn provision(&self, m: &MachineRec, rb: &RemoteBase) -> RoadResult<()> {
+        let id = crate::remote_shim::shim_id();
+        let shim_dir = format!("{}/shim/{}", rb.base, id);
+        let shim_path = format!("{shim_dir}/roadboard");
+        let bytes = crate::remote_shim::shim_bytes();
+
+        // Atomic temp->mv install of the shim, then a stable bin symlink.
+        let script = r#"
+set -e
+base=$1; shim_dir=$2; shim_path=$3; id=$4
+mkdir -p "$base/bin" "$shim_dir"
+tmp="$shim_dir/.roadboard.$$"
+cat > "$tmp"
+chmod 755 "$tmp"
+mv "$tmp" "$shim_path"
+ln -sfn "../shim/$id/roadboard" "$base/bin/roadboard"
+"#;
+        self.sh(
+            m,
+            script,
+            &[&rb.base, &shim_dir, &shim_path, &id],
+            Some(&bytes),
+        )?;
+
+        // Verify via a positional base path. NOTE: double quotes — single
+        // quotes would freeze `$1` into a literal path (real provision bug).
+        let ver = self.sh(m, "\"$1\"/bin/roadboard __version", &[&rb.base], None)?;
+        if !ver.contains(&id) {
+            return Err(RoadError::Other(format!("shim version mismatch: {ver:?}")));
+        }
+
+        // Skill: content-addressed staging dir, materialized into
+        // ~/.claude/skills/roadboard/SKILL.md only when its hash sidecar drifts.
+        let skill = crate::remote_shim::remote_skill_text().as_bytes();
+        let sha = crate::remote_shim::sha16(skill);
+        let skill_stage = format!("{}/skill/{sha}/SKILL.md", rb.base);
+        let home_skill_dir = format!("{}/.claude/skills/roadboard", rb.home);
+        let home_skill = format!("{home_skill_dir}/SKILL.md");
+        let sidecar = format!("{home_skill_dir}/.roadboard-sha");
+        let sscript = r#"
+set -e
+stage=$1; home_skill=$2; sidecar=$3; exp=$4
+mkdir -p "$(dirname "$stage")" "$(dirname "$home_skill")"
+tmp="$stage.tmp.$$"; cat > "$tmp"; mv "$tmp" "$stage"
+cur=; [ -f "$sidecar" ] && cur=$(cat "$sidecar")
+if [ "$cur" != "$exp" ]; then
+  tmp2="$home_skill.tmp.$$"; cat "$stage" > "$tmp2"; mv "$tmp2" "$home_skill"
+  printf '%s' "$exp" > "$sidecar"
+fi
+"#;
+        self.sh(
+            m,
+            sscript,
+            &[&skill_stage, &home_skill, &sidecar, &sha],
+            Some(skill),
+        )?;
+        Ok(())
+    }
+
+    /// Create the node spool dir and stage the system prompt (if any).
+    pub fn prepare_run(
+        &self,
+        m: &MachineRec,
+        rb: &RemoteBase,
+        node: &str,
+        run_id: i64,
+        system_prompt: Option<&str>,
+    ) -> RoadResult<PreparedRun> {
+        let spool = format!("{}/spool/{}", rb.base, node);
+        self.sh(m, "set -e\nmkdir -p -- \"$1\"", &[&spool], None)?;
+        let staged = if let Some(sys) = system_prompt
+            && !sys.is_empty()
+        {
+            let path = format!("{}/staged/run-{run_id}.md", rb.base);
+            let s = "set -e\nmkdir -p -- \"$(dirname \"$1\")\"\ntmp=\"$1.tmp.$$\"\ncat > \"$tmp\"\nmv \"$tmp\" \"$1\"";
+            self.sh(m, s, &[&path], Some(sys.as_bytes()))?;
+            Some(path)
+        } else {
+            None
+        };
+        Ok(PreparedRun {
+            rb: rb.clone(),
+            spool,
+            staged,
+        })
+    }
+
+    /// Remote cwd existence. Accepts absolute, `~`, `~/...`; rejects relative.
+    /// Runs entirely on the remote host via a positional arg (no interpolation).
+    pub fn cwd_exists(&self, m: &MachineRec, cwd: &str) -> RoadResult<bool> {
+        let script = r#"
+d=$1
+case "$d" in
+  '~') d=$HOME ;;
+  '~/'*)
+    # Strip the leading '~/' WITHOUT writing a literal ~ in the strip word —
+    # POSIX shells tilde-expand an unquoted ~ even inside ${d#~/}, producing
+    # $HOME/<unexpanded>. The case already guarantees those are the first two
+    # bytes, so a 2-char strip is exact.
+    tail=${d#??}
+    d=$HOME/$tail
+    ;;
+  /*) ;;
+  *) exit 3 ;;
+esac
+[ -d "$d" ]
+"#;
+        match self.sh(m, script, &[cwd], None) {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                if e.to_string().contains("exited 3") {
+                    Err(RoadError::Other(format!(
+                        "remote cwd must be absolute or ~/…, got {cwd:?}"
+                    )))
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    /// Fail-closed bring-up (GRAFT G4): shim reachable AND a trivial remote
+    /// call succeeds. The base dir always exists after provisioning; the spool
+    /// tree is created lazily by prepare_run, so it is NOT part of this probe.
+    pub fn bringup_probe(&self, m: &MachineRec, rb: &RemoteBase) -> RoadResult<()> {
+        self.sh(
+            m,
+            "\"$1\"/bin/roadboard __version >/dev/null",
+            &[&rb.base],
+            None,
+        )?;
+        // Plain `[` — portable across dash/bash/BSD sh (test(1) does not take
+        // `--` portably).
+        self.sh(m, "[ -d \"$1\" ]", &[&rb.base], None)?;
+        Ok(())
+    }
+
+    /// Compare the cwd herdr actually used with the intended remote cwd. herdr
+    /// silently falls back to $HOME for a bad `--cwd`, so dispatch guards on
+    /// the returned pane cwd (GRAFT G4). `home` is the discovered remote HOME:
+    /// a leading `~` resolves against THAT home exactly, so a same-named repo
+    /// under a different home can never pass.
+    pub fn cwd_guard(&self, home: &str, intended: &str, actual: &str) -> bool {
+        let norm = |s: &str| s.trim_end_matches('/').to_string();
+        let a = norm(actual);
+        let i = norm(intended);
+        if a == i {
+            return true;
+        }
+        // A leading ~ was resolved remotely; require the exact home prefix.
+        if i == "~" {
+            return a == norm(home);
+        }
+        if let Some(rest) = i.strip_prefix("~/")
+            && actual.starts_with('/')
+        {
+            return a == format!("{}/{}", norm(home), rest);
+        }
+        false
+    }
+
+    /// Tear down roadboard's master for a machine (after its endpoints reap).
+    pub fn exit_master(&self, m: &MachineRec) {
+        let mut cmd = self.ssh(m);
+        let _ = cmd.arg("-O").arg("exit").output();
+    }
+}
+
+/// Expand a remote-bound cwd's leading tilde against the DISCOVERED remote
+/// HOME, for comparisons against herdr's absolute pane cwds (workspace
+/// matching). The raw `~`/`~/x` value is still what gets sent on the wire and
+/// stored; this is presentation-only.
+pub fn expand_remote_tilde(cwd: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if cwd == "~" {
+        home.to_string()
+    } else if let Some(rest) = cwd.strip_prefix("~/") {
+        format!("{home}/{rest}")
+    } else {
+        cwd.to_string()
+    }
+}
+
+impl ReportTransport for SshBridge {
+    fn health(&self, m: &MachineRec) -> RoadResult<()> {
+        self.sh(m, "true", &[], None).map(|_| ())
+    }
+
+    fn gc(&self, m: &MachineRec, spool: &str, staged: &[String]) -> RoadResult<()> {
+        let mut pos: Vec<&str> = vec![spool];
+        for s in staged {
+            pos.push(s);
+        }
+        let mut script = String::from("rm -rf -- \"$1\"\n");
+        for i in 0..staged.len() {
+            script.push_str(&format!("rm -f -- \"${}\"\n", i + 2));
+        }
+        self.sh(m, &script, &pos, None)?;
+        Ok(())
+    }
+
+    fn cleanup(&self, m: &MachineRec, spool: &str, files: &[String]) -> RoadResult<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let script = String::from(
+            "cd -- \"$1\" || exit 0\nshift\nfor f in \"$@\"; do rm -f -- \"$f\"; done\n",
+        );
+        let mut pos: Vec<&str> = vec![spool];
+        for f in files {
+            pos.push(f);
+        }
+        self.sh(m, &script, &pos, None)?;
+        Ok(())
+    }
+
+    fn drain(&self, m: &MachineRec, spool: &str) -> RoadResult<Vec<DrainBatch>> {
+        // 1) cat leftover drains first; 2) under the SAME mkdir lock the shim
+        //    uses (never flock — its availability is PATH-dependent and the
+        //    drain ssh and the pane PATH differ), mv live->drain; 3) cat it.
+        //    The live file is NOT truncated: the shim recreates it with `>>`,
+        //    and truncating here could zero a frame appended in the move
+        //    window. Each drain file is announced with __DRAINFILE__ so the
+        //    Mac can delete exactly the files it processed. Lock failure MUST
+        //    propagate (rc 5) — the old `exit 0` masked a wedged spool.
+        let script = r#"
+spool=$1
+[ -d "$spool" ] || exit 0
+live="$spool/spool.ndjson"
+emit() {
+  # $1 = drain file absolute path
+  printf '\n__DRAINFILE__%s\n' "${1##*/}"
+  cat "$1"
+}
+acquire_lock() {
+  lockd="$spool/lock.d"
+  i=0
+  until mkdir "$lockd" 2>/dev/null; do
+    i=$((i+1))
+    if [ "$i" -ge 40 ]; then
+      # Stale recovery: a SIGKILL/power loss leaves lock.d behind. The
+      # critical section is millisecond-scale, so a lock older than 30s whose
+      # recorded owner pid is dead may be stolen. Same logic as the shim.
+      opid=; ots=
+      [ -f "$lockd/owner" ] && { opid=$(sed -n 1p "$lockd/owner" 2>/dev/null); ots=$(sed -n 2p "$lockd/owner" 2>/dev/null); }
+      case "$opid" in ''|*[!0-9]*) opid= ;; esac
+      case "$ots" in ''|*[!0-9]*) ots= ;; esac
+      now=$(date +%s)
+      if [ -n "$ots" ] && [ $((now-ots)) -ge 30 ] && { [ -z "$opid" ] || ! kill -0 "$opid" 2>/dev/null; }; then
+        rm -rf "$lockd"; i=0; continue
+      fi
+      return 5
+    fi
+    sleep 0.05 2>/dev/null || sleep 1
+  done
+  printf '%s\n%s\n' "$$" "$(date +%s)" > "$lockd/owner"
+  trap 'rm -rf "$lockd" 2>/dev/null' EXIT
+  return 0
+}
+(
+  acquire_lock || exit $?
+  for f in "$spool"/spool.ndjson.drain-*; do
+    [ -e "$f" ] && emit "$f"
+  done
+  if [ -s "$live" ]; then
+    d="$live.drain-$$-$(date +%s%N 2>/dev/null || date +%s)"
+    mv "$live" "$d"
+    emit "$d"
+  fi
+)
+rc=$?
+exit "$rc"
+"#;
+        let out = self.sh(m, script, &[spool], None)?;
+        Ok(parse_drain(&out))
+    }
+}
+
+/// Split drain output into per-file sections and decode frames. Malformed
+/// lines are skipped, never fatal to the batch.
+fn parse_drain(out: &str) -> Vec<DrainBatch> {
+    let mut batches: Vec<DrainBatch> = Vec::new();
+    for raw in out.lines() {
+        let line = raw.trim();
+        if let Some(name) = line.strip_prefix("__DRAINFILE__") {
+            batches.push(DrainBatch {
+                file: name.to_string(),
+                frames: Vec::new(),
+            });
+        } else if line.is_empty() {
+            continue;
+        } else if let Some(batch) = batches.last_mut()
+            && let Some(f) = decode_frame(line)
+        {
+            batch.frames.push(f);
+        }
+    }
+    batches
+}
+
+fn decode_frame(line: &str) -> Option<RemoteFrame> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v["v"].as_i64()? != 1 {
+        return None;
+    }
+    let run = v["run"].as_i64()?;
+    let node = v["node"].as_str()?.to_string();
+    let seq = v["seq"].as_u64().unwrap_or(0);
+    let nonce = v["nonce"].as_str()?.to_string();
+    let token = v["tok"].as_str()?.to_string();
+    let b64dec = |k: &str| -> Option<String> {
+        let s = v[k].as_str()?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+        String::from_utf8(bytes).ok()
+    };
+    let (verb, body, outcome, summary) = match v["verb"].as_str()? {
+        "comment" => (FrameVerb::Comment, b64dec("body_b64"), None, None),
+        "done" => (
+            FrameVerb::Done,
+            None,
+            Some(v["outcome"].as_str().unwrap_or("fail").to_string()),
+            b64dec("summary_b64"),
+        ),
+        _ => return None,
+    };
+    Some(RemoteFrame {
+        run,
+        node,
+        seq,
+        nonce,
+        verb,
+        body,
+        outcome,
+        summary,
+        token,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor
+// ---------------------------------------------------------------------------
+
+/// Mint a 32-hex per-run report token (16 random bytes from /dev/urandom).
+/// Remote runs only; no new crate.
+pub fn new_token() -> RoadResult<String> {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| RoadError::Other(format!("urandom: {e}")))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Test-only re-exports (the integration-test harness needs them; they expose
+/// no state and wrap the real implementations verbatim).
+#[doc(hidden)]
+impl SshBridge {
+    pub fn sh_pub(&self, m: &MachineRec, script: &str, positional: &[&str]) -> RoadResult<String> {
+        self.sh(m, script, positional, None)
+    }
+}
+
+#[doc(hidden)]
+pub fn parse_drain_pub(out: &str) -> Vec<DrainBatch> {
+    parse_drain(out)
+}
+
+const GRACE_MIN: i64 = 10;
+const LATE_DONE_HOURS: i64 = 24;
+
+/// Daemon-global drain/adoption thread. One per daemon process.
+pub struct RemoteSupervisor;
+
+impl RemoteSupervisor {
+    pub fn spawn(paths: Arc<Paths>, store: Arc<Mutex<Store>>, herdr_bin: String) -> RoadResult<()> {
+        std::thread::spawn(move || run_supervisor(paths, store, herdr_bin));
+        Ok(())
+    }
+}
+
+fn tick_ms() -> u64 {
+    std::env::var("ROADBOARD_REMOTE_TICK_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2000)
+}
+
+fn run_supervisor(paths: Arc<Paths>, store: Arc<Mutex<Store>>, herdr_bin: String) {
+    let catalog = MachineCatalog::new(herdr_bin);
+    let bridge = SshBridge::new(paths.ssh_dir());
+
+    // Boot recovery: a hard daemon death between nonce commit and arm delivery
+    // would otherwise blackhole those frames (GRAFT G4 replay). Clear
+    // reservations for runs whose outcome is still undecided, THEN adopt so a
+    // spooled done can save a pane-gone run.
+    let _ = store.lock().unwrap().reset_unconfirmed_reports();
+    adopt_open_runs(&catalog, &bridge, &store);
+
+    // machine label -> consecutive failure count (exponential backoff 2→30s).
+    let mut backoff: HashMap<String, u32> = HashMap::new();
+    // run ids already given a bad-frame / quarantine system comment (G6).
+    let mut warned: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    // (machine,node,drainfile) -> consecutive failed deliveries, for poison
+    // quarantine so a permanently-rejecting arm can't retry forever.
+    let mut delivery_tries: HashMap<String, u32> = HashMap::new();
+    // last drain attempt per machine (for backoff timing).
+    let mut last_try: HashMap<String, Instant> = HashMap::new();
+
+    loop {
+        std::thread::sleep(Duration::from_millis(tick_ms()));
+        let endpoints = match store.lock().unwrap().active_endpoints() {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut by_machine: HashMap<String, Vec<crate::store::Endpoint>> = HashMap::new();
+        for e in endpoints {
+            by_machine.entry(e.machine.clone()).or_default().push(e);
+        }
+        for (label, eps) in by_machine {
+            if let Some(fails) = backoff.get(&label) {
+                let wait = 2u64.saturating_pow(*fails).min(30);
+                if last_try
+                    .get(&label)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(wait))
+                {
+                    continue;
+                }
+            }
+            last_try.insert(label.clone(), Instant::now());
+
+            let m = match catalog.resolve(&label) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if cached_or_discover(&store, &bridge, &m, &label).is_err() {
+                let f = backoff.entry(label.clone()).or_insert(0);
+                *f = (*f + 1).min(6);
+                continue;
+            }
+
+            let mut machine_err = false;
+            for ep in &eps {
+                let batches = match bridge.drain(&m, &ep.spool_dir) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        machine_err = true;
+                        break;
+                    }
+                };
+                let mut done_files: Vec<String> = Vec::new();
+                for b in batches {
+                    let mut keep_file = false;
+                    for fr in &b.frames {
+                        match ingest_frame(&store, fr, &ep.machine, &mut warned) {
+                            Ingest::Processed => {}
+                            Ingest::Retry => {
+                                // Transient failure (daemon busy, gateway CAS,
+                                // unfinished-children gate…): retain the drain
+                                // and replay later, unless it stays poisonous.
+                                let key =
+                                    format!("{}\u{0}{}\u{0}{}", ep.machine, ep.node_id, b.file);
+                                let n = delivery_tries.entry(key.clone()).or_insert(0);
+                                *n += 1;
+                                if *n >= MAX_DELIVERY_TRIES {
+                                    if warned.insert(fr.run) {
+                                        let _ = store.lock().unwrap().add_comment(
+                                            &fr.node,
+                                            Some(fr.run),
+                                            "system",
+                                            "a remote report could not be delivered after repeated \
+                                             attempts and was quarantined; the run is left as-is",
+                                        );
+                                        crate::events::run_update();
+                                    }
+                                    delivery_tries.remove(&key);
+                                } else {
+                                    keep_file = true;
+                                }
+                            }
+                        }
+                    }
+                    if !keep_file {
+                        done_files.push(b.file.clone());
+                        delivery_tries
+                            .remove(&format!("{}\u{0}{}\u{0}{}", ep.machine, ep.node_id, b.file));
+                    }
+                }
+                let _ = bridge.cleanup(&m, &ep.spool_dir, &done_files);
+
+                if store
+                    .lock()
+                    .unwrap()
+                    .endpoint_reapable(&ep.node_id, GRACE_MIN, LATE_DONE_HOURS)
+                    .unwrap_or(false)
+                    && bridge.gc(&m, &ep.spool_dir, &[]).is_ok()
+                {
+                    let _ = store.lock().unwrap().mark_reaped(&ep.machine, &ep.node_id);
+                }
+            }
+            if machine_err {
+                let f = backoff.entry(label.clone()).or_insert(0);
+                *f = (*f + 1).min(6);
+            } else {
+                backoff.remove(&label);
+            }
+        }
+    }
+}
+
+/// Consecutive failed deliveries of one drain file before it is quarantined
+/// (file deleted, one system comment) so a permanently-rejecting arm cannot
+/// retry on every tick forever.
+const MAX_DELIVERY_TRIES: u32 = 6;
+
+fn cached_or_discover(
+    store: &Arc<Mutex<Store>>,
+    bridge: &SshBridge,
+    m: &MachineRec,
+    label: &str,
+) -> RoadResult<RemoteBase> {
+    if let Some(c) = store
+        .lock()
+        .unwrap()
+        .get_machine(label)?
+        .filter(|c| !c.remote_base.as_deref().unwrap_or("").is_empty())
+    {
+        return Ok(RemoteBase {
+            home: c.remote_home.unwrap_or_default(),
+            base: c.remote_base.unwrap_or_default(),
+            login_path: c.login_path.unwrap_or_default(),
+        });
+    }
+    let rb = bridge.discover(m)?;
+    store
+        .lock()
+        .unwrap()
+        .cache_machine(&crate::store::MachineCacheRow {
+            label: label.to_string(),
+            profile_id: Some(m.id.clone()),
+            target: Some(m.target.clone()),
+            remote_home: Some(rb.home.clone()),
+            remote_base: Some(rb.base.clone()),
+            login_path: Some(rb.login_path.clone()),
+        })?;
+    Ok(rb)
+}
+
+enum Ingest {
+    /// Frame was applied, deduped, or terminally rejected.
+    Processed,
+    /// Delivery failed transiently; the drain file must be retained and the
+    /// frame replayed on a later tick (the nonce reservation is rolled back).
+    Retry,
+}
+
+/// Validate one frame and send authorized frames through the EXISTING daemon
+/// arms over a loopback socket (reconcile, Obsidian mark, event fan-out all
+/// reused). Nonce dedup — not seq — is the authority.
+///
+/// Trust boundary: the frame arrives from a remote host, so it is pinned to
+/// its OWN run row on the draining machine. It is NEVER allowed to act on the
+/// node's newer run (the daemon arms otherwise rebind a stale run id to the
+/// currently open run — fine for a reused local pane, a cross-run/cross-machine
+/// spoof over a token that never expires here).
+fn ingest_frame(
+    store: &Arc<Mutex<Store>>,
+    fr: &RemoteFrame,
+    ep_machine: &str,
+    warned: &mut std::collections::HashSet<i64>,
+) -> Ingest {
+    let row = match store.lock().unwrap().get_run(fr.run) {
+        Ok(Some(r)) => r,
+        _ => return Ingest::Processed, // unknown run: terminally drop
+    };
+    if row.report_token.as_deref() != Some(fr.token.as_str()) || row.node_id != fr.node {
+        if warned.insert(fr.run) {
+            let _ = store.lock().unwrap().add_comment(
+                &row.node_id,
+                Some(fr.run),
+                "system",
+                "rejected a remote report with a mismatched token/node (possible spoof; ignored)",
+            );
+            crate::events::run_update();
+        }
+        return Ingest::Processed;
+    }
+    // The run must belong to the machine whose spool carried the frame.
+    if row.machine.as_deref() != Some(ep_machine) {
+        if warned.insert(fr.run) {
+            let _ = store.lock().unwrap().add_comment(
+                &row.node_id,
+                Some(fr.run),
+                "system",
+                "rejected a remote report arriving on a different machine than the run's \
+                 (possible spoof; ignored)",
+            );
+            crate::events::run_update();
+        }
+        return Ingest::Processed;
+    }
+
+    // Pin to the frame's own run. If the named run is closed while a NEWER run
+    // for the node is open, drop the frame: its token must not authorize the
+    // new run (which may be on another machine). A closed run with NO open run
+    // is forwarded — the daemon Done arm performs the 24h lost-run rescue and
+    // the comment arm's "no open run" reply is a benign ack below.
+    let current_open = match store.lock().unwrap().open_run(&row.node_id) {
+        Ok(o) => o,
+        Err(_) => return Ingest::Retry,
+    };
+    let named_run_is_open = current_open.as_ref().is_some_and(|r| r.id == fr.run);
+    if !named_run_is_open && current_open.is_some() {
+        // Old run, node already re-dispatched: terminal drop (one warning).
+        if warned.insert(fr.run) {
+            let _ = store.lock().unwrap().add_comment(
+                &row.node_id,
+                Some(fr.run),
+                "system",
+                "ignored a remote report for an older run after the node was re-dispatched",
+            );
+            crate::events::run_update();
+        }
+        return Ingest::Processed;
+    }
+
+    // Nonce idempotency (spool recreation / drain replay safe).
+    if store
+        .lock()
+        .unwrap()
+        .report_seen(fr.run, &fr.nonce)
+        .unwrap_or(true)
+    {
+        return Ingest::Processed;
+    }
+
+    let paths = Paths::default();
+    let mut client = match Client::connect(&paths.socket()) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = store.lock().unwrap().forget_report(fr.run, &fr.nonce);
+            return Ingest::Retry;
+        }
+    };
+
+    let call = match fr.verb {
+        FrameVerb::Comment => client.call(&Request::Comment(CommentReq {
+            node_id: None,
+            run_id: Some(fr.run),
+            body: fr.body.clone().unwrap_or_default(),
+        })),
+        FrameVerb::Done => {
+            let ok = fr.outcome.as_deref() == Some("ok");
+            client.call(&Request::Done(DoneReq {
+                run_id: Some(fr.run),
+                outcome: if ok { Outcome::Ok } else { Outcome::Fail },
+                summary: fr.summary.clone(),
+            }))
+        }
+    };
+
+    if let Err(e) = call {
+        let msg = e.to_string();
+        // Benign ACK: the arm answered "no open run" for a run that has in fact
+        // already ended (a replayed done/comment). Nothing to deliver; keep
+        // the nonce and drop the drain file.
+        let already_ended = store
+            .lock()
+            .unwrap()
+            .is_run_terminal(fr.run)
+            .unwrap_or(false);
+        if msg.contains("no open run") && already_ended {
+            return Ingest::Processed;
+        }
+        // Any other arm error (gateway CAS, IO, the unfinished-children gate,
+        // a panic frame) can succeed on replay: roll back the nonce and retain
+        // the drain file. Repeated poison is quarantined by the caller.
+        eprintln!("remote frame ingest failed (will retry): {msg}");
+        let _ = store.lock().unwrap().forget_report(fr.run, &fr.nonce);
+        return Ingest::Retry;
+    }
+    crate::events::run_update();
+    Ingest::Processed
+}
+
+/// Boot adoption: classify open remote runs against live remote panes.
+fn adopt_open_runs(catalog: &MachineCatalog, bridge: &SshBridge, store: &Arc<Mutex<Store>>) {
+    let runs = match store.lock().unwrap().open_remote_runs() {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for r in runs {
+        let Some(label) = r.machine.clone() else {
+            continue;
+        };
+        let m = match catalog.resolve(&label) {
+            Ok(m) => m,
+            Err(_) => continue, // offline: leave open, the drain keeps waiting
+        };
+        if bridge.health(&m).is_err() {
+            continue;
+        }
+        let hc = HerdrCli::new(catalog.bin().to_string()).with_machine(m.label.clone());
+        let pane_alive = |pid: &str| {
+            hc.panes(None)
+                .map(|ps| ps.iter().any(|p| p.pane_id == pid))
+                .unwrap_or(false)
+        };
+        let Some(pid) = r.pane_id.clone() else {
+            continue;
+        };
+        if !pane_alive(&pid) {
+            // Confirm a second time after a brief delay to avoid a transient miss.
+            std::thread::sleep(Duration::from_millis(300));
+            if pane_alive(&pid) {
+                continue;
+            }
+            // The pane is gone, but the agent may already have spooled its
+            // done/comment just before dying. Drain THIS node's spool ONCE
+            // before cancelling, so a late frame rescues the run instead of
+            // being swallowed by the cancellation (GRAFT G10).
+            if let Ok(Some(ep)) = store.lock().unwrap().endpoint_for(&label, &r.node_id)
+                && let Ok(batches) = bridge.drain(&m, &ep.spool_dir)
+            {
+                let mut warned = std::collections::HashSet::new();
+                let mut files = Vec::new();
+                for b in batches {
+                    let mut keep = false;
+                    for fr in &b.frames {
+                        if matches!(ingest_frame(store, fr, &label, &mut warned), Ingest::Retry) {
+                            keep = true;
+                        }
+                    }
+                    if !keep {
+                        files.push(b.file.clone());
+                    }
+                }
+                let _ = bridge.cleanup(&m, &ep.spool_dir, &files);
+            }
+            // Re-read: a drained done (incl. the lost-run rescue) closes it.
+            let still_open = store
+                .lock()
+                .unwrap()
+                .open_run_node(r.id)
+                .ok()
+                .flatten()
+                .is_some();
+            if still_open {
+                let _ = store.lock().unwrap().finish_with_comment(
+                    r.id,
+                    &r.node_id,
+                    "cancelled",
+                    Some("cancelled"),
+                    Some("daemon restart interrupted launch"),
+                    "daemon restarted and the remote pane was gone; run cancelled",
+                );
+                crate::events::run_update();
+            }
+        }
+        // live agent pane → adopted; the normal drain resolves it.
+    }
+}

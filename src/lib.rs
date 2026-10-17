@@ -20,6 +20,8 @@ pub mod paths;
 pub mod prompt;
 pub mod protocol;
 pub mod reconcile;
+pub mod remote;
+pub mod remote_shim;
 pub mod skill;
 pub mod store;
 pub mod tui;

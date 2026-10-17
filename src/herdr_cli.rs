@@ -18,6 +18,11 @@ pub struct HerdrCli {
     pub bin: String,
     /// When set, exported as HERDR_SOCKET_PATH so we talk to one session.
     pub socket: Option<PathBuf>,
+    /// When set, every API call is prefixed `--machine <label>` and is served
+    /// by that REMOTE herdr server over ssh. Management verbs (machine
+    /// list/status) are NEVER prefixed. A machine-scoped client always scrubs
+    /// HERDR_SOCKET_PATH (a local session pin can never target a remote box).
+    pub machine: Option<String>,
 }
 
 impl HerdrCli {
@@ -27,7 +32,11 @@ impl HerdrCli {
     /// `herdr` CLI discovers the running server on its own; explicit per-call
     /// targeting can be added with [`HerdrCli::with_socket`].
     pub fn new(bin: impl Into<String>) -> Self {
-        HerdrCli { bin: bin.into(), socket: None }
+        HerdrCli {
+            bin: bin.into(),
+            socket: None,
+            machine: None,
+        }
     }
 
     /// Pin all calls to a specific herdr session socket.
@@ -36,11 +45,23 @@ impl HerdrCli {
         self
     }
 
+    /// Target a REMOTE herdr machine (all forwarded API verbs ride
+    /// `herdr --machine <label> …`). Clone the daemon-wide client per dispatch.
+    pub fn with_machine(mut self, label: impl Into<String>) -> Self {
+        self.machine = Some(label.into());
+        self.socket = None;
+        self
+    }
+
     fn command(&self) -> Command {
         // Start from a clean environment for the socket var so a value inherited
         // by this process never leaks in unintentionally.
         let mut c = Command::new(&self.bin);
-        if let Some(s) = &self.socket {
+        // The `--machine` selector is GLOBAL and must precede the subcommand.
+        if let Some(m) = &self.machine {
+            c.arg("--machine").arg(m);
+            c.env_remove("HERDR_SOCKET_PATH");
+        } else if let Some(s) = &self.socket {
             c.env("HERDR_SOCKET_PATH", s);
         } else {
             c.env_remove("HERDR_SOCKET_PATH");
@@ -61,7 +82,11 @@ impl HerdrCli {
             out.stderr.clone()
         };
         let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| {
-            RoadError::Herdr(format!("`herdr {}` non-JSON: {}", args.join(" "), text.trim()))
+            RoadError::Herdr(format!(
+                "`herdr {}` non-JSON: {}",
+                args.join(" "),
+                text.trim()
+            ))
         })?;
         if let Some(err) = value.get("error") {
             return Err(RoadError::Herdr(format!(
@@ -71,9 +96,16 @@ impl HerdrCli {
             )));
         }
         if !out.status.success() {
-            return Err(RoadError::Herdr(format!("`herdr {}` exited {}", args.join(" "), out.status)));
+            return Err(RoadError::Herdr(format!(
+                "`herdr {}` exited {}",
+                args.join(" "),
+                out.status
+            )));
         }
-        Ok(value.get("result").cloned().unwrap_or(serde_json::Value::Null))
+        Ok(value
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
     }
 
     // ---- reads -------------------------------------------------------------
@@ -97,7 +129,66 @@ impl HerdrCli {
 
     /// The currently focused workspace id, if any.
     pub fn focused_workspace(&self) -> RoadResult<Option<String>> {
-        Ok(self.workspaces()?.into_iter().find(|w| w.focused).map(|w| w.workspace_id))
+        Ok(self
+            .workspaces()?
+            .into_iter()
+            .find(|w| w.focused)
+            .map(|w| w.workspace_id))
+    }
+
+    // ---- remote machine management (never --machine prefixed) --------------
+
+    /// `herdr machine list --json`: the saved SSH machine catalog. This is a
+    /// LOCAL management verb; it must never ride a `--machine` prefix.
+    pub fn machine_list(bin: &str) -> RoadResult<Vec<MachineRec>> {
+        let out = wait_output(
+            Command::new(bin)
+                .env_remove("HERDR_SOCKET_PATH")
+                .args(["machine", "list", "--json"]),
+            CALL_TIMEOUT,
+        )?;
+        let text = if !out.stdout.trim().is_empty() {
+            out.stdout
+        } else {
+            out.stderr
+        };
+        let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| {
+            RoadError::Herdr(format!(
+                "`herdr machine list --json` non-JSON: {}",
+                text.trim()
+            ))
+        })?;
+        if let Some(err) = value.get("error") {
+            return Err(RoadError::Herdr(format!(
+                "{}: {}",
+                err["code"].as_str().unwrap_or("failed"),
+                err["message"].as_str().unwrap_or("")
+            )));
+        }
+        Ok(serde_json::from_value(value).unwrap_or_default())
+    }
+
+    /// `herdr machine status <label> --json` → reachable? (unprefixed).
+    pub fn machine_status(bin: &str, label: &str) -> RoadResult<bool> {
+        let out = wait_output(
+            Command::new(bin)
+                .env_remove("HERDR_SOCKET_PATH")
+                .args(["machine", "status", label, "--json"]),
+            CALL_TIMEOUT,
+        )?;
+        let text = if !out.stdout.trim().is_empty() {
+            out.stdout
+        } else {
+            out.stderr
+        };
+        let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| {
+            RoadError::Herdr(format!("`herdr machine status` non-JSON: {}", text.trim()))
+        })?;
+        Ok(value
+            .as_array()
+            .and_then(|a| a.iter().find(|m| m["label"].as_str() == Some(label)))
+            .and_then(|m| m["status"].as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("reachable")))
     }
 
     // ---- writes ------------------------------------------------------------
@@ -112,8 +203,11 @@ impl HerdrCli {
         focus: bool,
     ) -> RoadResult<String> {
         let mut args: Vec<String> = vec![
-            "pane".into(), "split".into(), anchor.into(),
-            "--direction".into(), direction.into(),
+            "pane".into(),
+            "split".into(),
+            anchor.into(),
+            "--direction".into(),
+            direction.into(),
         ];
         if let Some(dir) = cwd {
             args.push("--cwd".into());
@@ -123,9 +217,16 @@ impl HerdrCli {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
         }
-        args.push(if focus { "--focus".into() } else { "--no-focus".into() });
+        args.push(if focus {
+            "--focus".into()
+        } else {
+            "--no-focus".into()
+        });
 
-        let r = self.call(&args.iter().map(String::as_str).collect::<Vec<_>>(), CALL_TIMEOUT)?;
+        let r = self.call(
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            CALL_TIMEOUT,
+        )?;
         // herdr nests the created pane under `pane` or `root_pane` across calls.
         let id = r["pane"]["pane_id"]
             .as_str()
@@ -146,9 +247,12 @@ impl HerdrCli {
         focus: bool,
     ) -> RoadResult<String> {
         let mut args: Vec<String> = vec![
-            "tab".into(), "create".into(),
-            "--workspace".into(), workspace.into(),
-            "--label".into(), label.into(),
+            "tab".into(),
+            "create".into(),
+            "--workspace".into(),
+            workspace.into(),
+            "--label".into(),
+            label.into(),
         ];
         if let Some(dir) = cwd {
             args.push("--cwd".into());
@@ -158,9 +262,16 @@ impl HerdrCli {
             args.push("--env".into());
             args.push(format!("{k}={v}"));
         }
-        args.push(if focus { "--focus".into() } else { "--no-focus".into() });
+        args.push(if focus {
+            "--focus".into()
+        } else {
+            "--no-focus".into()
+        });
 
-        let r = self.call(&args.iter().map(String::as_str).collect::<Vec<_>>(), CALL_TIMEOUT)?;
+        let r = self.call(
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            CALL_TIMEOUT,
+        )?;
         let id = r["root_pane"]["pane_id"]
             .as_str()
             .or_else(|| r["pane"]["pane_id"].as_str())
@@ -174,6 +285,14 @@ impl HerdrCli {
         Ok(())
     }
 
+    /// Close a pane by id (closing a tab's root pane closes the tab). Used to
+    /// roll back a remote dispatch when herdr silently fell back to $HOME for
+    /// a bad `--cwd`.
+    pub fn close_pane(&self, pane: &str) -> RoadResult<()> {
+        self.call(&["pane", "close", pane], CALL_TIMEOUT)?;
+        Ok(())
+    }
+
     pub fn rename_agent(&self, pane: &str, name: &str) -> RoadResult<()> {
         // Best effort: older/newer herdr spellings; ignore failure.
         let _ = self.call(&["agent", "rename", pane, name], CALL_TIMEOUT);
@@ -181,36 +300,80 @@ impl HerdrCli {
     }
 
     /// Start an agent in an idle shell pane. Returns the detected session id.
-    pub fn agent_start(&self, name: &str, kind: &str, pane: &str, agent_args: &[String]) -> RoadResult<Option<String>> {
+    pub fn agent_start(
+        &self,
+        name: &str,
+        kind: &str,
+        pane: &str,
+        agent_args: &[String],
+    ) -> RoadResult<Option<String>> {
         let timeout_ms = "120000";
         let mut args: Vec<String> = vec![
-            "agent".into(), "start".into(), name.into(),
-            "--kind".into(), kind.into(),
-            "--pane".into(), pane.into(),
-            "--timeout".into(), timeout_ms.into(),
+            "agent".into(),
+            "start".into(),
+            name.into(),
+            "--kind".into(),
+            kind.into(),
+            "--pane".into(),
+            pane.into(),
+            "--timeout".into(),
+            timeout_ms.into(),
         ];
         if !agent_args.is_empty() {
             args.push("--".into());
             args.extend(agent_args.iter().cloned());
         }
-        let r = self.call(&args.iter().map(String::as_str).collect::<Vec<_>>(), Duration::from_secs(130))?;
-        Ok(r["agent"]["agent_session"]["value"].as_str().map(|s| s.to_string()))
+        let r = self.call(
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            Duration::from_secs(130),
+        )?;
+        Ok(r["agent"]["agent_session"]["value"]
+            .as_str()
+            .map(|s| s.to_string()))
     }
 
     /// Submit the prompt, optionally waiting until the agent settles. Returns
     /// true if a terminal state was observed within `timeout`.
-    pub fn agent_prompt_wait(&self, target: &str, text: &str, timeout: Duration) -> RoadResult<String> {
+    pub fn agent_prompt_wait(
+        &self,
+        target: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> RoadResult<String> {
         let ms = timeout.as_millis().to_string();
         let args = [
-            "agent", "prompt", target, text,
+            "agent",
+            "prompt",
+            target,
+            text,
             "--wait",
-            "--until", "idle", "--until", "done", "--until", "blocked",
-            "--timeout", &ms,
+            "--until",
+            "idle",
+            "--until",
+            "done",
+            "--until",
+            "blocked",
+            "--timeout",
+            &ms,
         ];
         let r = self.call(&args, timeout + Duration::from_secs(5))?;
         // Return the observed state if herdr reports one; "" when inconclusive.
-        let state = r["state"].as_str().or_else(|| r["agent_status"].as_str()).unwrap_or("").to_string();
+        let state = r["state"]
+            .as_str()
+            .or_else(|| r["agent_status"].as_str())
+            .unwrap_or("")
+            .to_string();
         Ok(state)
+    }
+
+    /// Submit the prompt WITHOUT --wait (returns once submitted). Remote
+    /// dispatch uses this and polls `pane list`, because a long blocking wait
+    /// over the non-interactive SSH bridge can be torn down on idle and turn a
+    /// healthy agent into a spurious 'lost' run.
+    pub fn agent_prompt_nowait(&self, target: &str, text: &str) -> RoadResult<()> {
+        let args = ["agent", "prompt", target, text];
+        self.call(&args, CALL_TIMEOUT)?;
+        Ok(())
     }
 
     /// Re-read an agent pane's current status from the pane list.
@@ -254,6 +417,20 @@ pub struct Workspace {
     pub pane_count: usize,
 }
 
+/// One saved SSH machine (`herdr machine list --json` row).
+#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq)]
+pub struct MachineRec {
+    pub id: String,
+    pub label: String,
+    /// OpenSSH target/alias used for roadboard's own ssh calls.
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Default)]
 pub struct Pane {
     pub pane_id: String,
@@ -282,7 +459,10 @@ pub struct AgentSession {
 
 impl Pane {
     pub fn session_id(&self) -> Option<&str> {
-        self.agent_session.as_ref().map(|s| s.value.as_str()).filter(|v| !v.is_empty())
+        self.agent_session
+            .as_ref()
+            .map(|s| s.value.as_str())
+            .filter(|v| !v.is_empty())
     }
     pub fn is_settled(&self) -> bool {
         matches!(self.agent_status.as_str(), "idle" | "done" | "blocked")

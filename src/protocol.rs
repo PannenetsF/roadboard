@@ -53,40 +53,96 @@ pub enum Request {
         run_id: Option<i64>,
     },
     /// Create (if absent) and return the vault-relative detail-file path.
-    OpenDetail { target: NodeTarget },
+    OpenDetail {
+        target: NodeTarget,
+    },
     /// Read a node's detail note content (does not create it).
-    GetDetail { id: String },
+    GetDetail {
+        id: String,
+    },
     /// Resolve where/how a node would dispatch (cwd, harness, timeout) without
-    /// launching anything — used for the pre-dispatch confirmation.
-    ResolveBinding { id: String },
+    /// launching anything — used for the pre-dispatch confirmation. When
+    /// `machine` is set the resolution is evaluated AS-IF bound to that herdr
+    /// machine (remote cwd check, remote open workspaces); it never writes.
+    ResolveBinding {
+        id: String,
+        #[serde(default)]
+        machine: Option<String>,
+    },
     /// Bind a node's dispatch cwd by writing it into its detail frontmatter.
-    BindCwd { id: String, cwd: String },
+    /// With `machine`, cwd+machine are written in one edit and the cwd is
+    /// validated on that remote machine when reachable (warn-and-persist when
+    /// the machine is offline).
+    BindCwd {
+        id: String,
+        cwd: String,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    /// Bind a node to a remote herdr machine label (frontmatter `machine:`).
+    BindMachine {
+        id: String,
+        machine: String,
+    },
+    /// List saved herdr machines + reachability + cached remote base.
+    RemoteStatus,
+    /// Install the shim + agent skill on a remote machine now (lazy otherwise).
+    RemoteProvision {
+        machine: String,
+    },
+    /// Housekeep ended remote endpoints (spool/staged) for one machine.
+    RemoteReap {
+        machine: String,
+    },
     /// Pin a node's herdr workspace (wins over the client's current space).
-    BindWorkspace { id: String, workspace: String },
+    BindWorkspace {
+        id: String,
+        workspace: String,
+    },
     /// Create a new task (line + inline id + detail note). `as_child` inserts it
     /// as the first child of the target; otherwise as the next sibling right
     /// after the target's subtree. The target may be any node id.
-    AddTask { target_id: String, text: String, as_child: bool },
+    AddTask {
+        target_id: String,
+        text: String,
+        as_child: bool,
+    },
     /// Assign inline ids (+ detail notes) to every id-less task at once.
     EnsureAllIds,
     /// Rename a node's visible text (inline id preserved).
-    RenameTask { id: String, text: String },
+    RenameTask {
+        id: String,
+        text: String,
+    },
     /// Write the detail note's `## Description` section (the only detail
     /// content inlined into a run prompt).
-    SetDescription { id: String, text: String },
+    SetDescription {
+        id: String,
+        text: String,
+    },
     /// Assemble (but do not send/persist) the exact run prompt for preview.
-    PreviewPrompt { id: String, note: Option<String> },
+    PreviewPrompt {
+        id: String,
+        note: Option<String>,
+    },
     /// Soft (mark [-] cancelled, default) or hard (remove the subtree lines)
     /// delete of a node.
-    DeleteTask { id: String, hard: bool },
+    DeleteTask {
+        id: String,
+        hard: bool,
+    },
     /// Phase B: dispatch a node into a real herdr agent pane.
     Dispatch(DispatchReq),
     /// Append a comment (agent or user).
     Comment(CommentReq),
     /// Phase B: agent reports completion; daemon applies stage mark transition.
     Done(DoneReq),
-    ListRuns { id: String },
-    ListComments { id: String },
+    ListRuns {
+        id: String,
+    },
+    ListComments {
+        id: String,
+    },
     /// Request daemon exit (used by `roadboard daemon stop`).
     Shutdown,
 }
@@ -108,6 +164,11 @@ pub struct DispatchReq {
     /// `## Operator note`); persisted in the run snapshot, never the vault.
     #[serde(default)]
     pub note: Option<String>,
+    /// Remote herdr machine label. When set the run dispatches over
+    /// `herdr --machine <label>` against a remote cwd; the client's local
+    /// HERDR_WORKSPACE_ID is then ignored. None = this machine (local).
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,6 +237,9 @@ pub struct RunDto {
     pub result_summary: Option<String>,
     pub started_at: String,
     pub ended_at: Option<String>,
+    /// herdr machine label the run executed on; None = the local server.
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,14 +254,23 @@ pub struct CommentDto {
 
 impl Frame {
     pub fn ok(id: u64, result: serde_json::Value) -> Self {
-        Frame { id: Some(id), ok: true, result: Some(result), error: None, event: None }
+        Frame {
+            id: Some(id),
+            ok: true,
+            result: Some(result),
+            error: None,
+            event: None,
+        }
     }
     pub fn err(id: u64, code: impl Into<String>, message: impl Into<String>) -> Self {
         Frame {
             id: Some(id),
             ok: false,
             result: None,
-            error: Some(WireError { code: code.into(), message: message.into() }),
+            error: Some(WireError {
+                code: code.into(),
+                message: message.into(),
+            }),
             event: None,
         }
     }

@@ -1,7 +1,7 @@
 id = "roadboard"
 name = "Roadboard"
 version = "0.1.0"
-min_herdr_version = "0.9.1"
+min_herdr_version = "0.9.5"
 description = "Obsidian roadmap.md as a 7-state task tree; dispatch nodes into herdr agents."
 platforms = ["macos", "linux"]
 
