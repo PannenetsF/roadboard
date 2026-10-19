@@ -88,7 +88,12 @@ acquire() {
   trap 'rm -rf "$lockd" 2>/dev/null' EXIT
 }
 
-# Append one frame. $1=verb, $2=body_b64 or '', $3=json tail (outcome/summary).
+# Append one frame. $1=verb, $2=body_b64 or '', $3=json tail. The tail is
+# ALWAYS verb-specific and MUST be emitted even when its payload is empty:
+# for a done it carries `"outcome":…` (a plain `done --outcome ok` has an
+# empty summary, and dropping the tail would silently strip the outcome,
+# which the daemon decodes as failure), and for a comment it carries
+# `"body_b64":…` (an empty comment still needs the field to be well-formed).
 append_frame() {
   verb=$1; body=$2; tail=$3
   seqf="$ROADBOARD_SPOOL/seq"
@@ -102,15 +107,9 @@ append_frame() {
   ts=$(date +%s)
   nonce=$(mint_nonce)
   valid_hex "$nonce" 16 || die "bad nonce" 5
-  if [ -n "$body" ]; then
-    printf '{"v":1,"run":%s,"node":"%s","seq":%s,"nonce":"%s","ts":%s,"verb":"%s",%s"tok":"%s"}\n' \
-      "$RUN" "$NODE" "$n" "$nonce" "$ts" "$verb" "$tail" "$TOKEN" \
-      >> "$ROADBOARD_SPOOL/spool.ndjson" || die "cannot append spool" 5
-  else
-    printf '{"v":1,"run":%s,"node":"%s","seq":%s,"nonce":"%s","ts":%s,"verb":"%s","tok":"%s"}\n' \
-      "$RUN" "$NODE" "$n" "$nonce" "$ts" "$verb" "$TOKEN" \
-      >> "$ROADBOARD_SPOOL/spool.ndjson" || die "cannot append spool" 5
-  fi
+  printf '{"v":1,"run":%s,"node":"%s","seq":%s,"nonce":"%s","ts":%s,"verb":"%s",%s"tok":"%s"}\n' \
+    "$RUN" "$NODE" "$n" "$nonce" "$ts" "$verb" "$tail" "$TOKEN" \
+    >> "$ROADBOARD_SPOOL/spool.ndjson" || die "cannot append spool" 5
 }
 
 verb=${1:-}
@@ -171,9 +170,17 @@ valid_hex "$TOKEN" 32 || die "invalid ROADBOARD_TOKEN" 3
 acquire
 
 if [ "$verb" = "comment" ]; then
-  tail=$(printf '"body_b64":"%s",' "$(b64 "$body")")
+  if [ -n "$body" ]; then
+    tail=$(printf '"body_b64":"%s",' "$(b64 "$body")")
+  else
+    # Empty comment: emit NO body field so the daemon drops the malformed frame
+    # (it never posts a 0-length agent comment) instead of dropping outcome.
+    tail=""
+  fi
   append_frame comment "$(b64 "$body")" "$tail"
 else
+  # outcome is ALWAYS present, even with an empty summary (a bare
+  # `done --outcome ok`); dropping it would be decoded by the daemon as fail.
   tail=$(printf '"outcome":"%s","summary_b64":"%s",' "$outcome" "$(b64 "$body")")
   append_frame done "$(b64 "$body")" "$tail"
 fi

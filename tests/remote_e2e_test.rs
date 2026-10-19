@@ -393,6 +393,51 @@ fn remote_comment_and_done_drain_flip_the_vault_mark() {
 }
 
 #[test]
+fn bare_done_outcome_ok_without_summary_is_not_decoded_as_fail() {
+    // Regression: the shim dropped the entire JSON tail (incl. `"outcome"`)
+    // when the body was empty, so the documented primary invocation
+    // `roadboard done --outcome ok` (no --summary) produced an outcome-less
+    // frame that the daemon decoded as FAIL. Caught only by real-machine
+    // acceptance; the existing happy-path test always passed --summary.
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let seeded = seed_open_remote_run(&s, "r1", 102);
+
+    // The spool frame itself must carry outcome:ok even with an empty summary.
+    run_shim(&s, &seeded, "r1", &["done", "--outcome", "ok"]);
+    let frame = std::fs::read_to_string(seeded.spool.join("spool.ndjson")).unwrap();
+    let frame = frame.trim();
+    assert!(
+        frame.contains("\"outcome\":\"ok\""),
+        "bare done/ok frame lost its outcome: {frame}"
+    );
+
+    wait_until(
+        || {
+            std::fs::read_to_string(&s.roadmap)
+                .unwrap()
+                .contains("- [?] task one")
+        },
+        "r1 -> review mark",
+    );
+    wait_until(
+        || {
+            let conn = rusqlite::Connection::open(&s.db).unwrap();
+            conn.query_row("SELECT status,outcome FROM runs WHERE id=102", [], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap(),
+                    r.get::<_, Option<String>>(1).unwrap(),
+                ))
+            })
+            .map(|(st, out)| st == "done" && out.as_deref() == Some("ok"))
+            .unwrap_or(false)
+        },
+        "run 102 finished ok (not fail)",
+    );
+}
+
+#[test]
 fn duplicate_nonce_is_deduped_and_forged_token_is_dropped() {
     let _g = lock_env();
     let _env = EnvGuard::new();
