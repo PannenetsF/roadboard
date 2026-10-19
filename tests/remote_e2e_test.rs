@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard};
 use roadboard::client::Client;
 use roadboard::herdr_cli::MachineRec;
 use roadboard::protocol::Request;
-use roadboard::remote::SshBridge;
+use roadboard::remote::{ReportTransport, SshBridge};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -715,6 +715,125 @@ fn undeliverable_frame_is_retried_then_quarantined_not_lost_silently() {
     assert!(open.is_none(), "run must remain open after quarantine");
 }
 
+/// Reap vs. re-dispatch TOCTU regression. The reap decision (no open run,
+/// ended past grace) and the destructive remote `gc` are separated by a network
+/// round-trip. If the node is re-dispatched in that window, the endpoint must
+/// stay active even though the (already-in-flight) gc removes the spool dir:
+/// the shim recreates it via mkdir -p and the supervisor must still drain the
+/// new run's frames. An unconditional reaped=1 used to blackhole them forever.
+#[test]
+fn reaping_raced_by_a_redispatch_does_not_blackhole_the_new_run() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+    let base = remote_base(&s);
+    let spool = base.join("spool").join("r1");
+    let spool_s = spool.to_string_lossy().into_owned();
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        // An old run, ended past the 10-min reap grace.
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,status,\
+             started_at,ended_at,outcome,herdr_machine,report_token,remote_base) \
+             VALUES(401,'r1','claude','/repo','{}','p','cancelled',\
+             datetime('now','-30 minutes'),datetime('now','-11 minutes'),'cancelled',\
+             'fakebox','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?1)",
+            rusqlite::params![base.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO remote_endpoints(machine,node_id,spool_dir,reaped) VALUES('fakebox','r1',?1,0)",
+            rusqlite::params![spool_s],
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(&spool).unwrap();
+    let bridge = SshBridge::new(s.root.join("ctl"));
+    let m = fake_machine();
+    bridge.provision(&m, &bridge.discover(&m).unwrap()).unwrap();
+
+    // --- The re-dispatch lands while an old-state gc is already in flight. ---
+    let token = "fedcba9876543210fedcba9876543210".to_string();
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,pane_id,\
+             timeout_deadline_ms,herdr_machine,report_token,remote_base) \
+             VALUES(402,'r1','claude','/repo','{}','p','rp1',NULL,'fakebox',?1,?2)",
+            rusqlite::params![token, base.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        // endpoint_upsert on the new dispatch (also un-reaps a reaped row).
+        conn.execute(
+            "UPDATE remote_endpoints SET reaped=0, spool_dir=?1 WHERE machine='fakebox' AND node_id='r1'",
+            rusqlite::params![spool_s],
+        )
+        .unwrap();
+    }
+
+    // The old gc round-trip completes NOW and deletes the spool the new run had
+    // just (re)created.
+    bridge.gc(&m, &spool_s, &[]).unwrap();
+    assert!(!spool.exists(), "gc should have removed the spool dir");
+
+    // The post-gc mark must refuse: the node has an open run.
+    {
+        let store = roadboard::store::Store::open(&s.db).unwrap();
+        let marked = store.mark_reaped_if_idle("fakebox", "r1").unwrap();
+        assert!(
+            !marked,
+            "conditional reaping must not fire with an open run"
+        );
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        let reaped: i64 = conn
+            .query_row(
+                "SELECT reaped FROM remote_endpoints WHERE machine='fakebox' AND node_id='r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reaped, 0, "endpoint must stay active for the open run");
+    }
+
+    // The agent reports AFTER the gc. The shim recreates the spool; the live
+    // supervisor drains it and flips the mark — proving no blackhole.
+    let seeded = Seeded {
+        run_id: 402,
+        token,
+        spool: spool.clone(),
+    };
+    run_shim(
+        &s,
+        &seeded,
+        "r1",
+        &[
+            "done",
+            "--outcome",
+            "ok",
+            "--summary",
+            "ran despite reap race",
+        ],
+    );
+    wait_until(
+        || {
+            std::fs::read_to_string(&s.roadmap)
+                .unwrap()
+                .contains("- [?] task one")
+        },
+        "r1 done/ok after gc-vs-redispatch race -> review mark",
+    );
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let (status, outcome): (String, Option<String>) = conn
+        .query_row("SELECT status,outcome FROM runs WHERE id=402", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((status.as_str(), outcome.as_deref()), ("done", Some("ok")));
+}
+
 /// Regression for a non-reentrant self-deadlock in the RemoteProvision handler:
 /// the `match app.store.lock()…get_machine()` scrutinee's temporary guard lived
 /// until the END of the match, so the cache-miss arm's second `store.lock()`
@@ -769,5 +888,159 @@ fn fresh_machine_provision_does_not_deadlock_and_daemon_stays_live() {
     assert!(
         start.elapsed().as_secs() < 5,
         "GetTree blocked after provision"
+    );
+}
+
+/// D6 regression: a late done from an older `lost` run must NOT overwrite the
+/// verdict of a NEWER run that already settled. The 24h rescue exists only for
+/// the node's LATEST lost run; once a subsequent run has taken the mark, the
+/// stale agent (its tab kept running) reporting `done/ok` is acknowledged and
+/// dropped — it can never turn a newer fail into a review, nor rescue the old
+/// run.
+#[test]
+fn late_done_from_older_lost_run_cannot_override_a_newer_settled_run() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+
+    let base = remote_base(&s);
+    let spool = base.join("spool").join("r1");
+    std::fs::create_dir_all(&spool).unwrap();
+    let base_s = base.to_string_lossy();
+    let spool_s = spool.to_string_lossy();
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        // Older run 303: lost 2h ago (token T1).
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,status,\
+             started_at,ended_at,outcome,herdr_machine,report_token,remote_base) \
+             VALUES(303,'r1','claude','/repo','{}','p','lost',\
+             datetime('now','-3 hours'),datetime('now','-2 hours'),'timeout',\
+             'fakebox','11111111111111111111111111111111',?1)",
+            rusqlite::params![base_s],
+        )
+        .unwrap();
+        // Newer run 304 already FAILED (its verdict owns the mark).
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,status,\
+             started_at,ended_at,outcome,herdr_machine,report_token,remote_base) \
+             VALUES(304,'r1','claude','/repo','{}','p','failed',\
+             datetime('now','-2 hours'),datetime('now','-1 hours'),'fail',\
+             'fakebox','22222222222222222222222222222222',?1)",
+            rusqlite::params![base_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO remote_endpoints(machine,node_id,spool_dir,reaped) VALUES('fakebox','r1',?1,0)",
+            rusqlite::params![spool_s],
+        )
+        .unwrap();
+    }
+    // The stale agent left running on run 303 reports done/ok.
+    let frame = r#"{"v":1,"run":303,"node":"r1","seq":1,"nonce":"aaaaaaaaaaaaaaaa","ts":1,"verb":"done","outcome":"ok","summary_b64":"","tok":"11111111111111111111111111111111"}"#;
+    append_raw_frame(&spool, frame);
+
+    // The frame is drained (live spool consumed) but must neither flip the mark
+    // nor rescue the old run nor post a late-rescue note.
+    wait_until(
+        || !spool.join("spool.ndjson").exists(),
+        "stale done frame drained",
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let roadmap = std::fs::read_to_string(&s.roadmap).unwrap();
+    assert!(
+        !roadmap.contains("[?]") && !roadmap.contains("[!]"),
+        "stale done from older run 303 overrode newer run 304's verdict:\n{roadmap}"
+    );
+    let comments = client
+        .call(&Request::ListComments { id: "r1".into() })
+        .unwrap();
+    assert!(
+        comments.as_array().unwrap().is_empty(),
+        "no rescue/comment should be posted: {comments}"
+    );
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let (st, oc): (String, Option<String>) = conn
+        .query_row("SELECT status,outcome FROM runs WHERE id=303", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        (st.as_str(), oc.as_deref()),
+        ("lost", Some("timeout")),
+        "older lost run must not be rescued over a newer settled run"
+    );
+}
+
+/// D7 regression: a failure of the REMOTE staging step AFTER the run row is
+/// created must CANCEL the run, not leak an open row that wedges the node
+/// ("already has an open run"). We force `prepare_run` to fail by placing a
+/// plain FILE where it `mkdir -p`s the node spool; the dispatch thread must end
+/// the run cancelled and leave the node dispatchable again.
+#[test]
+fn remote_stage_failure_after_create_run_cancels_instead_of_wedging() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+
+    let base = remote_base(&s);
+    std::fs::create_dir_all(&base).unwrap();
+    // A regular FILE at <base>/spool makes `mkdir -p <base>/spool/r1` fail
+    // (ENOTDIR) inside prepare_run.
+    std::fs::write(base.join("spool"), b"block").unwrap();
+    let remote_cwd = s.remote_home.join("repo");
+
+    let resp = client
+        .call(&Request::Dispatch(roadboard::protocol::DispatchReq {
+            id: "r1".into(),
+            stage: None,
+            harness: None,
+            cwd: Some(remote_cwd.to_string_lossy().into_owned()),
+            resume: false,
+            workspace: None,
+            note: None,
+            machine: Some("fakebox".into()),
+        }))
+        .unwrap();
+    assert_eq!(resp["spawned"], true);
+
+    // Wait for the run to APPEAR and then be cancelled. (A bare "no open run"
+    // predicate is true from the start — before the async dispatch creates the
+    // row — and would return before the code under test even runs.)
+    wait_until(
+        || {
+            let conn = rusqlite::Connection::open(&s.db).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM runs
+                 WHERE node_id='r1' AND ended_at IS NOT NULL AND status='cancelled'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                == 1
+        },
+        "the staging-failed run is created and then cancelled",
+    );
+    // The spool-blocking file and any partial remote tree are cleaned up.
+    assert!(
+        !base.join("spool").join("r1").exists(),
+        "gc on launch failure should remove the partial node spool"
+    );
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let (status, outcome): (String, Option<String>) = conn
+        .query_row(
+            "SELECT status,outcome FROM runs WHERE node_id='r1' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (status.as_str(), outcome.as_deref()),
+        ("cancelled", Some("cancelled")),
+        "the staged-then-failed run must be recorded cancelled, not lost/open"
     );
 }

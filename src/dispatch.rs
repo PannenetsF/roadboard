@@ -16,7 +16,7 @@ use crate::model::Tree;
 use crate::obsidian::{Edit, Gateway};
 use crate::paths::Paths;
 use crate::prompt;
-use crate::remote::{MachineCatalog, SshBridge};
+use crate::remote::{MachineCatalog, ReportTransport, SshBridge};
 use crate::store::Store;
 
 const PANE_PREFIX: &str = "road-";
@@ -136,12 +136,26 @@ impl<'a> Dispatcher<'a> {
         )?;
 
         // Write the system-prompt snapshot file (harness --append-system-prompt-file).
+        // This is a fallible local write AFTER the run row exists; a disk/perm
+        // error here must cancel the run, not leave the node wedged with an open
+        // run that can never be retried.
         let sys_file = self.paths.run_prompt(run_id);
-        if let Some(parent) = sys_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Some(sys) = &built.system {
-            std::fs::write(&sys_file, sys)?;
+        if let Err(e) = (|| -> RoadResult<()> {
+            if let Some(parent) = sys_file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if let Some(sys) = &built.system {
+                std::fs::write(&sys_file, sys)?;
+            }
+            Ok(())
+        })() {
+            let _ = self.store.lock().unwrap().finish_run(
+                run_id,
+                "cancelled",
+                Some("cancelled"),
+                Some(&format!("launch failed: {e}")),
+            );
+            return Err(e);
         }
 
         // Everything after the run row exists can fail against herdr. Run that
@@ -187,9 +201,28 @@ impl<'a> Dispatcher<'a> {
                         p.pane_id.clone(),
                         !p.agent.is_empty(),
                         p.session_id().map(str::to_string),
+                        p.cwd.clone(),
                     )
                 })
             });
+            // cwd guard on bare-shell REUSE: a live tab whose agent exited may
+            // have been left (by the agent's last command, or a human) in a
+            // different directory. Starting a FRESH agent there silently runs in
+            // the wrong cwd — the same class herdr's --cwd fallback causes on
+            // fresh tabs. In that case abandon reuse and open a fresh tab in the
+            // bound cwd. An attached AGENT conversation is left alone: it
+            // continues its own session (whose cwd is part of that node's
+            // conversation state), and pane ownership is already pinned per node.
+            let matched = match matched {
+                // bare shell that drifted out of the bound cwd → fresh tab
+                Some((_, false, _, pcwd))
+                    if !local_cwd_matches(&cwd, std::path::Path::new(&pcwd)) =>
+                {
+                    None
+                }
+                Some((pid, has_agent, sess, _)) => Some((pid, has_agent, sess)),
+                None => None,
+            };
             let (pane_id, reuse_agent_session) = match matched {
                 // Alive pane with an attached agent → continue that session.
                 Some((pid, true, sess)) => (pid, sess),
@@ -273,10 +306,26 @@ impl<'a> Dispatcher<'a> {
                 return Err(e);
             }
         };
-        self.store
-            .lock()
-            .unwrap()
-            .attach_pane(run_id, &pane_id, &label, session.as_deref())?;
+        if let Err(e) =
+            self.store
+                .lock()
+                .unwrap()
+                .attach_pane(run_id, &pane_id, &label, session.as_deref())
+        {
+            // Agent already launching in a live pane; cancel the row so the node
+            // can retry, recording the orphaned tab instead of wedging open.
+            let _ = self.store.lock().unwrap().finish_with_comment(
+                run_id,
+                id,
+                "cancelled",
+                Some("cancelled"),
+                Some(&format!("attach failed: {e}")),
+                &format!(
+                    "run cancelled after attach_pane failed; agent tab {label} ({pane_id}) left running"
+                ),
+            );
+            return Err(e);
+        }
 
         // Submit and wait. A wait timeout does NOT kill the agent: mark the run
         // lost and leave the agent visible for a human to take over.
@@ -287,21 +336,24 @@ impl<'a> Dispatcher<'a> {
         {
             Ok(state) => {
                 if state == "blocked" {
-                    self.store.lock().unwrap().add_comment(
+                    // Annotation only; never let its insert failure abort.
+                    let _ = self.store.lock().unwrap().add_comment(
                         id,
                         Some(run_id),
                         "system",
                         "agent reported blocked without calling roadboard done",
-                    )?;
+                    );
                 }
             }
             Err(e) => {
-                self.store.lock().unwrap().add_comment(
+                // Best-effort annotation; it must not prevent the run from being
+                // marked lost (which would wedge the node open).
+                let _ = self.store.lock().unwrap().add_comment(
                     id,
                     Some(run_id),
                     "system",
                     &format!("wait ended: {e}"),
-                )?;
+                );
                 self.store.lock().unwrap().finish_run(
                     run_id,
                     "lost",
@@ -415,6 +467,16 @@ impl<'a> Dispatcher<'a> {
 }
 
 // ---- herdr-scoped workspace helpers (work for local AND remote clients) ----
+
+/// Compare a pane's reported cwd with the dispatch-bound LOCAL cwd. Prefers
+/// canonicalized paths (a tab created at `/tmp/x` may report `/private/tmp/x`),
+/// falling back to a raw path comparison when either path cannot canonicalize.
+fn local_cwd_matches(bound: &std::path::Path, actual: &std::path::Path) -> bool {
+    match (bound.canonicalize(), actual.canonicalize()) {
+        (Ok(b), Ok(a)) => b == a,
+        _ => bound == actual,
+    }
+}
 
 fn workspace_for_cwd_on(hc: &HerdrCli, cwd: &std::path::Path) -> RoadResult<Option<String>> {
     let panes = hc.panes(None)?;
@@ -572,17 +634,20 @@ impl<'a> Dispatcher<'a> {
         )?;
 
         // Stage the system prompt on the REMOTE host (the harness reads a
-        // remote path; the Mac snapshot file is unusable there).
-        let prepared = ssh.prepare_run(&m, &rb, id, run_id, built.system.as_deref())?;
-        let _ = self
-            .store
-            .lock()
-            .unwrap()
-            .endpoint_upsert(&m.label, id, &prepared.spool);
-
+        // remote path; the Mac snapshot file is unusable there). Both staging
+        // and the endpoint registration run INSIDE the cancel closure below:
+        // either can fail (an ssh drop / sqlite error) after the run row
+        // exists, and a bare `?` here would leave the node wedged with "already
+        // has an open run" and no way to retry.
         let hc = self.herdr.clone().with_machine(m.label.clone());
 
         let launch: RoadResult<(String, String, Option<String>)> = (|| {
+            let prepared = ssh.prepare_run(&m, &rb, id, run_id, built.system.as_deref())?;
+            self.store
+                .lock()
+                .unwrap()
+                .endpoint_upsert(&m.label, id, &prepared.spool)?;
+
             // Fail-closed bring-up (G4): shim + a no-op remote call succeed.
             ssh.bringup_probe(&m, &rb)?;
 
@@ -631,9 +696,20 @@ impl<'a> Dispatcher<'a> {
                             p.pane_id.clone(),
                             !p.agent.is_empty(),
                             p.session_id().map(str::to_string),
+                            p.cwd.clone(),
                         )
                     })
             });
+            // Same bare-shell reuse guard as the local path; compare against the
+            // REMOTE home (the bound cwd may be ~/… and herdr reports absolute).
+            // An attached agent conversation continues regardless (its cwd is
+            // part of that node's session; ownership is pinned per node/machine).
+            let matched = match matched {
+                // bare shell that drifted out of the bound cwd → fresh tab
+                Some((_, false, _, pcwd)) if !ssh.cwd_guard(&rb.home, &cwd_str, &pcwd) => None,
+                Some((pid, has_agent, sess, _)) => Some((pid, has_agent, sess)),
+                None => None,
+            };
             let (pane_id, reuse_agent_session) = match matched {
                 Some((pid, true, sess)) => (pid, sess),
                 Some((pid, false, _)) => (pid, None),
@@ -703,6 +779,11 @@ impl<'a> Dispatcher<'a> {
         let (pane_id, pane_label, session) = match launch {
             Ok(v) => v,
             Err(e) => {
+                // Remote cleanup BEFORE cancelling the row: the one-open-run
+                // index then blocks any re-dispatch until this gc has completed,
+                // closing the window in which a new run's freshly staged prompt
+                // could be removed. The shim recreates the spool dir itself.
+                let _ = ssh.gc(&m, &format!("{}/spool/{}", rb.base, id), &[]);
                 let _ = self.store.lock().unwrap().finish_run(
                     run_id,
                     "cancelled",
@@ -712,25 +793,47 @@ impl<'a> Dispatcher<'a> {
                 return Err(e);
             }
         };
-        self.store.lock().unwrap().attach_pane(
+        if let Err(e) = self.store.lock().unwrap().attach_pane(
             run_id,
             &pane_id,
             &pane_label,
             session.as_deref(),
-        )?;
+        ) {
+            // The agent is already starting in a live tab we can't safely kill;
+            // cancel the row (rather than wedge it open) and record where the
+            // orphaned agent is so a human can close the tab.
+            let _ = self.store.lock().unwrap().finish_with_comment(
+                run_id,
+                id,
+                "cancelled",
+                Some("cancelled"),
+                Some(&format!("attach failed: {e}")),
+                &format!(
+                    "run cancelled after attach_pane failed; agent tab {pane_label} ({pane_id}) left running"
+                ),
+            );
+            return Err(e);
+        }
 
         // Submit WITHOUT --wait and poll the remote pane status. A long blocking
         // wait over the ssh bridge can be torn down on idle and falsely mark a
         // healthy agent lost.
         if let Err(e) = hc.agent_prompt_nowait(&pane_id, &built.prompt) {
-            self.store.lock().unwrap().finish_with_comment(
-                run_id,
+            // The prompt never reached the agent, but its tab is live. Finish the
+            // row best-effort even if the annotation insert fails, so the node is
+            // never left wedged open.
+            let _ = self.store.lock().unwrap().add_comment(
                 id,
+                Some(run_id),
+                "system",
+                &format!("agent prompt failed: {e}; agent/tab left for inspection"),
+            );
+            let _ = self.store.lock().unwrap().finish_run_if_open(
+                run_id,
                 "lost",
                 Some("timeout"),
                 Some("prompt submission failed"),
-                &format!("agent prompt failed: {e}; agent/tab left for inspection"),
-            )?;
+            );
             return Ok(run_id);
         }
 
@@ -765,12 +868,14 @@ impl<'a> Dispatcher<'a> {
                     match p.agent_status.as_str() {
                         "idle" | "done" => return Ok(run_id),
                         "blocked" => {
-                            self.store.lock().unwrap().add_comment(
+                            // Annotation only: a DB hiccup must not abort the
+                            // settle loop and lose the blocked observation.
+                            let _ = self.store.lock().unwrap().add_comment(
                                 id,
                                 Some(run_id),
                                 "system",
                                 "agent reported blocked without calling roadboard done",
-                            )?;
+                            );
                             return Ok(run_id);
                         }
                         _ => {}
@@ -782,11 +887,11 @@ impl<'a> Dispatcher<'a> {
                         if failed_probes >= 6 {
                             // Contact lost: keep the run OPEN; the supervisor
                             // drains the agent's eventual reports on reconnect.
-                            self.store.lock().unwrap().add_comment(
+                            let _ = self.store.lock().unwrap().add_comment(
                                 id, Some(run_id), "system",
                                 "contact with the remote machine was lost near the deadline; \
                                  run stays open and agent reports will still be ingested on reconnect",
-                            )?;
+                            );
                             return Ok(run_id);
                         }
                         // Only re-mark lost if no concurrent drain already closed

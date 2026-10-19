@@ -546,6 +546,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Highest run id for a node (open or ended). The late-done rescue of an old
+    /// `lost` run is valid only while that run is STILL the node's latest run:
+    /// once a newer run has taken a verdict, a stale agent's late done must not
+    /// overwrite it (the unique open index means the newer run has ended).
+    pub fn latest_run_id(&self, node_id: &str) -> RoadResult<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM runs WHERE node_id=?1 ORDER BY id DESC LIMIT 1",
+                params![node_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// The node's most recent run that ended `lost` within `hours` (late-done
     /// rescue) and has no currently-open run. None otherwise.
     pub fn recent_lost_run(&self, node_id: &str, hours: i64) -> RoadResult<Option<RunRow>> {
@@ -596,12 +611,33 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn mark_reaped(&self, machine: &str, node_id: &str) -> RoadResult<()> {
-        self.conn.execute(
-            "UPDATE remote_endpoints SET reaped=1 WHERE machine=?1 AND node_id=?2",
+    /// Mark an endpoint reaped ONLY while the node has no open run. This closes
+    /// a TOCTU window against a concurrent re-dispatch: the reap decision
+    /// (`endpoint_reapable`) and the remote `gc` are separated by a network
+    /// round-trip, during which dispatch may already have created a fresh open
+    /// run (and `endpoint_upsert` flipped `reaped` back to 0). An unconditional
+    /// mark there would hide the NEW run's endpoint from the supervisor,
+    /// blackholing every frame it spools. Returns false when the row was not
+    /// reaped because an open run appeared.
+    pub fn mark_reaped_if_idle(&self, machine: &str, node_id: &str) -> RoadResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE remote_endpoints SET reaped=1
+             WHERE machine=?1 AND node_id=?2 AND reaped=0
+               AND NOT EXISTS (
+                 SELECT 1 FROM runs r
+                 WHERE r.node_id=?2 AND r.ended_at IS NULL
+               )",
             params![machine, node_id],
         )?;
-        Ok(())
+        Ok(n > 0)
+    }
+
+    /// True while the node currently has an open run. Cheap pre-flight the reap
+    /// paths call immediately BEFORE the destructive remote `gc`, shrinking
+    /// (the conditional mark closes) the window in which gc could remove a
+    /// freshly re-created spool.
+    pub fn node_has_open_run(&self, node_id: &str) -> RoadResult<bool> {
+        Ok(self.open_run(node_id)?.is_some())
     }
 
     /// Record an ingested frame nonce. Returns true if the (run,nonce) was

@@ -149,7 +149,7 @@ case "$cmd" in
         elif [ -n "${STUB_PANE_TITLE:-}" ]; then
           agent="${STUB_PANE_AGENT:-}"; status="${STUB_PANE_STATUS:-}"
           sid=""; [ -n "$agent" ] && sid='"agent_session":{"value":"22222222-3333-4444-5555-666666666666"},'
-          printf '{"id":2,"result":{"panes":[{"pane_id":"p9","workspace_id":"ws1","terminal_title":"%s","cwd":"/tmp","agent":"%s","agent_status":"%s",%s"focused":true}]}}\n' "$STUB_PANE_TITLE" "$agent" "$status" "$sid"
+          printf '{"id":2,"result":{"panes":[{"pane_id":"p9","workspace_id":"ws1","terminal_title":"%s","cwd":"%s","agent":"%s","agent_status":"%s",%s"focused":true}]}}\n' "$STUB_PANE_TITLE" "${STUB_PANE_CWD:-/tmp}" "$agent" "$status" "$sid"
         else
           printf '%s\n' '{"id":2,"result":{"panes":[{"pane_id":"p1","workspace_id":"ws1","terminal_title":"shell","cwd":"/tmp","agent":"","agent_status":"","focused":true}]}}'
         fi
@@ -670,6 +670,9 @@ fn reuses_existing_road_pane() {
     // for r1 recorded pane_id=p9 — a title match alone must never qualify
     // (that was the road-1/road-10 collision).
     env_guard.set("STUB_PANE_TITLE", "road-1");
+    // The historical pane still lives in the node's BOUND cwd (not drifted), so
+    // reuse is valid under the bare-shell cwd guard.
+    env_guard.set("STUB_PANE_CWD", &env.cfg.dispatch.cwd.to_string_lossy());
     {
         // Closed historical run that captured pane p9 for r1.
         env.store
@@ -713,15 +716,16 @@ fn reuses_existing_road_pane() {
         .unwrap();
 
     let inv = read_invocations(&log);
-    // global cwd-match list, ws-list, scoped list, start, prompt — no split/rename.
-    assert_eq!(inv.len(), 5, "{inv:?}");
+    // p9 lives in the BOUND cwd, so the global cwd-match pane list resolves the
+    // workspace directly (no separate workspace list): global list, scoped list,
+    // start, prompt — no tab create/split/rename.
+    assert_eq!(inv.len(), 4, "{inv:?}");
     assert_eq!(inv[0], vec!["pane", "list"]);
-    assert_eq!(inv[1], vec!["workspace", "list"]);
-    assert_eq!(inv[2][0..2], ["pane", "list"]);
-    assert_eq!(inv[3][0..3], ["agent", "start", "road-1-2"]);
-    let pane_idx = inv[3].iter().position(|a| a == "--pane").unwrap();
-    assert_eq!(inv[3][pane_idx + 1], "p9");
-    assert_eq!(inv[4][0..3], ["agent", "prompt", "p9"]);
+    assert_eq!(inv[1][0..2], ["pane", "list"]);
+    assert_eq!(inv[2][0..3], ["agent", "start", "road-1-2"]);
+    let pane_idx = inv[2].iter().position(|a| a == "--pane").unwrap();
+    assert_eq!(inv[2][pane_idx + 1], "p9");
+    assert_eq!(inv[3][0..3], ["agent", "prompt", "p9"]);
 
     let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
     assert_eq!(row.id, run_id);
@@ -740,6 +744,9 @@ fn continues_idle_agent_pane_without_restarting_agent() {
     let log = env._tmp.path().join("herdr-argv.log");
     env_guard.set("STUB_LOG", &log.to_string_lossy());
     env_guard.set("STUB_PANE_TITLE", "road-1");
+    // The historical pane still lives in the node's BOUND cwd (not drifted), so
+    // reuse is valid under the bare-shell cwd guard.
+    env_guard.set("STUB_PANE_CWD", &env.cfg.dispatch.cwd.to_string_lossy());
     env_guard.set("STUB_PANE_AGENT", "claude");
     env_guard.set("STUB_PANE_STATUS", "idle");
     {
@@ -812,6 +819,88 @@ fn continues_idle_agent_pane_without_restarting_agent() {
         row.session_id.as_deref(),
         Some("22222222-3333-4444-5555-666666666666")
     );
+}
+
+#[test]
+fn drifted_bare_shell_pane_is_not_reused_fresh_tab_opens_in_bound_cwd() {
+    // A previously-used pane that survives as a BARE shell may have been left
+    // in another directory (the agent's last command, or a human `cd`). Starting
+    // a fresh agent there would silently run in the wrong cwd. Reuse must be
+    // abandoned and a new tab opened in the bound cwd instead.
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut env_guard = EnvGuard::new();
+    let env = setup();
+    env_guard.prepend_path(&env.bin_dir);
+    let log = env._tmp.path().join("herdr-argv-drift.log");
+    env_guard.set("STUB_LOG", &log.to_string_lossy());
+    env_guard.set("STUB_PANE_TITLE", "road-1");
+    // p9 is a bare shell (no STUB_PANE_AGENT) that drifted to /tmp.
+    env_guard.set("STUB_PANE_CWD", "/tmp");
+    {
+        env.store
+            .lock()
+            .unwrap()
+            .create_run(
+                "r1",
+                "run",
+                "claude",
+                "/tmp",
+                "{}",
+                "old prompt",
+                None,
+                None,
+                Some("ws1"),
+                Some(60_000),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        env.store
+            .lock()
+            .unwrap()
+            .attach_pane(1, "p9", "road-1", None)
+            .unwrap();
+        env.store
+            .lock()
+            .unwrap()
+            .finish_run(1, "done", Some("ok"), None)
+            .unwrap();
+    }
+
+    let herdr = HerdrCli {
+        bin: "herdr".into(),
+        socket: None,
+        machine: None,
+    };
+    let run_id = dispatcher(&env, &herdr)
+        .dispatch(&tree_of(&env), "r1", None, None, None, false, None, None)
+        .unwrap();
+
+    let inv = read_invocations(&log);
+    assert!(
+        inv.iter().any(|a| a[0..2] == ["tab", "create"]),
+        "a drifted pane must be replaced by a fresh tab: {inv:?}"
+    );
+    // The new agent starts on the freshly created p2, never on drifted p9.
+    let start = inv
+        .iter()
+        .find(|a| a[0..2] == ["agent", "start"])
+        .expect("agent start expected");
+    let pane_idx = start.iter().position(|a| a == "--pane").unwrap();
+    assert_eq!(
+        start[pane_idx + 1],
+        "p2",
+        "agent must start in the new tab: {start:?}"
+    );
+    assert!(
+        !inv.iter()
+            .any(|a| a.len() > 3 && a[0..2] == ["agent", "start"] && a.contains(&"p9".to_string())),
+        "must not start an agent in the drifted pane: {inv:?}"
+    );
+    let row = env.store.lock().unwrap().open_run("r1").unwrap().unwrap();
+    assert_eq!(row.id, run_id);
+    assert_eq!(row.pane_id.as_deref(), Some("p2"));
 }
 
 #[test]

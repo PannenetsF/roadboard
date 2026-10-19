@@ -396,7 +396,9 @@ fi
         let staged = if let Some(sys) = system_prompt
             && !sys.is_empty()
         {
-            let path = format!("{}/staged/run-{run_id}.md", rb.base);
+            // Per-NODE subdir: gc at reap time can remove the whole subtree
+            // without knowing this run's staged filename.
+            let path = format!("{}/staged/{node}/run-{run_id}.md", rb.base);
             let s = "set -e\nmkdir -p -- \"$(dirname \"$1\")\"\ntmp=\"$1.tmp.$$\"\ncat > \"$tmp\"\nmv \"$tmp\" \"$1\"";
             self.sh(m, s, &[&path], Some(sys.as_bytes()))?;
             Some(path)
@@ -516,7 +518,16 @@ impl ReportTransport for SshBridge {
         for s in staged {
             pos.push(s);
         }
-        let mut script = String::from("rm -rf -- \"$1\"\n");
+        // Remove the node spool AND its per-node staged prompt subtree. The
+        // staged dir is derived from the spool path ($base/spool/<node> →
+        // $base/staged/<node>); node ids are validated r\d+ so the derived path
+        // cannot escape the base. Without this, one system-prompt snapshot per
+        // run accumulated forever on the remote host.
+        let mut script = String::from(
+            "base=$(dirname \"$(dirname \"$1\")\")\n\
+             node=$(basename \"$1\")\n\
+             rm -rf -- \"$1\" \"$base/staged/$node\"\n",
+        );
         for i in 0..staged.len() {
             script.push_str(&format!("rm -f -- \"${}\"\n", i + 2));
         }
@@ -820,14 +831,26 @@ fn run_supervisor(paths: Arc<Paths>, store: Arc<Mutex<Store>>, herdr_bin: String
                 }
                 let _ = bridge.cleanup(&m, &ep.spool_dir, &done_files);
 
-                if store
+                let reapable = store
                     .lock()
                     .unwrap()
                     .endpoint_reapable(&ep.node_id, GRACE_MIN, LATE_DONE_HOURS)
-                    .unwrap_or(false)
-                    && bridge.gc(&m, &ep.spool_dir, &[]).is_ok()
-                {
-                    let _ = store.lock().unwrap().mark_reaped(&ep.machine, &ep.node_id);
+                    .unwrap_or(false);
+                // Re-check idleness immediately before the destructive remote
+                // call: a re-dispatch landing between this check and `gc` is
+                // still covered by mark_reaped_if_idle (its spool dir is simply
+                // re-created by the shim; the endpoint must not be hidden).
+                let still_idle = reapable
+                    && !store
+                        .lock()
+                        .unwrap()
+                        .node_has_open_run(&ep.node_id)
+                        .unwrap_or(true);
+                if still_idle && bridge.gc(&m, &ep.spool_dir, &[]).is_ok() {
+                    let _ = store
+                        .lock()
+                        .unwrap()
+                        .mark_reaped_if_idle(&ep.machine, &ep.node_id);
                 }
             }
             if machine_err {
@@ -1033,20 +1056,28 @@ fn adopt_open_runs(catalog: &MachineCatalog, bridge: &SshBridge, store: &Arc<Mut
             continue;
         }
         let hc = HerdrCli::new(catalog.bin().to_string()).with_machine(m.label.clone());
-        let pane_alive = |pid: &str| {
-            hc.panes(None)
-                .map(|ps| ps.iter().any(|p| p.pane_id == pid))
-                .unwrap_or(false)
+        // Returns None when the pane LIST itself fails (a herdr/ssh hiccup over
+        // the bridge): that is NOT evidence the pane is gone. Only a clean list
+        // that omits the pid (Some(false)) may lead to a cancel; an error leaves
+        // the run open for the next boot / normal drain to resolve.
+        let pane_alive = |pid: &str| match hc.panes(None) {
+            Ok(ps) => Some(ps.iter().any(|p| p.pane_id == pid)),
+            Err(_) => None,
         };
         let Some(pid) = r.pane_id.clone() else {
             continue;
         };
-        if !pane_alive(&pid) {
-            // Confirm a second time after a brief delay to avoid a transient miss.
-            std::thread::sleep(Duration::from_millis(300));
-            if pane_alive(&pid) {
-                continue;
+        let cancel_pane = match pane_alive(&pid) {
+            Some(true) => false,
+            None => continue,
+            Some(false) => {
+                // Confirm a second time after a brief delay to avoid a transient
+                // miss; an error on the confirming probe also keeps the run.
+                std::thread::sleep(Duration::from_millis(300));
+                pane_alive(&pid) == Some(false)
             }
+        };
+        if cancel_pane {
             // The pane is gone, but the agent may already have spooled its
             // done/comment just before dying. Drain THIS node's spool ONCE
             // before cancelling, so a late frame rescues the run instead of

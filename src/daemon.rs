@@ -794,19 +794,31 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             let eps = app.store.lock().unwrap().active_endpoints()?;
             let mut n = 0;
             for ep in eps.into_iter().filter(|e| e.machine == m.label) {
-                if app
+                let reapable = app
                     .store
                     .lock()
                     .unwrap()
                     .endpoint_reapable(&ep.node_id, 10, 24)
-                    .unwrap_or(false)
-                    && app.ssh.gc(&m, &ep.spool_dir, &[]).is_ok()
-                {
-                    let _ = app
+                    .unwrap_or(false);
+                // Same TOCTU guard as the supervisor: a dispatch that opens a
+                // run between this check and the remote gc must keep the
+                // endpoint active (conditional mark inside).
+                let still_idle = reapable
+                    && !app
                         .store
                         .lock()
                         .unwrap()
-                        .mark_reaped(&ep.machine, &ep.node_id);
+                        .node_has_open_run(&ep.node_id)
+                        .unwrap_or(true);
+                if still_idle
+                    && app.ssh.gc(&m, &ep.spool_dir, &[]).is_ok()
+                    && app
+                        .store
+                        .lock()
+                        .unwrap()
+                        .mark_reaped_if_idle(&ep.machine, &ep.node_id)
+                        .unwrap_or(false)
+                {
                     n += 1;
                 }
             }
@@ -1076,6 +1088,17 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                         if let Some(lost) = store.recent_lost_run(&node, 24)?
                             && lost.id == supplied
                         {
+                            // Rescue only if this lost run is STILL the node's
+                            // latest run. A newer run that already took a verdict
+                            // owns the mark; a stale agent's late done must never
+                            // flip it (e.g. old lost/ok over a newer fail).
+                            if store.latest_run_id(&node)? != Some(supplied) {
+                                return Ok(serde_json::json!({
+                                    "id": node,
+                                    "outcome": "ignored",
+                                    "reason": "a newer run already settled this node",
+                                }));
+                            }
                             (node, supplied, true)
                         } else {
                             match store.open_run(&node)? {
