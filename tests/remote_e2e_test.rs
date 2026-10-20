@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use roadboard::client::Client;
 use roadboard::herdr_cli::MachineRec;
-use roadboard::protocol::Request;
+use roadboard::protocol::{NodeTarget, Request};
 use roadboard::remote::{ReportTransport, SshBridge};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
@@ -36,6 +36,7 @@ const ENV_VARS: &[&str] = &[
     "XDG_STATE_HOME",
     "ROADBOARD_REMOTE_TICK_MS",
     "STUB_MACHINE_LIST",
+    "STUB_PANE_ALIVE",
 ];
 
 struct EnvGuard {
@@ -109,7 +110,11 @@ if [ -z "$MACHINE" ] && [ "$1" = "machine" ] && [ "$2" = "status" ]; then
   exit 0
 fi
 if [ "$MACHINE" = "fakebox" ] && [ "$1" = "pane" ]; then
-  printf '%s\n' '{"id":2,"result":{"panes":[{"pane_id":"rp1","workspace_id":"ws1","terminal_title":"road-1","cwd":"/repo","agent":"claude","agent_status":"idle","focused":true}]}}'
+  if [ "${STUB_PANE_ALIVE:-1}" = "1" ]; then
+    printf '%s\n' '{"id":2,"result":{"panes":[{"pane_id":"rp1","workspace_id":"ws1","terminal_title":"road-1","cwd":"/repo","agent":"claude","agent_status":"idle","focused":true}]}}'
+    exit 0
+  fi
+  printf '%s\n' '{"id":2,"result":{"panes":[]}}'
   exit 0
 fi
 if [ "$MACHINE" = "fakebox" ]; then
@@ -657,12 +662,12 @@ fn old_run_token_cannot_act_on_the_nodes_newer_open_run() {
 }
 
 #[test]
-fn undeliverable_frame_is_retried_then_quarantined_not_lost_silently() {
-    // #3/#12: a frame whose daemon arm keeps failing (here the node exists in
-    // the ledger/FK but was deleted from the vault, so the Comment arm returns
-    // NotFound) must NOT have its only copy deleted on the first error. It is
-    // retried, then quarantined with a VISIBLE system comment while the run is
-    // left intact — never silently blackholed.
+fn frame_for_a_node_deleted_from_the_roadmap_is_discarded_but_visible() {
+    // Structural poison: the node exists in the ledger (FK) but was deleted
+    // from the vault, so the Comment arm returns NotFound. Redelivery can never
+    // succeed — the drain file is discarded, but ONLY with a VISIBLE system
+    // comment, and the run is never silently closed. (Recoverable failures have
+    // no attempt budget at all: see recoverable_failure_keeps_replaying….)
     let _g = lock_env();
     let _env = EnvGuard::new();
     let s = setup();
@@ -681,21 +686,20 @@ fn undeliverable_frame_is_retried_then_quarantined_not_lost_silently() {
     let seeded = seed_open_remote_run(&s, "r3", 606);
     run_shim(&s, &seeded, "r3", &["comment", "cannot be delivered"]);
 
-    // Past the retry+quarantine window (tick is 20ms, quarantine at 6 tries).
     wait_until(
         || {
             let conn = rusqlite::Connection::open(&s.db).unwrap();
             let n: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM comments WHERE node_id='r3' AND author='system'
-                     AND body LIKE '%quarantined%'",
+                     AND body LIKE '%no longer in the roadmap%'",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
             n == 1
         },
-        "quarantine system comment",
+        "poison discard system comment",
     );
 
     // The frame was never applied as the requested agent comment…
@@ -708,11 +712,133 @@ fn undeliverable_frame_is_retried_then_quarantined_not_lost_silently() {
         )
         .unwrap();
     assert_eq!(agent_comments, 0);
+    // …its only-copy drain file is removed (poison never becomes a retry
+    // storm; run.env/seq legitimately remain)…
+    let spool = s.remote_home.join(".local/state/roadboard/spool/r3");
+    wait_until(
+        || {
+            std::fs::read_dir(&spool)
+                .map(|d| {
+                    d.flatten().all(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        n == "run.env" || n == "seq" || n == "lock.d"
+                    })
+                })
+                .unwrap_or(true)
+        },
+        "poison drain file removed",
+    );
     // …and the run is still open (a failed report never decides its outcome).
     let open: Option<String> = conn
         .query_row("SELECT ended_at FROM runs WHERE id=606", [], |r| r.get(0))
         .unwrap();
-    assert!(open.is_none(), "run must remain open after quarantine");
+    assert!(open.is_none(), "run must remain open after poison discard");
+}
+
+/// R1/R2/R3 regression: a RECOVERABLE arm failure (here a held gateway mark
+/// CAS — a human is editing roadmap.md, or Obsidian is briefly unhealthy)
+/// previously had an attempt budget of SIX ticks (~12s at the default cadence),
+/// after which the drain file — including the authoritative done — was
+/// permanently deleted and the node wedged open. Recovery must now replay for
+/// an unbounded number of ticks and land the moment the outage ends, even if a
+/// single drain batch accumulates MANY frames (the counter used to increment
+/// once per FRAME, so one backlogged batch self-quarantined in a single tick).
+#[test]
+fn recoverable_failure_keeps_replaying_until_it_lands_no_attempt_budget() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let seeded = seed_open_remote_run(&s, "r1", 607);
+
+    // Simulate a transient vault OUTAGE (Obsidian shut / storage unreadable):
+    // make roadmap.md unreadable AND unwritable. Every arm fails with an IO
+    // error — a classic RECOVERABLE failure, not a structural rejection.
+    // Backlog NINE reports (8 comments + the done) into one drain batch; under
+    // the old per-frame counter six of these exceeded the budget on the very
+    // first tick.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&s.roadmap, std::fs::Permissions::from_mode(0o000)).unwrap();
+    for i in 0..8 {
+        run_shim(
+            &s,
+            &seeded,
+            "r1",
+            &["comment", &format!("backlog note {i}")],
+        );
+    }
+    run_shim(&s, &seeded, "r1", &["done", "--outcome", "ok"]);
+
+    // Wait long past any six-tick budget (tick is 20ms → budget was ~120ms;
+    // hold the outage ~3s).
+    std::thread::sleep(std::time::Duration::from_millis(3000));
+    assert!(
+        std::fs::read_to_string(&s.roadmap).is_err(),
+        "outage still in force"
+    );
+    // The drain file MUST still exist (unbounded retention), holding the done.
+    let spool_dir = seeded.spool.clone();
+    let drain_count = || {
+        std::fs::read_dir(&spool_dir)
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("spool.ndjson.drain-")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    wait_until(
+        || drain_count() >= 1,
+        "the backlog rotated into a drain file",
+    );
+    assert!(
+        drain_count() >= 1,
+        "the recoverable drain file must be retained past the old 6-try budget"
+    );
+
+    // End the outage. The retained replay must now land everything: the done
+    // flips mark → review via the direct file path.
+    std::fs::set_permissions(&s.roadmap, std::fs::Permissions::from_mode(0o644)).unwrap();
+    wait_until(
+        || {
+            std::fs::read_to_string(&s.roadmap)
+                .unwrap_or_default()
+                .contains("- [?] task one")
+        },
+        "retained done lands after the outage ends",
+    );
+    wait_until(
+        || {
+            let conn = rusqlite::Connection::open(&s.db).unwrap();
+            conn.query_row(
+                "SELECT ended_at IS NOT NULL FROM runs WHERE id=607",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+                == 1
+        },
+        "run 607 closes after replay",
+    );
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM comments WHERE run_id=607 AND author LIKE 'agent:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 8, "all backlogged comments replay exactly");
+    // Cleanup runs in the same tick AFTER the frames are ingested (another ssh
+    // round-trip), so the run may close a few ms before its drain files are
+    // removed. Wait instead of racing the rm.
+    wait_until(
+        || drain_count() == 0,
+        "the retained drain file is cleaned up after successful delivery",
+    );
 }
 
 /// Reap vs. re-dispatch TOCTU regression. The reap decision (no open run,
@@ -776,7 +902,7 @@ fn reaping_raced_by_a_redispatch_does_not_blackhole_the_new_run() {
 
     // The old gc round-trip completes NOW and deletes the spool the new run had
     // just (re)created.
-    bridge.gc(&m, &spool_s, &[]).unwrap();
+    bridge.gc(&m, &spool_s).unwrap();
     assert!(!spool.exists(), "gc should have removed the spool dir");
 
     // The post-gc mark must refuse: the node has an open run.
@@ -863,7 +989,7 @@ fn fresh_machine_provision_does_not_deadlock_and_daemon_stays_live() {
     );
     assert_eq!(v["machine"], "fakebox");
     assert!(
-        v["shim"].as_str().unwrap_or("").starts_with("v2-"),
+        v["shim"].as_str().unwrap_or("").starts_with("v3-"),
         "expected shim id, got {v}"
     );
 
@@ -1042,5 +1168,165 @@ fn remote_stage_failure_after_create_run_cancels_instead_of_wedging() {
         (status.as_str(), outcome.as_deref()),
         ("cancelled", Some("cancelled")),
         "the staged-then-failed run must be recorded cancelled, not lost/open"
+    );
+}
+
+/// Boot adoption regression: an open remote run with a NULL pane id (daemon
+/// SIGKILLed between create_run and attach_pane) used to be skipped forever,
+/// wedging the node. It is now drained once then cancelled like a
+/// confirmed-gone pane.
+#[test]
+fn adoption_cancels_an_open_remote_run_with_no_pane_id() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+
+    let base = remote_base(&s);
+    let spool = base.join("spool").join("r1");
+    let spool_s = spool.to_string_lossy().into_owned();
+    let base_s = base.to_string_lossy().into_owned();
+    std::fs::create_dir_all(&spool).unwrap();
+    let bridge = SshBridge::new(s.root.join("ctl"));
+    let m = fake_machine();
+    bridge.provision(&m, &bridge.discover(&m).unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,pane_id,\
+             timeout_deadline_ms,herdr_machine,report_token,remote_base) \
+             VALUES(701,'r1','claude','/repo','{}','p',NULL,NULL,'fakebox',?1,?2)",
+            rusqlite::params!["0123456789abcdef0123456789abcdef", base_s],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO remote_endpoints(machine,node_id,spool_dir,reaped) VALUES('fakebox','r1',?1,0)",
+            rusqlite::params![spool_s],
+        )
+        .unwrap();
+    }
+
+    let store = roadboard::store::Store::open(&roadboard::paths::Paths::default().db()).unwrap();
+    let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+    roadboard::remote::adopt_open_runs_pub(
+        &s.root.join("bin/herdr").to_string_lossy(),
+        store.clone(),
+        &bridge,
+    );
+
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let (status, outcome): (String, Option<String>) = conn
+        .query_row("SELECT status,outcome FROM runs WHERE id=701", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        (status.as_str(), outcome.as_deref()),
+        ("cancelled", Some("cancelled")),
+        "a NULL-pane open run must be cancelled at boot, not left wedged"
+    );
+}
+
+/// Boot adoption regression: when a confirmed-gone pane's one pre-cancel drain
+/// contains a frame that fails a RECOVERABLE delivery (vault briefly
+/// unwritable), adoption must NOT cancel the run that boot — a `cancelled` run
+/// is ineligible for the lost-run late-done rescue, so cancelling would lose
+/// the verdict. The frame is left spooled and retried.
+#[test]
+fn adoption_does_not_cancel_while_a_drained_frame_still_needs_delivery() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    connect(&s.socket).call(&Request::GetTree).unwrap();
+
+    // Empty pane list on the remote → the seeded pane is confirmed gone.
+    unsafe { std::env::set_var("STUB_PANE_ALIVE", "0") };
+    let seeded = seed_open_remote_run(&s, "r1", 702);
+
+    // Hold the vault in a transient, recoverable outage, then spool a done.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&s.roadmap, std::fs::Permissions::from_mode(0o000)).unwrap();
+    run_shim(&s, &seeded, "r1", &["done", "--outcome", "ok"]);
+
+    let bridge = SshBridge::new(s.root.join("ctl"));
+    let store = roadboard::store::Store::open(&roadboard::paths::Paths::default().db()).unwrap();
+    let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+    roadboard::remote::adopt_open_runs_pub(
+        &s.root.join("bin/herdr").to_string_lossy(),
+        store.clone(),
+        &bridge,
+    );
+
+    let conn = rusqlite::Connection::open(&s.db).unwrap();
+    let ended: Option<String> = conn
+        .query_row("SELECT ended_at FROM runs WHERE id=702", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        ended.is_none(),
+        "run must stay OPEN when its done frame could not be delivered this boot"
+    );
+    let kept = std::fs::read_dir(&seeded.spool)
+        .map(|d| {
+            d.flatten().any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n == "spool.ndjson" || n.starts_with("spool.ndjson.drain-")
+            })
+        })
+        .unwrap_or(false);
+    assert!(
+        kept,
+        "the undelivered done must remain in the spool for replay"
+    );
+
+    std::fs::set_permissions(&s.roadmap, std::fs::Permissions::from_mode(0o644)).unwrap();
+    unsafe { std::env::remove_var("STUB_PANE_ALIVE") };
+}
+
+/// D4 regression for the explicit SetMark arm: an agent (run-scoped) SetMark
+/// may not resurrect a human-finalized node (`x`/`-`).
+#[test]
+fn agent_setmark_cannot_overwrite_a_human_finalized_mark() {
+    let _g = lock_env();
+    let _env = EnvGuard::new();
+    let s = setup();
+    let mut client = connect(&s.socket);
+    client.call(&Request::GetTree).unwrap();
+
+    // Human marks r1 done on disk.
+    let text = std::fs::read_to_string(&s.roadmap).unwrap();
+    std::fs::write(
+        &s.roadmap,
+        text.replacen("- [ ] task one", "- [x] task one", 1),
+    )
+    .unwrap();
+    client.call(&Request::GetTree).unwrap(); // reconcile registry
+
+    let run_id;
+    {
+        let conn = rusqlite::Connection::open(&s.db).unwrap();
+        conn.execute(
+            "INSERT INTO runs(id,node_id,harness,cwd,argv_json,prompt_snapshot,\
+             timeout_deadline_ms) VALUES(801,'r1','claude','/repo','{}','p',NULL)",
+            [],
+        )
+        .unwrap();
+        run_id = 801i64;
+    }
+
+    let v = client
+        .call(&Request::SetMark {
+            target: NodeTarget::Id("r1".into()),
+            mark: "?".into(),
+            expected: None,
+            run_id: Some(run_id),
+        })
+        .expect("a human-final mark returns an informational ack, not an error");
+    assert_eq!(v["left"], "human-final");
+    let after = std::fs::read_to_string(&s.roadmap).unwrap();
+    assert!(after.contains("- [x] task one"), "human x mark preserved");
+    assert!(
+        !after.contains("- [?]"),
+        "agent must not set review over a human x"
     );
 }

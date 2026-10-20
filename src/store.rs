@@ -632,14 +632,6 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// True while the node currently has an open run. Cheap pre-flight the reap
-    /// paths call immediately BEFORE the destructive remote `gc`, shrinking
-    /// (the conditional mark closes) the window in which gc could remove a
-    /// freshly re-created spool.
-    pub fn node_has_open_run(&self, node_id: &str) -> RoadResult<bool> {
-        Ok(self.open_run(node_id)?.is_some())
-    }
-
     /// Record an ingested frame nonce. Returns true if the (run,nonce) was
     /// ALREADY seen, so the caller skips duplicate ingestion. Nonce — not a
     /// seq high-water — is the dedup authority, so a recreated spool can

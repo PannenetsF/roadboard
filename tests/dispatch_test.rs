@@ -144,9 +144,20 @@ case "$cmd" in
   pane)
     case "$sub" in
       list)
-        if [ -n "$pane_dir" ]; then
+        # Optional: hide all persisted (agent) panes from the Nth `pane list`
+        # call on (STUB_HIDE_FROM_POLL), modelling the agent tab being closed
+        # after launch while the machine stays reachable. The launch-phase list
+        # calls (reuse lookup, cwd guard) happen before that count.
+        hide=0
+        if [ -n "$pane_dir" ] && [ -n "${STUB_HIDE_FROM_POLL:-}" ]; then
+          c=0
+          [ -f "$STUB_STATE_DIR/pollcount" ] && c=$(cat "$STUB_STATE_DIR/pollcount")
+          c=$((c+1)); printf '%s' "$c" > "$STUB_STATE_DIR/pollcount"
+          [ "$c" -ge "$STUB_HIDE_FROM_POLL" ] && hide=1
+        fi
+        if [ -n "$pane_dir" ] && [ "$hide" -eq 0 ]; then
           printf '{"id":2,"result":{"panes":[{"pane_id":"p1","workspace_id":"ws1","terminal_title":"shell","cwd":"/tmp","agent":"","agent_status":"","focused":true}%s]}}\n' "$(persisted_panes_json)"
-        elif [ -n "${STUB_PANE_TITLE:-}" ]; then
+        elif [ -z "$pane_dir" ] && [ -n "${STUB_PANE_TITLE:-}" ]; then
           agent="${STUB_PANE_AGENT:-}"; status="${STUB_PANE_STATUS:-}"
           sid=""; [ -n "$agent" ] && sid='"agent_session":{"value":"22222222-3333-4444-5555-666666666666"},'
           printf '{"id":2,"result":{"panes":[{"pane_id":"p9","workspace_id":"ws1","terminal_title":"%s","cwd":"%s","agent":"%s","agent_status":"%s",%s"focused":true}]}}\n' "$STUB_PANE_TITLE" "${STUB_PANE_CWD:-/tmp}" "$agent" "$status" "$sid"
@@ -170,6 +181,15 @@ case "$cmd" in
   tab)
     case "$sub" in
       create)
+        # STUB_GC_STAGED: model a reap gc landing AFTER prepare_run staged the
+        # system prompt but BEFORE the harness reads it (tab create is the first
+        # remote herdr call after prepare_run, ahead of the cwd-guard list and
+        # agent start). The spool self-heals via the shim's mkdir; the staged
+        # subtree relies on ensure_staged_file.
+        if [ -n "${STUB_GC_STAGED:-}" ]; then
+          root="${XDG_STATE_HOME:-$HOME/.local/state}/roadboard"
+          rm -rf -- "$root/staged"
+        fi
         if [ -n "$pane_dir" ]; then
           mkdir -p "$pane_dir"
           cwd=""; label="road-x"
@@ -1374,6 +1394,68 @@ fn remote_dispatch_happy_path_provisions_stages_and_marks_run() {
     );
 }
 
+/// A reap `gc` landing after prepare_run removes the per-node staged subtree;
+/// ensure_staged_file must re-stage the system-prompt snapshot immediately
+/// before the harness reads `--append-system-prompt-file`. The spool dir
+/// self-heals through the shim; this file has no such fallback.
+#[test]
+fn remote_dispatch_restages_the_prompt_snapshot_when_a_gc_removed_it() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = EnvGuard::new();
+    let re = setup_remote();
+    g.prepend_path(&re.env.bin_dir);
+    let log = re.env._tmp.path().join("herdr-argv.log");
+    g.set("STUB_LOG", &log.to_string_lossy());
+    g.set("STUB_STATE_DIR", &re.state_dir.to_string_lossy());
+    g.set("HOME", &re.remote_home.to_string_lossy());
+    g.set(
+        "XDG_STATE_HOME",
+        &re.remote_home
+            .join(".local")
+            .join("state")
+            .to_string_lossy(),
+    );
+    g.set("ROADBOARD_REMOTE_POLL_MS", "5");
+    // Delete the staged subtree on the first post-prepare remote herdr call.
+    g.set("STUB_GC_STAGED", "1");
+    bind_r1_remote(&re);
+
+    let catalog = MachineCatalog::new("herdr".into());
+    let ssh = SshBridge::new(re.env._tmp.path().join("ctl"));
+    remote_dispatcher(
+        &re.env,
+        &HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        },
+        &catalog,
+        &ssh,
+    )
+    .dispatch(&tree_of(&re.env), "r1", None, None, None, false, None, None)
+    .expect("remote dispatch survives the gc hole and re-stages");
+
+    // The exact path handed to the harness must exist on "the remote host" and
+    // carry the real system prompt, not a dangling gc'd path.
+    let inv = read_invocations(&log);
+    let start = inv
+        .iter()
+        .find(|a| {
+            a.iter()
+                .zip(a.iter().skip(1))
+                .any(|(x, y)| x == "agent" && y == "start")
+        })
+        .expect("agent start invocation");
+    let asp = start
+        .iter()
+        .position(|a| a == "--append-system-prompt-file")
+        .expect("harness must still be pointed at a staged snapshot");
+    let staged = PathBuf::from(&start[asp + 1]);
+    let text = std::fs::read_to_string(&staged)
+        .expect("ensure_staged_file must have restored the gc'd snapshot");
+    assert!(text.contains("## roadboard protocol"), "{text:?}");
+}
+
 #[test]
 fn remote_dispatch_rejects_unreachable_machine_before_creating_run() {
     let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1598,4 +1680,152 @@ fn remote_dispatch_missing_remote_cwd_fails_after_provision() {
             .unwrap()
             .is_empty()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Human-final mark protection (D4) and remote pane-gone settle semantics (R2).
+// ---------------------------------------------------------------------------
+
+/// A human's final verdict (`x`/done, `-`/cancelled) is authoritative: an
+/// agent's late `done` must close the run for lifecycle/reap purposes but must
+/// NOT rewrite the roadmap mark and resurrect a finalized/soft-deleted node.
+#[test]
+fn agent_done_closes_run_but_leaves_a_human_finalized_mark_untouched() {
+    for final_mark in ['x', '-'] {
+        let env = setup();
+        let herdr = HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        };
+        // Put r1 into the human-final state on disk and reconcile the registry.
+        let text = std::fs::read_to_string(&env.roadmap).unwrap();
+        let text = text.replacen(
+            "- [ ] do the thing",
+            &format!("- [{final_mark}] do the thing"),
+            1,
+        );
+        std::fs::write(&env.roadmap, text).unwrap();
+        let tree = tree_of(&env);
+        env.store.lock().unwrap().reconcile_tree(&tree).unwrap();
+        let run_id = env
+            .store
+            .lock()
+            .unwrap()
+            .create_run(
+                "r1",
+                "run",
+                "claude",
+                "/tmp",
+                "[]",
+                "snap",
+                None,
+                None,
+                None,
+                Some(60_000),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let outcome = dispatcher(&env, &herdr)
+            .complete("r1", run_id, true, Some("late"), false)
+            .expect("complete must succeed even on a human-final mark");
+        assert_eq!(
+            outcome,
+            roadboard::dispatch::CompleteOutcome::LeftHumanFinal,
+            "mark {final_mark}: expected LeftHumanFinal"
+        );
+        // The roadmap mark is untouched: no review/blocked marker introduced.
+        let after = std::fs::read_to_string(&env.roadmap).unwrap();
+        assert!(
+            after.contains(&format!("- [{final_mark}] do the thing")),
+            "human mark {final_mark} preserved"
+        );
+        assert!(!after.contains("- [?]"), "must not flip to review");
+        assert!(!after.contains("- [!]"), "must not flip to blocked");
+        // The run itself IS closed (done/ok), so lifecycle/reap can proceed.
+        assert!(
+            !env.store.lock().unwrap().run_is_open(run_id).unwrap(),
+            "run must be closed"
+        );
+    }
+}
+
+/// R2 regression: when the remote pane cleanly disappears from reachable pane
+/// lists (the tab was closed), the settle loop must mark the run `lost` (a
+/// spooled done can still rescue it within 24h), not keep it open forever
+/// waiting for a machine that is in fact perfectly reachable.
+#[test]
+fn remote_run_is_marked_lost_when_its_pane_vanishes_but_machine_stays_up() {
+    let _m = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = EnvGuard::new();
+    let re = setup_remote();
+    g.prepend_path(&re.env.bin_dir);
+    let log = re.env._tmp.path().join("herdr-argv.log");
+    g.set("STUB_LOG", &log.to_string_lossy());
+    g.set("STUB_STATE_DIR", &re.state_dir.to_string_lossy());
+    g.set("HOME", &re.remote_home.to_string_lossy());
+    g.set(
+        "XDG_STATE_HOME",
+        &re.remote_home
+            .join(".local")
+            .join("state")
+            .to_string_lossy(),
+    );
+    g.set("ROADBOARD_REMOTE_POLL_MS", "5");
+    // Launch performs two pane-list calls (reuse lookup + cwd guard); hide the
+    // agent's persisted pane from the third call onward — i.e. during settle.
+    g.set("STUB_HIDE_FROM_POLL", "3");
+    bind_r1_remote(&re);
+
+    let catalog = MachineCatalog::new("herdr".into());
+    let ssh = SshBridge::new(re.env._tmp.path().join("ctl"));
+    let run_id = remote_dispatcher(
+        &re.env,
+        &HerdrCli {
+            bin: "herdr".into(),
+            socket: None,
+            machine: None,
+        },
+        &catalog,
+        &ssh,
+    )
+    .dispatch(&tree_of(&re.env), "r1", None, None, None, false, None, None)
+    .expect("remote dispatch");
+
+    // Two consecutive clean misses → the run is marked lost with a note.
+    let wait = std::time::Instant::now();
+    loop {
+        let open = re.env.store.lock().unwrap().run_is_open(run_id).unwrap();
+        if !open {
+            break;
+        }
+        assert!(wait.elapsed().as_secs() < 10, "pane-gone run never closed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let row = re
+        .env
+        .store
+        .lock()
+        .unwrap()
+        .get_run(run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.status, "lost",
+        "a vanished pane on a reachable machine must become lost, not stay open"
+    );
+    let outcome: Option<String> = {
+        let db = re.env.paths.db();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row(
+            "SELECT outcome FROM runs WHERE id=?1",
+            rusqlite::params![run_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(outcome.as_deref(), Some("timeout"));
 }

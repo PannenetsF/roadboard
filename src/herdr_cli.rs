@@ -390,15 +390,45 @@ struct ProcOutput {
     stderr: String,
 }
 
-fn wait_output(cmd: &mut Command, _timeout: Duration) -> RoadResult<ProcOutput> {
-    // Blocking wait is acceptable: the only long call (`agent prompt --wait`)
-    // passes a herdr-side `--timeout`, so herdr itself returns promptly.
-    let output = cmd
+fn wait_output(cmd: &mut Command, timeout: Duration) -> RoadResult<ProcOutput> {
+    // Hard timeout: a stalled herdr CLI (e.g. `pane list` over a wedged ssh
+    // ControlMaster) must not hang the remote settle loop past its deadline.
+    // Killing the CLI is safe — it only reads; it never mutates state itself.
+    use std::sync::mpsc;
+    use std::thread;
+
+    let child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| RoadError::Herdr(format!("could not spawn herdr: {e}")))?
-        .wait_with_output()?;
+        .map_err(|e| RoadError::Herdr(format!("could not spawn herdr: {e}")))?;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel::<std::io::Result<std::process::Output>>();
+    let waiter = thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let output = match rx.recv_timeout(timeout) {
+        Ok(res) => {
+            let _ = waiter.join();
+            res.map_err(|e| RoadError::Herdr(format!("herdr wait failed: {e}")))?
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Kill the whole process group-ish (the CLI is the only child here);
+            // SIGKILL then reap the waiter so no zombie leaks.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = waiter.join();
+            return Err(RoadError::Herdr(format!(
+                "herdr call timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = waiter.join();
+            return Err(RoadError::Herdr("herdr waiter disconnected".into()));
+        }
+    };
     Ok(ProcOutput {
         status: output.status,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

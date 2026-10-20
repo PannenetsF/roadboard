@@ -21,6 +21,16 @@ use crate::store::Store;
 
 const PANE_PREFIX: &str = "road-";
 
+/// Result of applying an agent's reported outcome to a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompleteOutcome {
+    /// The roadmap mark was flipped to review/blocked.
+    MarkSet,
+    /// The node was already finalized by a human (`x`/`-`); the run row was
+    /// closed but the mark was deliberately left untouched.
+    LeftHumanFinal,
+}
+
 pub struct Dispatcher<'a> {
     pub cfg: &'a Config,
     pub paths: &'a Paths,
@@ -99,7 +109,7 @@ impl<'a> Dispatcher<'a> {
             .and_then(|s| s.timeout_minutes)
             .or(resolved.timeout_minutes)
             .unwrap_or(self.cfg.dispatch.default_timeout_minutes);
-        let timeout_ms = (timeout_min as i64) * 60_000;
+        let timeout_ms = (timeout_min as i64).saturating_mul(60_000);
 
         let store = self.store.lock().unwrap();
         let built = self.build_prompt(tree, id, stage, operator_note, &store)?;
@@ -314,16 +324,7 @@ impl<'a> Dispatcher<'a> {
         {
             // Agent already launching in a live pane; cancel the row so the node
             // can retry, recording the orphaned tab instead of wedging open.
-            let _ = self.store.lock().unwrap().finish_with_comment(
-                run_id,
-                id,
-                "cancelled",
-                Some("cancelled"),
-                Some(&format!("attach failed: {e}")),
-                &format!(
-                    "run cancelled after attach_pane failed; agent tab {label} ({pane_id}) left running"
-                ),
-            );
+            self.cancel_orphaned_agent_run(run_id, id, &label, &pane_id, &e.to_string());
             return Err(e);
         }
 
@@ -354,12 +355,12 @@ impl<'a> Dispatcher<'a> {
                     "system",
                     &format!("wait ended: {e}"),
                 );
-                self.store.lock().unwrap().finish_run(
+                let _ = self.store.lock().unwrap().finish_run_if_open(
                     run_id,
                     "lost",
                     Some("timeout"),
                     Some("wait timeout; agent left running"),
-                )?;
+                );
             }
         }
         Ok(run_id)
@@ -420,7 +421,7 @@ impl<'a> Dispatcher<'a> {
         ok: bool,
         summary: Option<&str>,
         require_children: bool,
-    ) -> RoadResult<()> {
+    ) -> RoadResult<CompleteOutcome> {
         let tree = crate::reconcile::load(&self.cfg.path)?.tree;
         let r = tree
             .find(id)
@@ -430,24 +431,37 @@ impl<'a> Dispatcher<'a> {
                 "cannot complete: unfinished children".into(),
             ));
         }
-        // Success → review (?) — a human checks the final box. Failure → blocked (!).
-        let mark = if ok { '?' } else { '!' };
-        let cur = r.node.mark.as_ref().map(crate::model::Mark::as_char);
-        self.gateway.apply(&[Edit::SetMark {
-            anchor: id.into(),
-            expected: cur,
-            mark,
-        }])?;
         let (status, outcome) = if ok {
             ("done", "ok")
         } else {
             ("failed", "fail")
         };
+        // A human's final verdict (`x`/done or `-`/cancelled) is authoritative:
+        // an agent's late done must never resurrect a finalized or soft-deleted
+        // node. Close the run for lifecycle/reap purposes but skip the edit.
+        let human_final = matches!(
+            r.node.mark,
+            Some(crate::model::Mark::Done) | Some(crate::model::Mark::Cancelled)
+        );
+        if !human_final {
+            // Success → review (?) — a human checks the final box. Failure → blocked (!).
+            let mark = if ok { '?' } else { '!' };
+            let cur = r.node.mark.as_ref().map(crate::model::Mark::as_char);
+            self.gateway.apply(&[Edit::SetMark {
+                anchor: id.into(),
+                expected: cur,
+                mark,
+            }])?;
+        }
         self.store
             .lock()
             .unwrap()
             .finish_run(run_id, status, Some(outcome), summary)?;
-        Ok(())
+        Ok(if human_final {
+            CompleteOutcome::LeftHumanFinal
+        } else {
+            CompleteOutcome::MarkSet
+        })
     }
 
     /// Find an open workspace that already operates in `cwd`: prefer a pane
@@ -558,6 +572,29 @@ pub(crate) fn remote_workspace_for_cwd(
 }
 
 impl<'a> Dispatcher<'a> {
+    /// The agent is already starting in a live tab we can't safely kill; cancel
+    /// the run so the node isn't wedged open and record the orphaned tab for a
+    /// human to close. Best-effort: never hides the original launch error.
+    fn cancel_orphaned_agent_run(
+        &self,
+        run_id: i64,
+        node_id: &str,
+        tab_label: &str,
+        pane_id: &str,
+        why: &str,
+    ) {
+        let _ = self.store.lock().unwrap().finish_with_comment(
+            run_id,
+            node_id,
+            "cancelled",
+            Some("cancelled"),
+            Some(&format!("attach failed: {why}")),
+            &format!(
+                "run cancelled after attach_pane failed; agent tab {tab_label} ({pane_id}) left running"
+            ),
+        );
+    }
+
     /// Remote dispatch path. Mirrors the local flow but targets a remote herdr
     /// server, validates the cwd over ssh, stages the system prompt remotely,
     /// and injects the spool/token env (no local socket). Everything after the
@@ -641,8 +678,12 @@ impl<'a> Dispatcher<'a> {
         // has an open run" and no way to retry.
         let hc = self.herdr.clone().with_machine(m.label.clone());
 
+        // The pane id once launch has resolved one — even a later step failing
+        // means a live tab may exist (an agent_start CLI timeout can fire while
+        // the agent actually started), so the cancel arm must name it.
+        let mut launched_pane: Option<String> = None;
         let launch: RoadResult<(String, String, Option<String>)> = (|| {
-            let prepared = ssh.prepare_run(&m, &rb, id, run_id, built.system.as_deref())?;
+            let prepared = ssh.prepare_run(&m, &rb, id, run_id, &token, built.system.as_deref())?;
             self.store
                 .lock()
                 .unwrap()
@@ -748,9 +789,22 @@ impl<'a> Dispatcher<'a> {
                     (newpane, None)
                 }
             };
+            launched_pane = Some(pane_id.clone());
 
             let mut agent_args = self.cfg.dispatch.extra_agent_args.clone();
             if let Some(staged) = &prepared.staged {
+                // A concurrent reap gc in another thread can have removed the
+                // staged subtree after prepare_run (the spool self-heals, this
+                // file does not); restore it immediately before the harness
+                // reads it. No-op (one remote `test`) when intact.
+                if let Some(sys) = built.system.as_deref()
+                    && ssh.ensure_staged_file(&m, staged, sys).is_err()
+                {
+                    return Err(RoadError::Herdr(
+                        "system prompt snapshot missing on the remote host and could not be staged"
+                            .into(),
+                    ));
+                }
                 agent_args.push("--append-system-prompt-file".into());
                 agent_args.push(staged.clone());
             }
@@ -783,13 +837,26 @@ impl<'a> Dispatcher<'a> {
                 // index then blocks any re-dispatch until this gc has completed,
                 // closing the window in which a new run's freshly staged prompt
                 // could be removed. The shim recreates the spool dir itself.
-                let _ = ssh.gc(&m, &format!("{}/spool/{}", rb.base, id), &[]);
-                let _ = self.store.lock().unwrap().finish_run(
-                    run_id,
-                    "cancelled",
-                    Some("cancelled"),
-                    Some(&format!("launch failed: {e}")),
-                );
+                let _ = ssh.gc(&m, &format!("{}/spool/{}", rb.base, id));
+                let detail = format!("launch failed: {e}");
+                match &launched_pane {
+                    // A tab was opened before the failure (and not proven
+                    // closed): the agent may actually be running in it
+                    // (agent_start can time out remotely after the agent came
+                    // up). Cancel the row but leave a human an exact pointer.
+                    Some(p) => {
+                        let label = format!("{PANE_PREFIX}{}", id.trim_start_matches('r'));
+                        self.cancel_orphaned_agent_run(run_id, id, &label, p, &detail);
+                    }
+                    None => {
+                        let _ = self.store.lock().unwrap().finish_run(
+                            run_id,
+                            "cancelled",
+                            Some("cancelled"),
+                            Some(&detail),
+                        );
+                    }
+                }
                 return Err(e);
             }
         };
@@ -802,16 +869,7 @@ impl<'a> Dispatcher<'a> {
             // The agent is already starting in a live tab we can't safely kill;
             // cancel the row (rather than wedge it open) and record where the
             // orphaned agent is so a human can close the tab.
-            let _ = self.store.lock().unwrap().finish_with_comment(
-                run_id,
-                id,
-                "cancelled",
-                Some("cancelled"),
-                Some(&format!("attach failed: {e}")),
-                &format!(
-                    "run cancelled after attach_pane failed; agent tab {pane_label} ({pane_id}) left running"
-                ),
-            );
+            self.cancel_orphaned_agent_run(run_id, id, &pane_label, &pane_id, &e.to_string());
             return Err(e);
         }
 
@@ -842,7 +900,10 @@ impl<'a> Dispatcher<'a> {
         // First poll 5s after submission, then every 10s. Tests override with
         // ROADBOARD_REMOTE_POLL_MS so the settle loop doesn't burn real seconds.
         let mut interval = remote_poll_interval(5_000);
-        let mut failed_probes = 0u32;
+        // Distinguish a CLEAN pane list that omits our pane (the tab/agent is
+        // gone) from a failed probe (the machine itself may be unreachable):
+        // only the latter justifies leaving the run open for reconnect.
+        let mut clean_misses = 0u32;
         loop {
             std::thread::sleep(interval);
             interval = remote_poll_interval(10_000);
@@ -850,74 +911,93 @@ impl<'a> Dispatcher<'a> {
             // any time (a spooled done, incl. the 24h late-done rescue). Once the
             // run is ended it is no longer this loop's to mark/comment: bail
             // before any state-blind deadline action (GRAFT G8 race).
-            if !self
-                .store
-                .lock()
-                .unwrap()
-                .run_is_open(run_id)
-                .unwrap_or(true)
-            {
+            let run_open = |this: &Self| {
+                this.store
+                    .lock()
+                    .unwrap()
+                    .run_is_open(run_id)
+                    .unwrap_or(true)
+            };
+            if !run_open(self) {
                 return Ok(run_id);
             }
-            match hc
+            let probe = hc
                 .panes(None)
-                .map(|ps| ps.into_iter().find(|p| p.pane_id == pane_id))
-            {
+                .map(|ps| ps.into_iter().find(|p| p.pane_id == pane_id));
+            let mut deadline_lost = false;
+            match probe {
                 Ok(Some(p)) => {
-                    failed_probes = 0;
+                    clean_misses = 0;
                     match p.agent_status.as_str() {
                         "idle" | "done" => return Ok(run_id),
                         "blocked" => {
                             // Annotation only: a DB hiccup must not abort the
-                            // settle loop and lose the blocked observation.
-                            let _ = self.store.lock().unwrap().add_comment(
-                                id,
-                                Some(run_id),
-                                "system",
-                                "agent reported blocked without calling roadboard done",
-                            );
+                            // settle loop and lose the blocked observation. Skip
+                            // it if a concurrent drain already closed the run.
+                            if run_open(self) {
+                                let _ = self.store.lock().unwrap().add_comment(
+                                    id,
+                                    Some(run_id),
+                                    "system",
+                                    "agent reported blocked without calling roadboard done",
+                                );
+                            }
                             return Ok(run_id);
                         }
-                        _ => {}
+                        _ => {
+                            deadline_lost = started.elapsed() >= deadline;
+                        }
                     }
                 }
-                Ok(None) | Err(_) => {
-                    failed_probes += 1;
-                    if started.elapsed() >= deadline {
-                        if failed_probes >= 6 {
-                            // Contact lost: keep the run OPEN; the supervisor
-                            // drains the agent's eventual reports on reconnect.
-                            let _ = self.store.lock().unwrap().add_comment(
-                                id, Some(run_id), "system",
-                                "contact with the remote machine was lost near the deadline; \
-                                 run stays open and agent reports will still be ingested on reconnect",
-                            );
-                            return Ok(run_id);
-                        }
-                        // Only re-mark lost if no concurrent drain already closed
-                        // the run; never overwrite a `done/ok` row.
-                        if self.store.lock().unwrap().finish_run_if_open(
+                Ok(None) => {
+                    // A clean pane list with no such pane: the tab is closed.
+                    // Confirm across a second poll (like boot adoption), then
+                    // mark lost — its spooled done can still rescue within the
+                    // 24h late-done window, and reap can proceed afterwards.
+                    clean_misses += 1;
+                    if clean_misses >= 2 {
+                        let _ = self.store.lock().unwrap().add_comment(
+                            id,
+                            Some(run_id),
+                            "system",
+                            "the remote agent pane disappeared (the machine stayed reachable); \
+                             run marked lost — a spooled done can still reconcile it",
+                        );
+                        self.store.lock().unwrap().finish_run_if_open(
                             run_id,
                             "lost",
                             Some("timeout"),
-                            Some("wait timeout; agent left running"),
-                        )? {
-                            return Ok(run_id);
-                        }
-                        // Closed concurrently by the supervisor: stop touching it.
+                            Some("agent pane disappeared"),
+                        )?;
+                        return Ok(run_id);
+                    }
+                }
+                Err(_) => {
+                    // The pane LIST failed: not evidence the pane is gone (a
+                    // herdr/ssh hiccup over the bridge). Never mark lost on this
+                    // alone; keep the run open so reports drain on reconnect.
+                    clean_misses = 0;
+                    if started.elapsed() >= deadline {
+                        let _ = self.store.lock().unwrap().add_comment(
+                            id,
+                            Some(run_id),
+                            "system",
+                            "contact with the remote machine was lost near the deadline; \
+                             run stays open and agent reports will still be ingested on reconnect",
+                        );
                         return Ok(run_id);
                     }
                 }
             }
-            if started.elapsed() >= deadline {
-                if self.store.lock().unwrap().finish_run_if_open(
+            // Deadline with a live, non-idle agent: mark lost, leave the pane.
+            if deadline_lost
+                && self.store.lock().unwrap().finish_run_if_open(
                     run_id,
                     "lost",
                     Some("timeout"),
                     Some("wait timeout; agent left running"),
-                )? {
-                    return Ok(run_id);
-                }
+                )?
+            {
                 return Ok(run_id);
             }
         }

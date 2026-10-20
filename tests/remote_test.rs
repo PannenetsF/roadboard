@@ -244,7 +244,14 @@ fn shim_frames_drain_and_cleanup_roundtrip() {
     let node = "r42";
     let prepared = e
         .bridge
-        .prepare_run(&e.machine, &rb, node, 7, Some("STAGED SYSTEM"))
+        .prepare_run(
+            &e.machine,
+            &rb,
+            node,
+            7,
+            "0123456789abcdef0123456789abcdef",
+            Some("STAGED SYSTEM"),
+        )
         .expect("prepare_run");
     assert_eq!(prepared.spool, format!("{}/spool/r42", rb.base));
     assert!(prepared.staged.is_some());
@@ -329,8 +336,144 @@ fn shim_frames_drain_and_cleanup_roundtrip() {
         .expect("cleanup later");
 
     // gc removes the node spool entirely.
-    e.bridge.gc(&e.machine, &prepared.spool, &[]).unwrap();
+    e.bridge.gc(&e.machine, &prepared.spool).unwrap();
     assert!(!spool_dir.exists());
+}
+
+/// R1 regression: when a node is re-dispatched into a REUSED remote pane, that
+/// pane still carries the FIRST run's ROADBOARD_RUN_ID/TOKEN in its environment
+/// (and an attached agent process inherits them permanently). prepare_run
+/// rewrites `$spool/run.env` on every dispatch and the v3 shim sources it
+/// BEFORE validating identity, so reports from the continued pane are bound to
+/// the NEW run even though its env says otherwise.
+#[test]
+fn shim_in_a_reused_pane_takes_identity_from_run_env_not_stale_env() {
+    let _g = lock();
+    let e = setup();
+    let rb = e.bridge.discover(&e.machine).unwrap();
+    e.bridge.provision(&e.machine, &rb).unwrap();
+
+    let node = "r60";
+    let t1 = "0123456789abcdef0123456789abcdef";
+    let t2 = "fedcba9876543210fedcba9876543210";
+    // First dispatch: run 7 / token t1.
+    e.bridge
+        .prepare_run(&e.machine, &rb, node, 7, t1, None)
+        .unwrap();
+    // Re-dispatch into the SAME node spool: run 8 / token t2. run.env is
+    // rewritten in place.
+    let prepared = e
+        .bridge
+        .prepare_run(&e.machine, &rb, node, 8, t2, None)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&prepared.spool).join("run.env")).unwrap(),
+        "ROADBOARD_RUN_ID='8'\nROADBOARD_NODE_ID='r60'\nROADBOARD_TOKEN='fedcba9876543210fedcba9876543210'\n"
+    );
+
+    // The reused pane's environment still says run 7 / t1.
+    let out = std::process::Command::new(format!("{}/bin/roadboard", rb.base))
+        .args(["done", "--outcome", "ok"])
+        .env("ROADBOARD_RUN_ID", "7")
+        .env("ROADBOARD_NODE_ID", node)
+        .env("ROADBOARD_TOKEN", t1)
+        .env("ROADBOARD_SPOOL", &prepared.spool)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "shim failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let batches = e.bridge.drain(&e.machine, &prepared.spool).unwrap();
+    let frame = &batches[0].frames[0];
+    assert_eq!(
+        frame.run, 8,
+        "frame must name the NEW run, not the stale env"
+    );
+    assert_eq!(frame.node, node);
+    assert_eq!(frame.token, t2, "frame must carry the NEW run's token");
+}
+
+/// R5 regression: a reap gc can remove a node's staged subtree in the window
+/// between prepare_run and agent launch (when a re-dispatch races). The launch
+/// path restores the snapshot via ensure_staged_file so the harness never
+/// starts without its system prompt.
+#[test]
+fn ensure_staged_file_restores_a_gcd_snapshot_and_skips_an_intact_one() {
+    let _g = lock();
+    let e = setup();
+    let rb = e.bridge.discover(&e.machine).unwrap();
+    let prepared = e
+        .bridge
+        .prepare_run(
+            &e.machine,
+            &rb,
+            "r61",
+            11,
+            "0123456789abcdef0123456789abcdef",
+            Some("SYS PROMPT v1"),
+        )
+        .unwrap();
+    let staged = std::path::Path::new(prepared.staged.as_ref().unwrap());
+    assert_eq!(std::fs::read_to_string(staged).unwrap(), "SYS PROMPT v1");
+
+    // Intact file: no rewrite (and no error).
+    e.bridge
+        .ensure_staged_file(
+            &e.machine,
+            prepared.staged.as_ref().unwrap(),
+            "SYS PROMPT v1",
+        )
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(staged).unwrap(), "SYS PROMPT v1");
+
+    // Simulate a racing reap gc, then restore.
+    e.bridge.gc(&e.machine, &prepared.spool).unwrap();
+    assert!(!staged.exists(), "gc removes the staged subtree");
+    // prepare_run also rewrites run.env/spool; restore JUST the snapshot the
+    // way launch does.
+    e.bridge
+        .ensure_staged_file(
+            &e.machine,
+            prepared.staged.as_ref().unwrap(),
+            "SYS PROMPT v1",
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(staged).unwrap(),
+        "SYS PROMPT v1",
+        "launch restores the gc'd system prompt"
+    );
+}
+
+/// The gc script must refuse to act on a spool whose basename is not a
+/// daemon-minted node id (defense in depth against path escape).
+#[test]
+fn gc_refuses_an_unexpected_node_basename() {
+    let _g = lock();
+    let e = setup();
+    let rb = e.bridge.discover(&e.machine).unwrap();
+    // A bogus "spool" outside the normal tree, whose sibling staged dir must
+    // NOT be touched and which gc leaves alone entirely.
+    let bogus_dir = std::path::PathBuf::from(&rb.base)
+        .join("spool")
+        .join("..evil");
+    let sibling = std::path::PathBuf::from(&rb.base)
+        .join("staged")
+        .join("..evil");
+    std::fs::create_dir_all(&bogus_dir).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(sibling.join("keep"), b"x").unwrap();
+    e.bridge
+        .gc(&e.machine, &bogus_dir.to_string_lossy())
+        .unwrap();
+    assert!(bogus_dir.exists(), "gc must not remove an unvalidated path");
+    assert!(
+        sibling.join("keep").exists(),
+        "gc must not touch the derived staged path for an invalid node"
+    );
 }
 
 #[test]
@@ -341,7 +484,14 @@ fn shim_rejects_bad_env_and_oversized_payload() {
     e.bridge.provision(&e.machine, &rb).unwrap();
     let prepared = e
         .bridge
-        .prepare_run(&e.machine, &rb, "r43", 8, None)
+        .prepare_run(
+            &e.machine,
+            &rb,
+            "r43",
+            8,
+            "0123456789abcdef0123456789abcdef",
+            None,
+        )
         .unwrap();
 
     let run = |args: &[&str], env: &[(&str, &str)]| -> i32 {
@@ -352,6 +502,10 @@ fn shim_rejects_bad_env_and_oversized_payload() {
         }
         cmd.status().unwrap().code().unwrap()
     };
+    // These cases exercise the raw env guards, so remove the run.env that
+    // prepare_run writes (in a real pane it authoritatively overrides stale
+    // pane env; the guards cover a spool without it / a direct invocation).
+    std::fs::remove_file(std::path::Path::new(&prepared.spool).join("run.env")).unwrap();
     let good = [
         ("ROADBOARD_RUN_ID", "8"),
         ("ROADBOARD_NODE_ID", "r43"),
@@ -388,7 +542,14 @@ fn shim_stdin_preserves_body_with_or_without_newline_and_enforces_cap() {
     e.bridge.provision(&e.machine, &rb).unwrap();
     let prepared = e
         .bridge
-        .prepare_run(&e.machine, &rb, "r44", 9, None)
+        .prepare_run(
+            &e.machine,
+            &rb,
+            "r44",
+            9,
+            "0123456789abcdef0123456789abcdef",
+            None,
+        )
         .unwrap();
     let shim = format!("{}/bin/roadboard", rb.base);
     let good_env = [
@@ -589,8 +750,13 @@ fn parse_drain_skips_garbage_and_decodes_both_verbs() {
     let batches = roadboard::remote::parse_drain_pub(out);
     assert_eq!(batches.len(), 2);
     assert_eq!(batches[0].frames.len(), 1, "garbage lines skipped");
+    assert_eq!(
+        batches[0].undecoded, 3,
+        "undecodable lines are counted so the supervisor can surface them"
+    );
     assert_eq!(batches[0].frames[0].body.as_deref(), Some("hi"));
     assert_eq!(batches[1].frames.len(), 1);
+    assert_eq!(batches[1].undecoded, 0);
     assert_eq!(batches[1].frames[0].verb, FrameVerb::Done);
     assert_eq!(batches[1].frames[0].outcome.as_deref(), Some("fail"));
     assert_eq!(batches[1].frames[0].summary.as_deref(), Some("no"));

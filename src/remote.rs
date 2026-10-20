@@ -155,6 +155,10 @@ pub struct RemoteFrame {
 pub struct DrainBatch {
     pub file: String,
     pub frames: Vec<RemoteFrame>,
+    /// Non-empty lines in this drain section that failed to decode (e.g. a
+    /// frame torn by ENOSPC/SIGKILL mid-append). Their bytes are unrecoverable;
+    /// the caller surfaces one visible comment instead of deleting silently.
+    pub undecoded: usize,
 }
 
 /// The one v1 report transport. Kept as a trait so a future collector does
@@ -167,8 +171,9 @@ pub trait ReportTransport: Send + Sync {
     fn cleanup(&self, m: &MachineRec, spool: &str, files: &[String]) -> RoadResult<()>;
     /// Cheap liveness/connectivity probe.
     fn health(&self, m: &MachineRec) -> RoadResult<()>;
-    /// Remove the node's spool dir and named staged files (post-reap).
-    fn gc(&self, m: &MachineRec, spool: &str, staged: &[String]) -> RoadResult<()>;
+    /// Remove the node's spool dir and its per-node staged prompt subtree
+    /// (post-reap).
+    fn gc(&self, m: &MachineRec, spool: &str) -> RoadResult<()>;
 }
 
 // ---------------------------------------------------------------------------
@@ -389,10 +394,26 @@ fi
         rb: &RemoteBase,
         node: &str,
         run_id: i64,
+        token: &str,
         system_prompt: Option<&str>,
     ) -> RoadResult<PreparedRun> {
         let spool = format!("{}/spool/{}", rb.base, node);
-        self.sh(m, "set -e\nmkdir -p -- \"$1\"", &[&spool], None)?;
+        // Refresh run.env on EVERY dispatch: a reused pane carries the previous
+        // run's id/token in its environment, and the v3 shim sources this file
+        // first, so reports from a continued tab are bound to the new run.
+        let env_script = r#"set -e
+mkdir -p -- "$1"
+umask 077
+tmp="$1/run.env.tmp.$$"
+printf "ROADBOARD_RUN_ID='%s'\nROADBOARD_NODE_ID='%s'\nROADBOARD_TOKEN='%s'\n" "$2" "$3" "$4" > "$tmp"
+mv "$tmp" "$1/run.env"
+"#;
+        self.sh(
+            m,
+            env_script,
+            &[&spool, &run_id.to_string(), node, token],
+            None,
+        )?;
         let staged = if let Some(sys) = system_prompt
             && !sys.is_empty()
         {
@@ -410,6 +431,30 @@ fi
             spool,
             staged,
         })
+    }
+
+    /// Re-stage a missing/empty system-prompt snapshot. Called immediately
+    /// before agent launch: a concurrent reap `gc` in another thread can have
+    /// removed the whole per-node staged subtree after this run's prepare_run
+    /// (the spool dir self-heals via the shim's mkdir, the staged file does
+    /// not). Writes only when the file is absent or empty; an intact file costs
+    /// one `test` and is never rewritten.
+    pub fn ensure_staged_file(
+        &self,
+        m: &MachineRec,
+        path: &str,
+        system_prompt: &str,
+    ) -> RoadResult<()> {
+        let s = r#"set -e
+if [ ! -s "$1" ]; then
+  mkdir -p -- "$(dirname "$1")"
+  tmp="$1.tmp.$$"
+  cat > "$tmp"
+  mv "$tmp" "$1"
+fi
+"#;
+        self.sh(m, s, &[path], Some(system_prompt.as_bytes()))
+            .map(|_| ())
     }
 
     /// Remote cwd existence. Accepts absolute, `~`, `~/...`; rejects relative.
@@ -513,25 +558,24 @@ impl ReportTransport for SshBridge {
         self.sh(m, "true", &[], None).map(|_| ())
     }
 
-    fn gc(&self, m: &MachineRec, spool: &str, staged: &[String]) -> RoadResult<()> {
-        let mut pos: Vec<&str> = vec![spool];
-        for s in staged {
-            pos.push(s);
-        }
-        // Remove the node spool AND its per-node staged prompt subtree. The
-        // staged dir is derived from the spool path ($base/spool/<node> →
-        // $base/staged/<node>); node ids are validated r\d+ so the derived path
-        // cannot escape the base. Without this, one system-prompt snapshot per
-        // run accumulated forever on the remote host.
-        let mut script = String::from(
-            "base=$(dirname \"$(dirname \"$1\")\")\n\
-             node=$(basename \"$1\")\n\
-             rm -rf -- \"$1\" \"$base/staged/$node\"\n",
-        );
-        for i in 0..staged.len() {
-            script.push_str(&format!("rm -f -- \"${}\"\n", i + 2));
-        }
-        self.sh(m, &script, &pos, None)?;
+    fn gc(&self, m: &MachineRec, spool: &str) -> RoadResult<()> {
+        // The staged dir is derived from the spool path ($base/spool/<node> →
+        // $base/staged/<node>). Re-validate the derived node on the REMOTE side
+        // (defense in depth: the spool string comes from the local DB) before
+        // any `rm -rf`; an unexpected shape removes nothing. Node ids are
+        // daemon-minted r\d+, so a valid derived path stays inside the base.
+        // Without this, one system-prompt snapshot per run accumulated forever.
+        self.sh(
+            m,
+            r#"base=$(dirname "$(dirname "$1")")
+node=$(basename "$1")
+case "$node" in r[0-9]*) ;; *) exit 0 ;; esac
+case "$node" in *[!0-9r]*) exit 0 ;; esac
+rm -rf -- "$1" "$base/staged/$node"
+"#,
+            &[spool],
+            None,
+        )?;
         Ok(())
     }
 
@@ -551,9 +595,13 @@ impl ReportTransport for SshBridge {
     }
 
     fn drain(&self, m: &MachineRec, spool: &str) -> RoadResult<Vec<DrainBatch>> {
-        // 1) cat leftover drains first; 2) under the SAME mkdir lock the shim
-        //    uses (never flock — its availability is PATH-dependent and the
-        //    drain ssh and the pane PATH differ), mv live->drain; 3) cat it.
+        // 1) under the SAME mkdir lock the shim uses (never flock — its
+        //    availability is PATH-dependent and the drain ssh and the pane
+        //    PATH differ), write a manifest of leftover drains + mv live;
+        //    2) release the lock; 3) cat the files OUTSIDE the lock. The cats
+        //    are read-only over frozen (mv'd) files, so holding the lock during
+        //    a multi-second cat of an outage-sized backlog would only burn the
+        //    shim's ~2s Linux lock wait and lose agent reports at the source.
         //    The live file is NOT truncated: the shim recreates it with `>>`,
         //    and truncating here could zero a frame appended in the move
         //    window. Each drain file is announced with __DRAINFILE__ so the
@@ -563,11 +611,7 @@ impl ReportTransport for SshBridge {
 spool=$1
 [ -d "$spool" ] || exit 0
 live="$spool/spool.ndjson"
-emit() {
-  # $1 = drain file absolute path
-  printf '\n__DRAINFILE__%s\n' "${1##*/}"
-  cat "$1"
-}
+manifest="$spool/.drainmanifest.$$"
 acquire_lock() {
   lockd="$spool/lock.d"
   i=0
@@ -595,17 +639,31 @@ acquire_lock() {
 }
 (
   acquire_lock || exit $?
+  # Sweep manifests left by a SIGKILLed drain FIRST; our own manifest does not
+  # exist yet (it is created below, INSIDE the lock), so this glob cannot delete
+  # the file we are about to read.
+  rm -f -- "$spool"/.drainmanifest.* 2>/dev/null
+  : > "$manifest"
   for f in "$spool"/spool.ndjson.drain-*; do
-    [ -e "$f" ] && emit "$f"
+    [ -e "$f" ] && printf '%s\n' "${f##*/}" >> "$manifest"
   done
   if [ -s "$live" ]; then
     d="$live.drain-$$-$(date +%s%N 2>/dev/null || date +%s)"
     mv "$live" "$d"
-    emit "$d"
+    printf '%s\n' "${d##*/}" >> "$manifest"
   fi
 )
 rc=$?
-exit "$rc"
+[ "$rc" -eq 0 ] || exit "$rc"
+while IFS= read -r name; do
+  # Only our drain names ever enter the manifest (glob + own rename); still
+  # strip any path component defensively before the second use.
+  case "$name" in *[!A-Za-z0-9._-]*) continue ;; esac
+  printf '\n__DRAINFILE__%s\n' "$name"
+  cat -- "$spool/$name"
+done < "$manifest"
+rm -f -- "$manifest"
+exit 0
 "#;
         let out = self.sh(m, script, &[spool], None)?;
         Ok(parse_drain(&out))
@@ -613,7 +671,9 @@ exit "$rc"
 }
 
 /// Split drain output into per-file sections and decode frames. Malformed
-/// lines are skipped, never fatal to the batch.
+/// lines are skipped (never fatal to the batch) but counted per section so the
+/// caller can surface a torn/undecodable frame instead of deleting it
+/// silently.
 fn parse_drain(out: &str) -> Vec<DrainBatch> {
     let mut batches: Vec<DrainBatch> = Vec::new();
     for raw in out.lines() {
@@ -622,13 +682,15 @@ fn parse_drain(out: &str) -> Vec<DrainBatch> {
             batches.push(DrainBatch {
                 file: name.to_string(),
                 frames: Vec::new(),
+                undecoded: 0,
             });
         } else if line.is_empty() {
             continue;
-        } else if let Some(batch) = batches.last_mut()
-            && let Some(f) = decode_frame(line)
-        {
-            batch.frames.push(f);
+        } else if let Some(batch) = batches.last_mut() {
+            match decode_frame(line) {
+                Some(f) => batch.frames.push(f),
+                None => batch.undecoded += 1,
+            }
         }
     }
     batches
@@ -742,11 +804,11 @@ fn run_supervisor(paths: Arc<Paths>, store: Arc<Mutex<Store>>, herdr_bin: String
 
     // machine label -> consecutive failure count (exponential backoff 2→30s).
     let mut backoff: HashMap<String, u32> = HashMap::new();
-    // run ids already given a bad-frame / quarantine system comment (G6).
+    // run ids already given a bad-frame / discarded-frame system comment.
     let mut warned: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    // (machine,node,drainfile) -> consecutive failed deliveries, for poison
-    // quarantine so a permanently-rejecting arm can't retry forever.
-    let mut delivery_tries: HashMap<String, u32> = HashMap::new();
+    // nodes already warned about a torn/undecodable drain line (bytes are lost;
+    // the warning must be visible but not spam every replay).
+    let mut torn_warned: std::collections::HashSet<String> = std::collections::HashSet::new();
     // last drain attempt per machine (for backoff timing).
     let mut last_try: HashMap<String, Instant> = HashMap::new();
 
@@ -793,60 +855,55 @@ fn run_supervisor(paths: Arc<Paths>, store: Arc<Mutex<Store>>, herdr_bin: String
                 };
                 let mut done_files: Vec<String> = Vec::new();
                 for b in batches {
-                    let mut keep_file = false;
+                    // Torn lines are unrecoverable bytes (a frame split by
+                    // ENOSPC/SIGKILL mid-append); surface them once, never
+                    // silently delete with the file. They never block removing
+                    // an otherwise-delivered file.
+                    if b.undecoded > 0 && torn_warned.insert(ep.node_id.clone()) {
+                        let _ = store.lock().unwrap().add_comment(
+                            &ep.node_id,
+                            None,
+                            "system",
+                            &format!(
+                                "{} remote report line(s) could not be decoded and were discarded \
+                                 (likely a torn append); later reports are unaffected",
+                                b.undecoded
+                            ),
+                        );
+                        crate::events::run_update();
+                    }
+                    // Retain the WHOLE file while any frame still needs
+                    // delivery. Replays of already-Processed/Poison frames are
+                    // absorbed by the nonce table and the one-comment guards.
+                    // There is deliberately NO attempt cap: the only Poison
+                    // class is a node deleted from the roadmap, and even that is
+                    // dropped with a visible comment.
+                    let mut retain = false;
                     for fr in &b.frames {
-                        match ingest_frame(&store, fr, &ep.machine, &mut warned) {
-                            Ingest::Processed => {}
-                            Ingest::Retry => {
-                                // Transient failure (daemon busy, gateway CAS,
-                                // unfinished-children gate…): retain the drain
-                                // and replay later, unless it stays poisonous.
-                                let key =
-                                    format!("{}\u{0}{}\u{0}{}", ep.machine, ep.node_id, b.file);
-                                let n = delivery_tries.entry(key.clone()).or_insert(0);
-                                *n += 1;
-                                if *n >= MAX_DELIVERY_TRIES {
-                                    if warned.insert(fr.run) {
-                                        let _ = store.lock().unwrap().add_comment(
-                                            &fr.node,
-                                            Some(fr.run),
-                                            "system",
-                                            "a remote report could not be delivered after repeated \
-                                             attempts and was quarantined; the run is left as-is",
-                                        );
-                                        crate::events::run_update();
-                                    }
-                                    delivery_tries.remove(&key);
-                                } else {
-                                    keep_file = true;
-                                }
-                            }
+                        if matches!(
+                            ingest_frame(&store, fr, &ep.machine, &mut warned),
+                            Ingest::Retry
+                        ) {
+                            retain = true;
                         }
                     }
-                    if !keep_file {
+                    if !retain {
                         done_files.push(b.file.clone());
-                        delivery_tries
-                            .remove(&format!("{}\u{0}{}\u{0}{}", ep.machine, ep.node_id, b.file));
                     }
                 }
                 let _ = bridge.cleanup(&m, &ep.spool_dir, &done_files);
 
-                let reapable = store
+                // The destructive gc is guarded against a concurrent
+                // re-dispatch only by mark_reaped_if_idle: the shim recreates a
+                // spool dir it finds missing, so removing a fresh one is safe,
+                // and the conditional mark keeps the new endpoint visible.
+                if store
                     .lock()
                     .unwrap()
                     .endpoint_reapable(&ep.node_id, GRACE_MIN, LATE_DONE_HOURS)
-                    .unwrap_or(false);
-                // Re-check idleness immediately before the destructive remote
-                // call: a re-dispatch landing between this check and `gc` is
-                // still covered by mark_reaped_if_idle (its spool dir is simply
-                // re-created by the shim; the endpoint must not be hidden).
-                let still_idle = reapable
-                    && !store
-                        .lock()
-                        .unwrap()
-                        .node_has_open_run(&ep.node_id)
-                        .unwrap_or(true);
-                if still_idle && bridge.gc(&m, &ep.spool_dir, &[]).is_ok() {
+                    .unwrap_or(false)
+                    && bridge.gc(&m, &ep.spool_dir).is_ok()
+                {
                     let _ = store
                         .lock()
                         .unwrap()
@@ -862,11 +919,6 @@ fn run_supervisor(paths: Arc<Paths>, store: Arc<Mutex<Store>>, herdr_bin: String
         }
     }
 }
-
-/// Consecutive failed deliveries of one drain file before it is quarantined
-/// (file deleted, one system comment) so a permanently-rejecting arm cannot
-/// retry on every tick forever.
-const MAX_DELIVERY_TRIES: u32 = 6;
 
 fn cached_or_discover(
     store: &Arc<Mutex<Store>>,
@@ -906,7 +958,13 @@ enum Ingest {
     Processed,
     /// Delivery failed transiently; the drain file must be retained and the
     /// frame replayed on a later tick (the nonce reservation is rolled back).
+    /// Retries are unbounded: a gateway restart or a long-lived policy gate
+    /// (unfinished children) can take far longer than any fixed attempt budget.
     Retry,
+    /// The frame is permanently undeliverable — its node is gone from the
+    /// roadmap. The drain file may be deleted; a visible system comment is
+    /// posted straight to the ledger (the arm itself refuses it).
+    Poison,
 }
 
 /// Validate one frame and send authorized frames through the EXISTING daemon
@@ -980,13 +1038,14 @@ fn ingest_frame(
     }
 
     // Nonce idempotency (spool recreation / drain replay safe).
-    if store
-        .lock()
-        .unwrap()
-        .report_seen(fr.run, &fr.nonce)
-        .unwrap_or(true)
-    {
-        return Ingest::Processed;
+    match store.lock().unwrap().report_seen(fr.run, &fr.nonce) {
+        // Already delivered (or a replay): skip.
+        Ok(true) => return Ingest::Processed,
+        // Fresh reservation: proceed.
+        Ok(false) => {}
+        // A reservation FAILURE must never read as "already seen" — that would
+        // delete the drain file and blackhole a never-delivered frame.
+        Err(_) => return Ingest::Retry,
     }
 
     let paths = Paths::default();
@@ -1027,9 +1086,27 @@ fn ingest_frame(
         if msg.contains("no open run") && already_ended {
             return Ingest::Processed;
         }
-        // Any other arm error (gateway CAS, IO, the unfinished-children gate,
-        // a panic frame) can succeed on replay: roll back the nonce and retain
-        // the drain file. Repeated poison is quarantined by the caller.
+        // Structural poison: the node is gone from the roadmap. Re-delivery
+        // can never succeed, so the drain file is discarded — but visibly, with
+        // one ledger comment (the arm itself refuses to write it). Everything
+        // else (gateway restart/CAS, a held human mark, the unfinished-children
+        // gate which may stay closed for hours, an IO hiccup) is RECOVERABLE:
+        // roll back the nonce and retain the drain file for unbounded replay.
+        // No attempt budget: a valid done must never be deleted because an
+        // outage outlasted a retry counter.
+        if msg.contains("is not in the roadmap") || msg.contains("node not found") {
+            if warned.insert(fr.run) {
+                let _ = store.lock().unwrap().add_comment(
+                    &row.node_id,
+                    Some(fr.run),
+                    "system",
+                    "a remote report named a node that is no longer in the roadmap; it was \
+                     discarded (re-add the node or clear the run to stop the retry)",
+                );
+                crate::events::run_update();
+            }
+            return Ingest::Poison;
+        }
         eprintln!("remote frame ingest failed (will retry): {msg}");
         let _ = store.lock().unwrap().forget_report(fr.run, &fr.nonce);
         return Ingest::Retry;
@@ -1038,7 +1115,53 @@ fn ingest_frame(
     Ingest::Processed
 }
 
+/// Drain a single endpoint ONCE, delivering its frames. Returns true while any
+/// frame could not be delivered (the caller must not make a terminal decision
+/// for the run — a valid done may land on the next replay).
+fn drain_node_once(
+    store: &Arc<Mutex<Store>>,
+    bridge: &SshBridge,
+    m: &MachineRec,
+    label: &str,
+    node: &str,
+) -> bool {
+    let Some(ep) = store
+        .lock()
+        .unwrap()
+        .endpoint_for(label, node)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Ok(batches) = bridge.drain(m, &ep.spool_dir) else {
+        return true;
+    };
+    let mut warned = std::collections::HashSet::new();
+    let mut needs_retry = false;
+    let mut files = Vec::new();
+    for b in batches {
+        for fr in &b.frames {
+            if matches!(ingest_frame(store, fr, label, &mut warned), Ingest::Retry) {
+                needs_retry = true;
+            }
+        }
+        // Retain the whole section while a frame is pending; nonce dedup makes
+        // replaying the others harmless.
+        if !needs_retry {
+            files.push(b.file.clone());
+        }
+    }
+    let _ = bridge.cleanup(m, &ep.spool_dir, &files);
+    needs_retry
+}
+
 /// Boot adoption: classify open remote runs against live remote panes.
+#[doc(hidden)]
+pub fn adopt_open_runs_pub(herdr_bin: &str, store: Arc<Mutex<Store>>, bridge: &SshBridge) {
+    adopt_open_runs(&MachineCatalog::new(herdr_bin.into()), bridge, &store);
+}
+
 fn adopt_open_runs(catalog: &MachineCatalog, bridge: &SshBridge, store: &Arc<Mutex<Store>>) {
     let runs = match store.lock().unwrap().open_remote_runs() {
         Ok(r) => r,
@@ -1055,50 +1178,44 @@ fn adopt_open_runs(catalog: &MachineCatalog, bridge: &SshBridge, store: &Arc<Mut
         if bridge.health(&m).is_err() {
             continue;
         }
-        let hc = HerdrCli::new(catalog.bin().to_string()).with_machine(m.label.clone());
-        // Returns None when the pane LIST itself fails (a herdr/ssh hiccup over
-        // the bridge): that is NOT evidence the pane is gone. Only a clean list
-        // that omits the pid (Some(false)) may lead to a cancel; an error leaves
-        // the run open for the next boot / normal drain to resolve.
-        let pane_alive = |pid: &str| match hc.panes(None) {
-            Ok(ps) => Some(ps.iter().any(|p| p.pane_id == pid)),
-            Err(_) => None,
-        };
-        let Some(pid) = r.pane_id.clone() else {
-            continue;
-        };
-        let cancel_pane = match pane_alive(&pid) {
-            Some(true) => false,
-            None => continue,
-            Some(false) => {
-                // Confirm a second time after a brief delay to avoid a transient
-                // miss; an error on the confirming probe also keeps the run.
-                std::thread::sleep(Duration::from_millis(300));
-                pane_alive(&pid) == Some(false)
+        // A NULL pane id means the daemon died in the launch window (after the
+        // run row, before attach_pane): there is nothing to adopt, and a remote
+        // tab may or may not exist. Treat it like a confirmed-gone pane below.
+        let cancel_pane = match &r.pane_id {
+            None => true,
+            Some(pid) => {
+                let hc = HerdrCli::new(catalog.bin().to_string()).with_machine(m.label.clone());
+                // Returns None when the pane LIST itself fails (a herdr/ssh
+                // hiccup over the bridge): that is NOT evidence the pane is
+                // gone. Only a clean list omitting the pid (Some(false)) may
+                // lead to a cancel; an error leaves the run open.
+                let pane_alive = |pid: &str| match hc.panes(None) {
+                    Ok(ps) => Some(ps.iter().any(|p| p.pane_id == pid)),
+                    Err(_) => None,
+                };
+                match pane_alive(pid) {
+                    Some(true) => false,
+                    None => continue,
+                    Some(false) => {
+                        // Confirm a second time after a brief delay to avoid a
+                        // transient miss; an error on the confirming probe also
+                        // keeps the run.
+                        std::thread::sleep(Duration::from_millis(300));
+                        pane_alive(pid) == Some(false)
+                    }
+                }
             }
         };
         if cancel_pane {
-            // The pane is gone, but the agent may already have spooled its
-            // done/comment just before dying. Drain THIS node's spool ONCE
-            // before cancelling, so a late frame rescues the run instead of
-            // being swallowed by the cancellation (GRAFT G10).
-            if let Ok(Some(ep)) = store.lock().unwrap().endpoint_for(&label, &r.node_id)
-                && let Ok(batches) = bridge.drain(&m, &ep.spool_dir)
-            {
-                let mut warned = std::collections::HashSet::new();
-                let mut files = Vec::new();
-                for b in batches {
-                    let mut keep = false;
-                    for fr in &b.frames {
-                        if matches!(ingest_frame(store, fr, &label, &mut warned), Ingest::Retry) {
-                            keep = true;
-                        }
-                    }
-                    if !keep {
-                        files.push(b.file.clone());
-                    }
-                }
-                let _ = bridge.cleanup(&m, &ep.spool_dir, &files);
+            // The pane is gone (or never recorded), but the agent may already
+            // have spooled its done/comment just before dying. Drain THIS
+            // node's spool ONCE before cancelling, so a late frame rescues the
+            // run instead of being swallowed by the cancellation. If a frame
+            // failed to deliver this boot, leave the run open: cancelling would
+            // mislabel it and make the frame un-rescuable (a cancelled run is
+            // not eligible for the lost-run late-done rescue).
+            if drain_node_once(store, bridge, &m, &label, &r.node_id) {
+                continue;
             }
             // Re-read: a drained done (incl. the lost-run rescue) closes it.
             let still_open = store

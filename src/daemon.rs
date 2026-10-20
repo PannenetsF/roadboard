@@ -368,6 +368,21 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 .tree
                 .find(&id)
                 .ok_or_else(|| crate::RoadError::NotFound(id.clone()))?;
+            // Agent-scoped writes may not resurrect a node a human finalized
+            // (x/done) or soft-deleted (-). The run lifecycle is closed by the
+            // Done arm regardless; this guard only protects the roadmap mark.
+            if run_id.is_some()
+                && matches!(
+                    node.node.mark,
+                    Some(crate::model::Mark::Done) | Some(crate::model::Mark::Cancelled)
+                )
+            {
+                return Ok(serde_json::json!({
+                    "id": id,
+                    "mark": node.node.mark.as_ref().map(crate::model::Mark::as_char).map(|c| c.to_string()),
+                    "left": "human-final",
+                }));
+            }
             // CAS: an explicitly supplied `expected` wins and must match the
             // current mark or the write is refused. When omitted, pin against
             // the mark read from this fresh parse.
@@ -794,24 +809,16 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             let eps = app.store.lock().unwrap().active_endpoints()?;
             let mut n = 0;
             for ep in eps.into_iter().filter(|e| e.machine == m.label) {
-                let reapable = app
+                // TOCTU guard against a concurrent re-dispatch is the
+                // conditional mark after gc: the shim recreates a deleted spool
+                // and the endpoint must stay visible while a run is open.
+                if app
                     .store
                     .lock()
                     .unwrap()
                     .endpoint_reapable(&ep.node_id, 10, 24)
-                    .unwrap_or(false);
-                // Same TOCTU guard as the supervisor: a dispatch that opens a
-                // run between this check and the remote gc must keep the
-                // endpoint active (conditional mark inside).
-                let still_idle = reapable
-                    && !app
-                        .store
-                        .lock()
-                        .unwrap()
-                        .node_has_open_run(&ep.node_id)
-                        .unwrap_or(true);
-                if still_idle
-                    && app.ssh.gc(&m, &ep.spool_dir, &[]).is_ok()
+                    .unwrap_or(false)
+                    && app.ssh.gc(&m, &ep.spool_dir).is_ok()
                     && app
                         .store
                         .lock()
@@ -1130,8 +1137,17 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 catalog: Some(&app.catalog),
                 ssh: Some(&app.ssh),
             };
-            disp.complete(&node_id, run_id, ok, summary.as_deref(), require)?;
-            if late_rescue {
+            let applied = disp.complete(&node_id, run_id, ok, summary.as_deref(), require)?;
+            let left_human_final = applied == crate::dispatch::CompleteOutcome::LeftHumanFinal;
+            if left_human_final {
+                let _ = app.store.lock().unwrap().add_comment(
+                    &node_id,
+                    Some(run_id),
+                    "system",
+                    "the node was already finalized by a human (x/-); the run is closed and the \
+                     mark was left as-is",
+                );
+            } else if late_rescue {
                 let _ = app.store.lock().unwrap().add_comment(
                     &node_id,
                     Some(run_id),
@@ -1141,9 +1157,12 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             }
             let loaded = crate::reconcile::load(&app.cfg.path)?;
             app.store.lock().unwrap().reconcile_tree(&loaded.tree)?;
-            Ok(
-                serde_json::json!({"id": node_id, "outcome": if ok {"ok"} else {"fail"}, "late_rescue": late_rescue}),
-            )
+            Ok(serde_json::json!({
+                "id": node_id,
+                "outcome": if ok {"ok"} else {"fail"},
+                "late_rescue": late_rescue,
+                "mark": if left_human_final { "left" } else { "set" },
+            }))
         }
 
         Request::ListRuns { id } => {

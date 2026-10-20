@@ -13,7 +13,7 @@
 use sha2::{Digest, Sha256};
 
 /// Bumped on any shim change; part of the content-addressed install path.
-pub const SHIM_VERSION: u32 = 2;
+pub const SHIM_VERSION: u32 = 3;
 
 /// Max bytes per comment body / done summary (GRAFT G9).
 pub const MAX_PAYLOAD: usize = 32 * 1024;
@@ -26,7 +26,7 @@ pub const SHIM_SH: &str = r#"#!/bin/sh
 # Verbs: __version | comment [TEXT...] | done --outcome ok|fail [--summary S]
 # Appends one NDJSON frame per invocation to $ROADBOARD_SPOOL/spool.ndjson.
 
-RB_SHIM_VERSION=2
+RB_SHIM_VERSION=3
 
 die() { printf 'roadboard-shim: %s\n' "$*" >&2; exit "${2:-2}"; }
 
@@ -159,6 +159,12 @@ case "$verb" in
 esac
 
 # Env guards (after __version so provisioning can probe without a pane env).
+# A reused pane keeps its OLD ROADBOARD_RUN_ID/TOKEN in the environment, so the
+# per-spool run.env (rewritten on every dispatch) is sourced FIRST; the
+# RUN/NODE/TOKEN reads happen after it. It contains POSIX-quoted daemon-minted
+# values only (r\d+ node, int run, 32-hex token).
+[ -n "$ROADBOARD_SPOOL" ] && [ -f "$ROADBOARD_SPOOL/run.env" ] && \
+  . "$ROADBOARD_SPOOL/run.env" 2>/dev/null || true
 RUN=${ROADBOARD_RUN_ID:-}
 NODE=${ROADBOARD_NODE_ID:-}
 TOKEN=${ROADBOARD_TOKEN:-}
