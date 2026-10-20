@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -205,17 +205,41 @@ const SSH_OPTS: &[&str] = &[
     "ServerAliveCountMax=3",
 ];
 
+/// Choose the ControlMaster socket path. The XDG control dir is used while
+/// its EXPANDED path fits, otherwise the socket is anchored in `~/.ssh` (ssh
+/// creates it with mode 700): the OpenSSH unix-socket path is hard-capped at
+/// 104 bytes, and macOS's `$TMPDIR` alone is ~50 chars, so a long XDG dir made
+/// EVERY ssh call die with "ControlPath too long" before a byte was sent. The
+/// `cm-rb-` prefix namespaces our masters from the user's other connections.
+/// `%C` expands to a 40-hex-char hash, so length is judged on that expansion.
+fn control_path_for(control_dir: &Path, home: &str) -> String {
+    let candidate = control_dir.join("cm-rb-%C");
+    if candidate.to_string_lossy().len().saturating_add(38) <= 100 {
+        return candidate.to_string_lossy().into_owned();
+    }
+    PathBuf::from(home)
+        .join(".ssh")
+        .join("cm-rb-%C")
+        .to_string_lossy()
+        .into_owned()
+}
+
 impl SshBridge {
     pub fn new(control_dir: PathBuf) -> Self {
-        let _ = std::fs::create_dir_all(&control_dir);
+        let wanted = {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            control_path_for(&control_dir, &home)
+        };
+        // Ensure whichever parent dir the socket will live in exists.
+        if let Some(parent) = Path::new(&wanted).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         SshBridge { control_dir }
     }
 
     fn control_path(&self) -> String {
-        self.control_dir
-            .join("cm-%C")
-            .to_string_lossy()
-            .into_owned()
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        control_path_for(&self.control_dir, &home)
     }
 
     fn ssh(&self, m: &MachineRec) -> Command {
@@ -1238,5 +1262,28 @@ fn adopt_open_runs(catalog: &MachineCatalog, bridge: &SshBridge, store: &Arc<Mut
             }
         }
         // live agent pane → adopted; the normal drain resolves it.
+    }
+}
+
+#[cfg(test)]
+mod control_path_tests {
+    use super::control_path_for;
+    use std::path::Path;
+
+    #[test]
+    fn short_xdg_dir_is_used() {
+        let p = control_path_for(Path::new("/tmp/rb"), "/home/tiger");
+        assert_eq!(p, "/tmp/rb/cm-rb-%C");
+    }
+
+    #[test]
+    fn long_macos_tmpdir_falls_back_to_home_ssh() {
+        // A realistic macOS $TMPDIR (~50 chars) + ssh dir expands well past the
+        // 104-byte socket cap; the path must anchor under ~/.ssh instead.
+        let long = "/var/folders/sl/0s71kmm130n24411gcs2tzbh0000gn/T/roadboard/ssh";
+        let p = control_path_for(Path::new(long), "/Users/bytedance");
+        assert_eq!(p, "/Users/bytedance/.ssh/cm-rb-%C");
+        // And its expansion comfortably fits the cap.
+        assert!(p.len() + 38 <= 104, "fallback must fit the 104-byte cap");
     }
 }
