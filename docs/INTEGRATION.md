@@ -32,6 +32,29 @@ planning. Read this alongside the README.
   written back to the file.
 - `client.rs::Client::connect/call`; `daemon.rs::{run,kick,App}`;
   `dispatch.rs::Dispatcher`.
+- Coordinator handoff (additive, 2026-10): new module `projects.rs`
+  (`{bin,root,list,coordinator_prompt,valid_slug}` — CLI bridge to
+  herdr-projects); new requests `ListProjects` / `BindProject {id,project}` /
+  `HandoffToCoordinator {id,project,note}` (ids 26/27/28); `PreviewPrompt`
+  gains serde-default `coordinator: bool`; detail frontmatter gains the
+  inherited scalar key `project` (same own→ancestor resolution as cwd);
+  `prompt::build_coordinator` reuses assembly without the run-protocol
+  trailer; `Dispatcher::handoff_to_coordinator` delivers BEFORE any mark
+  change, then sets `/` and writes a sidecar comment (no run row).
+- New topic/chain (additive, 2026-10): request `AddChain {title, first_task:
+  Option<String>}` (id 29; `first_task` serde-default) →
+  `reconcile::create_chain` appends `## title` (plus an optional first open
+  task with a minted inline id + detail note) at END of file via sequential
+  `Edit::InsertLine`s in array order, separated from prior content by one
+  blank line, then re-parses to confirm. `Edit::InsertLine` validation now
+  permits an empty line (a blank separator); only the 4096-byte cap remains.
+  The TUI always requires a first task (task-less chains are filtered out of
+  the flattened tree); the CLI allows heading-only chains.
+- TUI tree rendering wraps rows ITSELF (`wrap_visual`, double-width aware via
+  `unicode-width`) instead of letting Paragraph wrap: the tree scroll offset
+  counts visual lines (`follow_scroll`, minimum-movement follow-cursor), so
+  long/CJK rows can never push the selected row past the popup bottom edge.
+  `Ui::tree_scroll` is adjusted inside `draw` (which takes `&mut Ui`).
 - `paths.rs`: data=`~/.local/share/roadboard` (db/sock/lock/prompts/logs),
   config=`~/.config/roadboard`.
 

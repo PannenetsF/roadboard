@@ -84,6 +84,26 @@ pub enum Request {
         id: String,
         machine: String,
     },
+    /// Active herdr-projects projects (for the coordinator-handoff picker).
+    ListProjects,
+    /// Bind a node to a herdr-projects slug (frontmatter `project:`); the node
+    /// is then handed to that project's registered coordinator instead of
+    /// spawning a road-rN agent. Empty string clears the binding.
+    BindProject {
+        id: String,
+        project: String,
+    },
+    /// Hand a node off to a herdr-projects coordinator: build the same prompt a
+    /// dispatch would send, deliver it via `herdr-projects coordinator prompt`,
+    /// and mark the node started. No run row, no spawned agent.
+    HandoffToCoordinator {
+        id: String,
+        /// Target project slug; None uses the node's resolved `project:` binding.
+        project: Option<String>,
+        /// One-shot operator note (inlined as `## Operator note`).
+        #[serde(default)]
+        note: Option<String>,
+    },
     /// List saved herdr machines + reachability + cached remote base.
     RemoteStatus,
     /// Install the shim + agent skill on a remote machine now (lazy otherwise).
@@ -109,6 +129,15 @@ pub enum Request {
     },
     /// Assign inline ids (+ detail notes) to every id-less task at once.
     EnsureAllIds,
+    /// Create a new `## title` chain topic at the end of the roadmap,
+    /// optionally with a first open task (id + detail note minted like
+    /// AddTask). The TUI hides task-less chains, so the TUI always supplies a
+    /// first task; the CLI allows a heading-only chain.
+    AddChain {
+        title: String,
+        #[serde(default)]
+        first_task: Option<String>,
+    },
     /// Rename a node's visible text (inline id preserved).
     RenameTask {
         id: String,
@@ -124,6 +153,10 @@ pub enum Request {
     PreviewPrompt {
         id: String,
         note: Option<String>,
+        /// When true, build the coordinator-handoff prompt (no run protocol
+        /// trailer) instead of the dispatched-agent prompt.
+        #[serde(default)]
+        coordinator: bool,
     },
     /// Soft (mark [-] cancelled, default) or hard (remove the subtree lines)
     /// delete of a node.

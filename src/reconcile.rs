@@ -27,7 +27,12 @@ pub fn load(path: &Path) -> RoadResult<Loaded> {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     let tree = crate::parser::parse(&text);
-    Ok(Loaded { tree, text, mtime_ms, size: meta.len() })
+    Ok(Loaded {
+        tree,
+        text,
+        mtime_ms,
+        size: meta.len(),
+    })
 }
 
 /// Refresh the DB snapshot from a parsed tree. Pure read-of-file → write-of-DB.
@@ -74,7 +79,10 @@ pub fn ensure_id(
     // together (a node is born with both). The detail note must exist for the
     // inline link to resolve in Obsidian.
     let rel = crate::details::ensure(gateway, roadmap_path, &id, &node.text)?;
-    gateway.apply(&[Edit::AttachId { line: target_line, id: id.clone() }])?;
+    gateway.apply(&[Edit::AttachId {
+        line: target_line,
+        id: id.clone(),
+    }])?;
 
     // Re-read and confirm the id landed on the intended node (match by text).
     let after = load(roadmap_path)?;
@@ -92,8 +100,22 @@ pub fn ensure_id(
     // Register immediately so a concurrent re-parse sees it even before refresh.
     let parent = None::<String>;
     let mark = node.mark.as_ref().map(Mark::as_char).unwrap_or(' ');
-    let kind = if node.kind == NodeKind::Task { "task" } else { "group" };
-    store.upsert_node(&id, kind, target_chain, parent.as_deref(), target_line as i64, target_line as i64 + 1, &node.indent, mark, &node.text)?;
+    let kind = if node.kind == NodeKind::Task {
+        "task"
+    } else {
+        "group"
+    };
+    store.upsert_node(
+        &id,
+        kind,
+        target_chain,
+        parent.as_deref(),
+        target_line as i64,
+        target_line as i64 + 1,
+        &node.indent,
+        mark,
+        &node.text,
+    )?;
     store.set_detail_path(&id, &rel)?;
     Ok(id)
 }
@@ -169,7 +191,9 @@ pub fn create_task(
 ) -> RoadResult<String> {
     let text = text.trim();
     if text.is_empty() {
-        return Err(crate::RoadError::Other("cannot create an empty task".into()));
+        return Err(crate::RoadError::Other(
+            "cannot create an empty task".into(),
+        ));
     }
     let raw: Vec<String> = std::fs::read_to_string(roadmap_path)?
         .split('\n')
@@ -212,7 +236,11 @@ pub fn create_task(
     let mut pre_edits: Vec<crate::obsidian::Edit> = Vec::new();
     if as_child {
         let parent_line = raw.get(target.line).map(String::as_str).unwrap_or("");
-        let inline_re = regex::Regex::new(&format!(r"\[\[{}(?:\|[^]]*)?\]\]", regex::escape(target_id))).unwrap();
+        let inline_re = regex::Regex::new(&format!(
+            r"\[\[{}(?:\|[^]]*)?\]\]",
+            regex::escape(target_id)
+        ))
+        .unwrap();
         if !inline_re.is_match(parent_line) {
             pre_edits.push(crate::obsidian::Edit::AttachId {
                 line: target.line,
@@ -236,13 +264,105 @@ pub fn create_task(
 
     // Confirm the new node parses with its id.
     let after = load(roadmap_path)?;
-    let parsed_ok = after.tree.find(&id).map(|r| r.node.text == text).unwrap_or(false);
+    let parsed_ok = after
+        .tree
+        .find(&id)
+        .map(|r| r.node.text == text)
+        .unwrap_or(false);
     if !parsed_ok {
         return Err(crate::RoadError::Stale(format!(
             "new task {id} did not land as intended; refresh and retry (detail at {rel})"
         )));
     }
     Ok(id)
+}
+
+/// Create a new `## title` chain topic at the END of the roadmap file,
+/// optionally with a first open task (inline id + detail note minted like
+/// [`create_task`]). Returns the chain title and, when a task was created, its
+/// new id. A blank line separates the new heading from preceding content.
+pub fn create_chain(
+    gateway: &crate::obsidian::Gateway,
+    store: &Store,
+    loaded: &Loaded,
+    roadmap_path: &std::path::Path,
+    title: &str,
+    first_task: Option<&str>,
+) -> RoadResult<(String, Option<String>)> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(crate::RoadError::Other("chain title is empty".into()));
+    }
+    if title.contains('\n') || title.starts_with('#') || title.len() > 200 {
+        return Err(crate::RoadError::Other(format!(
+            "invalid chain title {title:?}"
+        )));
+    }
+    let raw: Vec<String> = std::fs::read_to_string(roadmap_path)?
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+
+    let mut id: Option<String> = None;
+    let mut edits: Vec<crate::obsidian::Edit> = Vec::new();
+
+    // Edits splice sequentially against the live line array in both apply
+    // paths, so append indices advance as lines are inserted.
+    let mut at = raw.len();
+    if raw.last().is_none_or(|l| !l.trim().is_empty()) {
+        edits.push(crate::obsidian::Edit::InsertLine {
+            line: at,
+            text: String::new(),
+            indent: String::new(),
+        });
+        at += 1;
+    }
+    edits.push(crate::obsidian::Edit::InsertLine {
+        line: at,
+        text: format!("## {title}"),
+        indent: String::new(),
+    });
+    at += 1;
+
+    if let Some(task) = first_task.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut max_file = 0u64;
+        for r in loaded.tree.walk() {
+            if let Some(existing) = &r.node.id {
+                max_file = max_file.max(existing.num().unwrap_or(0));
+            }
+        }
+        let next = max_file.max(store.max_node_num()?) + 1;
+        let new_id = format!("r{next}");
+
+        // Detail note first so the inline link resolves once the line lands.
+        crate::details::ensure(gateway, roadmap_path, &new_id, task)?;
+        edits.push(crate::obsidian::Edit::InsertLine {
+            line: at,
+            text: format!("- [ ] {task}  [[{new_id}]]"),
+            indent: String::new(),
+        });
+        id = Some(new_id);
+    }
+
+    gateway.apply(&edits)?;
+
+    // Confirm the new chain (and task) actually landed and parses.
+    let after = load(roadmap_path)?;
+    let chain_ok = after.tree.chains.last().is_some_and(|c| c.title == title);
+    let node_ok = match &id {
+        Some(new_id) => after
+            .tree
+            .find(new_id)
+            .map(|r| r.node.text == first_task.unwrap_or("").trim())
+            .unwrap_or(false),
+        None => true,
+    };
+    if !chain_ok || !node_ok {
+        return Err(crate::RoadError::Stale(format!(
+            "new chain {title:?} did not land as intended; refresh and retry"
+        )));
+    }
+    Ok((title.to_string(), id))
 }
 
 /// Count task nodes that carry no id yet (used for the cold-start prompt).
@@ -290,7 +410,10 @@ pub fn ensure_all_ids(
     let edits: Vec<crate::obsidian::Edit> = assigned
         .iter()
         .rev()
-        .map(|(line, id)| crate::obsidian::Edit::AttachId { line: *line, id: id.clone() })
+        .map(|(line, id)| crate::obsidian::Edit::AttachId {
+            line: *line,
+            id: id.clone(),
+        })
         .collect();
     gateway.apply(&edits)?;
 
@@ -314,11 +437,20 @@ pub fn rename_task(
     if loaded.tree.find(id).is_none() {
         return Err(crate::RoadError::NotFound(format!("node {id}")));
     }
-    gateway.apply(&[crate::obsidian::Edit::ReplaceText { anchor: id.to_string(), text: text.to_string() }])?;
+    gateway.apply(&[crate::obsidian::Edit::ReplaceText {
+        anchor: id.to_string(),
+        text: text.to_string(),
+    }])?;
     let after = load(roadmap_path)?;
-    let ok = after.tree.find(id).map(|r| r.node.text == text).unwrap_or(false);
+    let ok = after
+        .tree
+        .find(id)
+        .map(|r| r.node.text == text)
+        .unwrap_or(false);
     if !ok {
-        return Err(crate::RoadError::Stale("rename did not land; refresh and retry".into()));
+        return Err(crate::RoadError::Stale(
+            "rename did not land; refresh and retry".into(),
+        ));
     }
     Ok(())
 }
@@ -333,7 +465,12 @@ pub fn soft_delete(
         .tree
         .find(id)
         .ok_or_else(|| crate::RoadError::NotFound(format!("node {id}")))?;
-    let cur = r.node.mark.as_ref().map(crate::model::Mark::as_char).unwrap_or(' ');
+    let cur = r
+        .node
+        .mark
+        .as_ref()
+        .map(crate::model::Mark::as_char)
+        .unwrap_or(' ');
     gateway.apply(&[crate::obsidian::Edit::SetMark {
         anchor: id.to_string(),
         expected: Some(cur),

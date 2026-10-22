@@ -138,7 +138,11 @@ fn reconcile_load_reads_tempdir_vault() {
     let loaded = reconcile::load(&roadmap).unwrap();
     assert_eq!(loaded.tree.chains.len(), 1);
     assert_eq!(
-        loaded.tree.chains[0].children[0].id.as_ref().unwrap().as_str(),
+        loaded.tree.chains[0].children[0]
+            .id
+            .as_ref()
+            .unwrap()
+            .as_str(),
         "r9"
     );
     assert!(loaded.text.contains("one"));
@@ -171,7 +175,9 @@ fn reconcile_snapshot_populates_store() {
     assert_eq!(indent, "\t");
     // The un-id'd parent does not become a parent_id; r4 stays a root.
     let parent: Option<String> = conn
-        .query_row("SELECT parent_id FROM nodes WHERE id='r4'", [], |r| r.get(0))
+        .query_row("SELECT parent_id FROM nodes WHERE id='r4'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert!(parent.is_none());
     // The un-id'd node itself was not registered.
@@ -213,9 +219,7 @@ fn with_offline_path<T>(f: impl FnOnce(&Path) -> T) -> T {
 
 /// Build a tempdir vault with `content` at work/roadmap.md plus a Gateway
 /// pointing at a bogus obsidian binary and a fresh Store.
-fn offline_vault(
-    content: &str,
-) -> (tempfile::TempDir, Gateway, Store, PathBuf) {
+fn offline_vault(content: &str) -> (tempfile::TempDir, Gateway, Store, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let roadmap = dir.path().join("work/roadmap.md");
     std::fs::create_dir_all(roadmap.parent().unwrap()).unwrap();
@@ -233,7 +237,8 @@ fn ensure_id_mints_offline_then_reparse_attaches() {
         let loaded = reconcile::load(&roadmap).unwrap();
 
         let bullet_line = 1; // 0-based: line 0 is the H2
-        let id = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", bullet_line).unwrap();
+        let id = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", bullet_line)
+            .unwrap();
         assert_eq!(id, "r1");
 
         // The id is appended inline to the bullet line (no extra line), and a
@@ -243,7 +248,10 @@ fn ensure_id_mints_offline_then_reparse_attaches() {
         assert_eq!(new_lines[1], "- [ ] mint me  [[r1]]");
         assert_eq!(new_lines[2], "\t- [ ] child");
         assert!(std::path::Path::new(&new_lines[1]).is_relative()); // sanity: no line inserted
-        assert!(_dir.path().join("work/roadmap-details/r1.md").exists(), "detail note created");
+        assert!(
+            _dir.path().join("work/roadmap-details/r1.md").exists(),
+            "detail note created"
+        );
 
         // Re-parse attaches the inline id; the child stays un-id'd.
         let re_tree = parse(&new_text);
@@ -275,7 +283,8 @@ fn ensure_id_is_idempotent_on_reloaded_tree() {
         // second ensure_id returns the same id without writing again.
         let reloaded = reconcile::load(&roadmap).unwrap();
         let before = std::fs::read_to_string(&roadmap).unwrap();
-        let second = reconcile::ensure_id(&gateway, &store, &reloaded, &roadmap, "Chain", 1).unwrap();
+        let second =
+            reconcile::ensure_id(&gateway, &store, &reloaded, &roadmap, "Chain", 1).unwrap();
         assert_eq!(second, "r1");
         let after = std::fs::read_to_string(&roadmap).unwrap();
         assert_eq!(before, after);
@@ -296,7 +305,8 @@ fn ensure_id_advances_to_child_and_past_existing_file_ids() {
         // inserted anchor): max-id minting advances to r2.
         let reloaded = reconcile::load(&roadmap).unwrap();
         let child_line = node_by_text(&reloaded.tree, "child").line;
-        let r2 = reconcile::ensure_id(&gateway, &store, &reloaded, &roadmap, "Chain", child_line).unwrap();
+        let r2 = reconcile::ensure_id(&gateway, &store, &reloaded, &roadmap, "Chain", child_line)
+            .unwrap();
         assert_eq!(r2, "r2");
         assert_eq!(store.max_node_num().unwrap(), 2);
 
@@ -314,8 +324,7 @@ fn ensure_id_advances_to_child_and_past_existing_file_ids() {
 #[test]
 fn ensure_id_returns_existing_id_without_writing() {
     with_offline_path(|_| {
-        let (_dir, gateway, store, roadmap) =
-            offline_vault("## Chain\n- [ ] has id\n\t^r3\n");
+        let (_dir, gateway, store, roadmap) = offline_vault("## Chain\n- [ ] has id\n\t^r3\n");
         let loaded = reconcile::load(&roadmap).unwrap();
         let before = std::fs::read_to_string(&roadmap).unwrap();
         let id = reconcile::ensure_id(&gateway, &store, &loaded, &roadmap, "Chain", 1).unwrap();

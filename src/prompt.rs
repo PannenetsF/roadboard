@@ -55,13 +55,41 @@ const CLOSEOUT: &str = "(When the task goal is met, finish with \
 `--outcome fail` if the goal was not met. Without `roadboard done` the node is \
 left waiting for human review.)";
 
-pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
+/// Closing line for a handoff to a herdr-projects coordinator. A coordinator
+/// is not a dispatched roadboard agent: it has no run id and must NOT call
+/// `roadboard done` (that verb only closes a real run). Results come back as a
+/// normal chat reply; the human keeps the roadmap state transition.
+fn coordinator_closeout(id: &str) -> String {
+    format!(
+        "(This is a roadboard roadmap handoff for node {id}. Work toward the goal using your \
+         normal project/thread workflow. When the goal is met — or you are blocked — report the \
+         outcome in your reply so the human can review it. Do not edit roadmap.md or \
+         roadmap-details/ yourself; the human flips the roadmap mark.)"
+    )
+}
+
+/// Assemble the prompt for a coordinator handoff: same chain/description/
+/// checklist/comments/note context as a dispatch, but a chat-oriented closeout
+/// and no system-prompt protocol trailer.
+pub fn build_coordinator(i: &PromptInputs<'_>) -> Option<String> {
     let r = i.tree.find(i.id)?;
-    let node = r.node;
-    if node.kind != NodeKind::Task {
+    if r.node.kind != NodeKind::Task {
         return None;
     }
+    Some(assemble(i, None, &coordinator_closeout(i.id)).prompt)
+}
 
+pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
+    let r = i.tree.find(i.id)?;
+    if r.node.kind != NodeKind::Task {
+        return None;
+    }
+    Some(assemble(i, Some(PROTOCOL_TRAILER), CLOSEOUT))
+}
+
+fn assemble(i: &PromptInputs<'_>, system_trailer: Option<&str>, closeout: &str) -> BuiltPrompt {
+    let r = i.tree.find(i.id).expect("caller validated node id");
+    let node = r.node;
     let mut p = String::new();
     // 1. chain + ancestors
     let mut path: Vec<&str> = vec![r.chain];
@@ -126,22 +154,32 @@ pub fn build(i: &PromptInputs<'_>) -> Option<BuiltPrompt> {
     }
 
     // 8. closeout at the very end of the user prompt.
-    p.push_str(CLOSEOUT);
+    p.push_str(closeout);
 
-    // System = stage file content (if any) + unconditional protocol trailer.
-    let stage_sys = i.stage.and_then(|st| {
-        st.system_prompt_file.as_ref().map(|f| {
-            std::fs::read_to_string(f).unwrap_or_else(|_| {
-                format!("# stage {}\n(system prompt file missing: {})\n", st.name, f.display())
+    // System = stage file content (if any) + the protocol trailer, when this is
+    // a dispatched run. A coordinator handoff carries no injected system.
+    let system = match system_trailer {
+        None => None,
+        Some(trailer) => {
+            let stage_sys = i.stage.and_then(|st| {
+                st.system_prompt_file.as_ref().map(|f| {
+                    std::fs::read_to_string(f).unwrap_or_else(|_| {
+                        format!(
+                            "# stage {}\n(system prompt file missing: {})\n",
+                            st.name,
+                            f.display()
+                        )
+                    })
+                })
+            });
+            Some(match stage_sys {
+                Some(s) => format!("{s}\n\n{trailer}"),
+                None => trailer.to_string(),
             })
-        })
-    });
-    let system = Some(match stage_sys {
-        Some(s) => format!("{s}\n\n{PROTOCOL_TRAILER}"),
-        None => PROTOCOL_TRAILER.to_string(),
-    });
+        }
+    };
 
-    Some(BuiltPrompt { prompt: p, system })
+    BuiltPrompt { prompt: p, system }
 }
 
 fn subtree(n: &crate::model::Node) -> Vec<&crate::model::Node> {
@@ -192,13 +230,33 @@ mod tests {
     fn group_node_returns_none() {
         let doc = "## Chain A\n- a group\n\t^r9\n\t- [ ] child\n";
         let tree = crate::parser::parse(doc);
-        assert!(build(&PromptInputs { tree: &tree, id: "r9", description: None, operator_note: None, stage: None, comments: &[] }).is_none());
+        assert!(
+            build(&PromptInputs {
+                tree: &tree,
+                id: "r9",
+                description: None,
+                operator_note: None,
+                stage: None,
+                comments: &[]
+            })
+            .is_none()
+        );
     }
 
     #[test]
     fn unknown_id_returns_none() {
         let tree = mixed_tree();
-        assert!(build(&PromptInputs { tree: &tree, id: "r404", description: None, operator_note: None, stage: None, comments: &[] }).is_none());
+        assert!(
+            build(&PromptInputs {
+                tree: &tree,
+                id: "r404",
+                description: None,
+                operator_note: None,
+                stage: None,
+                comments: &[]
+            })
+            .is_none()
+        );
     }
 
     #[test]
@@ -220,7 +278,9 @@ mod tests {
         let i_task = p.find("Task: do the thing (r1)").unwrap();
         let i_desc_h = p.find("## Description").unwrap();
         let i_desc = p.find("Ship the widget with tests").unwrap();
-        let i_check = p.find("Unfinished sub-tasks (treat as an acceptance checklist):").unwrap();
+        let i_check = p
+            .find("Unfinished sub-tasks (treat as an acceptance checklist):")
+            .unwrap();
         let i_stage = p.find("Stage: impl").unwrap();
         let i_note_h = p.find("## Operator note").unwrap();
         let i_note = p.find("focus on the flaky edge case").unwrap();
@@ -244,34 +304,97 @@ mod tests {
     #[test]
     fn description_inlined_and_never_a_file_path() {
         let tree = mixed_tree();
-        let with = build(&PromptInputs { tree: &tree, id: "r1", description: Some("Ship the widget with tests"), operator_note: None, stage: None, comments: &[] }).unwrap();
-        assert!(with.prompt.contains("## Description\nShip the widget with tests"));
+        let with = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: Some("Ship the widget with tests"),
+            operator_note: None,
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
+        assert!(
+            with.prompt
+                .contains("## Description\nShip the widget with tests")
+        );
         assert!(!with.prompt.contains("First read the task detail note"));
         assert!(!with.prompt.contains("roadmap-details/"));
-        let without = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: None, comments: &[] }).unwrap();
+        let without = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
         assert!(!without.prompt.contains("## Description"));
         assert!(!without.prompt.contains("First read the task detail note"));
         // Blank/whitespace descriptions are omitted.
-        let blank = build(&PromptInputs { tree: &tree, id: "r1", description: Some("   \n "), operator_note: None, stage: None, comments: &[] }).unwrap();
+        let blank = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: Some("   \n "),
+            operator_note: None,
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
         assert!(!blank.prompt.contains("## Description"));
     }
 
     #[test]
     fn operator_note_present_and_absent() {
         let tree = mixed_tree();
-        let with = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: Some("only touch src/foo.rs"), stage: None, comments: &[] }).unwrap();
-        assert!(with.prompt.contains("## Operator note\nonly touch src/foo.rs"));
-        let without = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: None, comments: &[] }).unwrap();
+        let with = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: Some("only touch src/foo.rs"),
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
+        assert!(
+            with.prompt
+                .contains("## Operator note\nonly touch src/foo.rs")
+        );
+        let without = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
         assert!(!without.prompt.contains("## Operator note"));
     }
 
     #[test]
     fn checklist_excludes_done_and_cancelled() {
         let tree = mixed_tree();
-        let built = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: None, comments: &[] }).unwrap();
+        let built = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
         let p = &built.prompt;
-        for included in ["open child", "ready child", "started child", "blocked child", "review child"] {
-            assert!(p.contains(&format!("- [ ] {included}")), "missing {included}");
+        for included in [
+            "open child",
+            "ready child",
+            "started child",
+            "blocked child",
+            "review child",
+        ] {
+            assert!(
+                p.contains(&format!("- [ ] {included}")),
+                "missing {included}"
+            );
         }
         assert!(!p.contains("done child"));
         assert!(!p.contains("cancelled child"));
@@ -283,17 +406,36 @@ mod tests {
     fn no_checklist_when_all_descendants_closed() {
         let doc = "## C\n- [ ] only task\n\t^r1\n\t- [x] a\n\t- [-] b\n";
         let tree = crate::parser::parse(doc);
-        let built = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: None, comments: &[] }).unwrap();
+        let built = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
         assert!(!built.prompt.contains("Unfinished sub-tasks"));
     }
 
     #[test]
     fn no_stage_means_no_stage_line_but_protocol_trailer_still_present() {
         let tree = mixed_tree();
-        let built = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: None, comments: &[] }).unwrap();
+        let built = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: None,
+            comments: &[],
+        })
+        .unwrap();
         assert!(!built.prompt.contains("Stage: "));
         // The reporting protocol is now in the system prompt, always present.
-        let sys = built.system.as_deref().expect("system trailer always present");
+        let sys = built
+            .system
+            .as_deref()
+            .expect("system trailer always present");
         assert!(sys.contains("## roadboard protocol"));
         // User prompt ends with the closeout reminder.
         assert!(built.prompt.contains("(When the task goal is met"));
@@ -305,7 +447,15 @@ mod tests {
         let comments: Vec<(String, String)> = (0..25)
             .map(|n| (format!("agent:r{n}"), format!("comment {n}")))
             .collect();
-        let built = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: None, comments: &comments }).unwrap();
+        let built = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: None,
+            comments: &comments,
+        })
+        .unwrap();
         // Only the last MAX_PROMPT_COMMENTS (20) are included.
         assert!(!built.prompt.contains("comment 0"));
         assert!(built.prompt.contains("comment 5"));
@@ -320,10 +470,21 @@ mod tests {
         std::fs::write(&f, "STAGE SYSTEM PROMPT").unwrap();
         let tree = mixed_tree();
         let st = stage("impl", Some(f.clone()));
-        let built = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: Some(&st), comments: &[] }).unwrap();
+        let built = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: Some(&st),
+            comments: &[],
+        })
+        .unwrap();
         let sys = built.system.as_deref().unwrap();
         assert!(sys.starts_with("STAGE SYSTEM PROMPT"));
-        assert!(sys.contains("## roadboard protocol"), "system appends the trailer: {sys}");
+        assert!(
+            sys.contains("## roadboard protocol"),
+            "system appends the trailer: {sys}"
+        );
     }
 
     #[test]
@@ -331,10 +492,21 @@ mod tests {
         let tree = mixed_tree();
         let missing = Path::new("/nonexistent/roadboard/missing-sys.md");
         let st = stage("impl", Some(missing.to_path_buf()));
-        let built = build(&PromptInputs { tree: &tree, id: "r1", description: None, operator_note: None, stage: Some(&st), comments: &[] }).unwrap();
+        let built = build(&PromptInputs {
+            tree: &tree,
+            id: "r1",
+            description: None,
+            operator_note: None,
+            stage: Some(&st),
+            comments: &[],
+        })
+        .unwrap();
         let sys = built.system.expect("fallback text must be provided");
         assert!(sys.contains("impl"), "fallback names the stage: {sys}");
-        assert!(sys.contains("missing-sys.md"), "fallback names the file: {sys}");
+        assert!(
+            sys.contains("missing-sys.md"),
+            "fallback names the file: {sys}"
+        );
         assert!(sys.contains("system prompt file missing"));
     }
 

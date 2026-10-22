@@ -93,7 +93,11 @@ impl LiveHarness {
         std::fs::create_dir_all(&work).unwrap();
         let roadmap = work.join("roadmap.md");
         std::fs::write(&roadmap, roadmap_content).unwrap();
-        LiveHarness { _root: root, bin, roadmap }
+        LiveHarness {
+            _root: root,
+            bin,
+            roadmap,
+        }
     }
 
     fn gateway(&self) -> Gateway {
@@ -131,7 +135,11 @@ fn apply_via_editor_when_envelope_says_editor() {
     let _r = set_reply(r#"=> {"ok":true,"via":"editor"}"#);
     let via = h
         .gateway()
-        .apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: 'x' }])
+        .apply(&[Edit::SetMark {
+            anchor: "r1".into(),
+            expected: Some('/'),
+            mark: 'x',
+        }])
         .unwrap();
     assert_eq!(via, "editor");
 }
@@ -144,7 +152,11 @@ fn apply_via_process_when_envelope_says_process() {
     let _r = set_reply(r#"=> {"ok":true,"via":"process"}"#);
     let via = h
         .gateway()
-        .apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: 'x' }])
+        .apply(&[Edit::SetMark {
+            anchor: "r1".into(),
+            expected: Some('/'),
+            mark: 'x',
+        }])
         .unwrap();
     assert_eq!(via, "process");
 }
@@ -157,7 +169,11 @@ fn apply_stale_envelope_is_a_stale_error() {
     let _r = set_reply(r#"=> {"ok":false,"kind":"stale","message":"anchor missing: r99"}"#);
     let err = h
         .gateway()
-        .apply(&[Edit::SetMark { anchor: "r99".into(), expected: Some('/'), mark: 'x' }])
+        .apply(&[Edit::SetMark {
+            anchor: "r99".into(),
+            expected: Some('/'),
+            mark: 'x',
+        }])
         .unwrap_err();
     assert!(matches!(err, RoadError::Stale(_)), "got {err:?}");
 }
@@ -171,7 +187,11 @@ fn apply_error_envelope_with_exit_zero_is_still_a_failure() {
     let _r = set_reply(r#"=> {"ok":false,"kind":"Error","message":"boom"}"#);
     let err = h
         .gateway()
-        .apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: 'x' }])
+        .apply(&[Edit::SetMark {
+            anchor: "r1".into(),
+            expected: Some('/'),
+            mark: 'x',
+        }])
         .unwrap_err();
     match err {
         RoadError::Gateway(m) => assert!(m.contains("boom"), "got {m}"),
@@ -187,7 +207,11 @@ fn apply_unable_to_find_obsidian_falls_back_to_direct() {
     let _r = set_reply("unable to find Obsidian");
     let via = h
         .gateway()
-        .apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: 'x' }])
+        .apply(&[Edit::SetMark {
+            anchor: "r1".into(),
+            expected: Some('/'),
+            mark: 'x',
+        }])
         .unwrap();
     assert_eq!(via, "direct");
     // The direct fallback actually performed the edit, in place.
@@ -211,7 +235,11 @@ fn apply_offline_does_in_place_rewrite_with_expected_mark_cas() {
 
     let gw = Gateway::new("obsidian", "testvault", &roadmap).unwrap();
     let via = gw
-        .apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: 'x' }])
+        .apply(&[Edit::SetMark {
+            anchor: "r1".into(),
+            expected: Some('/'),
+            mark: 'x',
+        }])
         .unwrap();
     assert_eq!(via, "direct");
     let expected = ROADMAP.replacen("- [/] item one", "- [x] item one", 1);
@@ -219,7 +247,11 @@ fn apply_offline_does_in_place_rewrite_with_expected_mark_cas() {
 
     // CAS mismatch -> Stale, file byte-for-byte untouched.
     let err = gw
-        .apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: '!' }])
+        .apply(&[Edit::SetMark {
+            anchor: "r1".into(),
+            expected: Some('/'),
+            mark: '!',
+        }])
         .unwrap_err();
     assert!(matches!(err, RoadError::Stale(_)), "got {err:?}");
     assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), expected);
@@ -242,16 +274,28 @@ fn apply_offline_add_anchor_inserts_line_with_matching_indent() {
     // Descending order: an insert shifts later indices, so do line 6 first.
     let via = gw
         .apply(&[
-            Edit::AddAnchor { line: 6, anchor: "r11".into() },
-            Edit::AddAnchor { line: 4, anchor: "r10".into() },
+            Edit::AddAnchor {
+                line: 6,
+                anchor: "r11".into(),
+            },
+            Edit::AddAnchor {
+                line: 4,
+                anchor: "r10".into(),
+            },
         ])
         .unwrap();
     assert_eq!(via, "direct");
     let after = std::fs::read_to_string(&roadmap).unwrap();
     // Tab-indented anchor under the tab-indented sub-item.
-    assert!(after.contains("\t- [ ] sub item\n\t^r10\n\t\t^r3\n"), "anchor indent wrong: {after}");
+    assert!(
+        after.contains("\t- [ ] sub item\n\t^r10\n\t\t^r3\n"),
+        "anchor indent wrong: {after}"
+    );
     // Anchor under the bullet whose body contains '['.
-    assert!(after.contains("- [ ] item with [brackets] in body\n^r11\n"), "body-anchor wrong: {after}");
+    assert!(
+        after.contains("- [ ] item with [brackets] in body\n^r11\n"),
+        "body-anchor wrong: {after}"
+    );
 }
 
 #[test]
@@ -268,7 +312,8 @@ fn ensure_detail_live_exists_kind_is_ok_and_creates_nothing() {
     let _g = env_lock();
     let h = LiveHarness::new(ROADMAP);
     let _p = h.activate_path();
-    let _r = set_reply(r#"=> {"ok":false,"kind":"exists","message":"work/roadmap-details/r13.md"}"#);
+    let _r =
+        set_reply(r#"=> {"ok":false,"kind":"exists","message":"work/roadmap-details/r13.md"}"#);
     let gw = h.gateway();
     gw.ensure_detail(DETAIL_REL, "# r13\n").unwrap();
     // The exists-kind envelope must NOT fall through to a local create.
@@ -356,8 +401,14 @@ fn replace_text_offline_preserves_indent_bracket_and_inline_id() {
     // moves lines, so batching both is order-independent.
     let via = gw
         .apply(&[
-            Edit::ReplaceText { anchor: "r5".into(), text: "renamed indented".into() },
-            Edit::ReplaceText { anchor: "r6".into(), text: "renamed aliased".into() },
+            Edit::ReplaceText {
+                anchor: "r5".into(),
+                text: "renamed indented".into(),
+            },
+            Edit::ReplaceText {
+                anchor: "r6".into(),
+                text: "renamed aliased".into(),
+            },
         ])
         .unwrap();
     assert_eq!(via, "direct");
@@ -369,9 +420,15 @@ fn replace_text_offline_preserves_indent_bracket_and_inline_id() {
     // Empty / whitespace-only replacement text is rejected before any write.
     let before = std::fs::read_to_string(&roadmap).unwrap();
     let err = gw
-        .apply(&[Edit::ReplaceText { anchor: "r5".into(), text: "   ".into() }])
+        .apply(&[Edit::ReplaceText {
+            anchor: "r5".into(),
+            text: "   ".into(),
+        }])
         .unwrap_err();
-    assert!(matches!(err, RoadError::Gateway(ref m) if m.contains("empty")), "got {err:?}");
+    assert!(
+        matches!(err, RoadError::Gateway(ref m) if m.contains("empty")),
+        "got {err:?}"
+    );
     assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
 }
 
@@ -390,7 +447,10 @@ fn replace_text_offline_legacy_anchor_file_anchor_untouched() {
 
     let gw = Gateway::new("obsidian", "testvault", &roadmap).unwrap();
     let via = gw
-        .apply(&[Edit::ReplaceText { anchor: "r1".into(), text: "new body".into() }])
+        .apply(&[Edit::ReplaceText {
+            anchor: "r1".into(),
+            text: "new body".into(),
+        }])
         .unwrap();
     assert_eq!(via, "direct");
     // Bullet body renamed; the standalone anchor line is byte-for-byte intact.
@@ -435,6 +495,9 @@ fn remove_lines_offline_descending_range_with_anchor_and_oob() {
     let err = gw
         .apply(&[Edit::RemoveLines { lines: vec![99] }])
         .unwrap_err();
-    assert!(matches!(err, RoadError::Stale(ref m) if m.contains("out of range")), "got {err:?}");
+    assert!(
+        matches!(err, RoadError::Stale(ref m) if m.contains("out of range")),
+        "got {err:?}"
+    );
     assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
 }

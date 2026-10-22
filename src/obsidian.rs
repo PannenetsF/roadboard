@@ -19,13 +19,21 @@ const EVAL_TIMEOUT: Duration = Duration::from_secs(10);
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Edit {
     /// Set the bracket char of the node carrying `anchor` (e.g. "r12").
-    SetMark { anchor: String, expected: Option<char>, mark: char },
+    SetMark {
+        anchor: String,
+        expected: Option<char>,
+        mark: char,
+    },
     /// Append an inline id wikilink `  [[rN]]` to an existing source line
     /// (0-based). Used to mint an id for a line that currently has none.
     AttachId { line: usize, id: String },
     /// Insert a brand-new checkbox line (with its inline id) at source line
     /// `line` (0-based), e.g. "- [ ] text  [[rN]]". Batch in DESCENDING order.
-    InsertLine { line: usize, text: String, indent: String },
+    InsertLine {
+        line: usize,
+        text: String,
+        indent: String,
+    },
     /// Replace the visible body text of the node carrying inline/legacy `anchor`,
     /// preserving indent, bracket mark, and trailing inline id. Id-based so a
     /// line shift can't make it hit the wrong bullet.
@@ -71,7 +79,11 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    pub fn new(obsidian_bin: impl Into<String>, vault_name: impl Into<String>, roadmap_abs: &Path) -> RoadResult<Self> {
+    pub fn new(
+        obsidian_bin: impl Into<String>,
+        vault_name: impl Into<String>,
+        roadmap_abs: &Path,
+    ) -> RoadResult<Self> {
         // Derive vault root as the parent of the `work/` dir: work/roadmap.md.
         // We need vault-relative paths for the Obsidian API.
         let parent = roadmap_abs.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -101,7 +113,9 @@ impl Gateway {
         if obsidian_running() {
             match self.eval_apply(edits) {
                 Ok(via) => Ok(via),
-                Err(RoadError::Gateway(m)) if m.starts_with("unreachable") => self.direct_apply(edits),
+                Err(RoadError::Gateway(m)) if m.starts_with("unreachable") => {
+                    self.direct_apply(edits)
+                }
                 Err(e) => Err(e),
             }
         } else {
@@ -123,7 +137,14 @@ impl Gateway {
             std::fs::create_dir_all(parent)?;
         }
         if obsidian_running() {
-            let payload = Payload { path: self.roadmap_rel.clone(), edits: &[], create_files: vec![CreateFile { path: rel_path.into(), content: initial }] };
+            let payload = Payload {
+                path: self.roadmap_rel.clone(),
+                edits: &[],
+                create_files: vec![CreateFile {
+                    path: rel_path.into(),
+                    content: initial,
+                }],
+            };
             let env = self.run_eval(&payload)?;
             if env.ok {
                 return Ok(());
@@ -180,8 +201,9 @@ impl Gateway {
             } else {
                 String::from_utf8_lossy(&out.stderr).into_owned()
             };
-            let env: Envelope = serde_json::from_str(body.trim().strip_prefix("=> ").unwrap_or(body.trim()))
-                .map_err(|_| RoadError::Gateway(format!("bad eval reply: {}", body.trim())))?;
+            let env: Envelope =
+                serde_json::from_str(body.trim().strip_prefix("=> ").unwrap_or(body.trim()))
+                    .map_err(|_| RoadError::Gateway(format!("bad eval reply: {}", body.trim())))?;
             if env.ok {
                 return Ok(());
             }
@@ -208,7 +230,11 @@ impl Gateway {
     }
 
     fn eval_apply(&self, edits: &[Edit]) -> RoadResult<String> {
-        let payload = Payload { path: self.roadmap_rel.clone(), edits, create_files: Vec::new() };
+        let payload = Payload {
+            path: self.roadmap_rel.clone(),
+            edits,
+            create_files: Vec::new(),
+        };
         let env = self.run_eval(&payload)?;
         if env.ok {
             Ok(env.via.unwrap_or_else(|| "eval".into()))
@@ -248,7 +274,9 @@ impl Gateway {
         // exit code 0, so parse the envelope rather than trust the exit status.
         let json_text = body.strip_prefix("=> ").unwrap_or(body);
         if body.contains("unable to find Obsidian") {
-            return Err(RoadError::Gateway("unreachable: obsidian not running".into()));
+            return Err(RoadError::Gateway(
+                "unreachable: obsidian not running".into(),
+            ));
         }
         serde_json::from_str::<Envelope>(json_text)
             .map_err(|_| RoadError::Gateway(format!("unreachable: bad eval reply: {body}")))
@@ -262,14 +290,20 @@ impl Gateway {
         let _lockfile = FileLock::lock(&lock)?;
         let text = std::fs::read_to_string(&abs)?;
         let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let mut lines: Vec<String> = text.split('\n').map(|s| s.trim_end_matches('\r').to_string()).collect();
+        let mut lines: Vec<String> = text
+            .split('\n')
+            .map(|s| s.trim_end_matches('\r').to_string())
+            .collect();
 
         for ed in edits {
             match ed {
-                Edit::SetMark { anchor, expected, mark } => {
-                    let b = find_bullet_by_id(&lines, anchor).ok_or_else(|| {
-                        RoadError::Stale(format!("bullet for {anchor}"))
-                    })?;
+                Edit::SetMark {
+                    anchor,
+                    expected,
+                    mark,
+                } => {
+                    let b = find_bullet_by_id(&lines, anchor)
+                        .ok_or_else(|| RoadError::Stale(format!("bullet for {anchor}")))?;
                     let cur = current_mark(&lines[b])
                         .ok_or_else(|| RoadError::Stale("bracket gone".into()))?;
                     if let Some(exp) = expected
@@ -301,8 +335,9 @@ impl Gateway {
                     if text.trim().is_empty() {
                         return Err(RoadError::Gateway("replacement text is empty".into()));
                     }
-                    let idx = find_bullet_by_id(&lines, anchor.as_str())
-                        .ok_or_else(|| RoadError::Stale(format!("replace_text bullet for {anchor}")))?;
+                    let idx = find_bullet_by_id(&lines, anchor.as_str()).ok_or_else(|| {
+                        RoadError::Stale(format!("replace_text bullet for {anchor}"))
+                    })?;
                     lines[idx] = replace_body_text(&lines[idx], text);
                 }
                 Edit::RemoveLines { lines: targets } => {
@@ -333,8 +368,10 @@ impl Gateway {
                     if !is_bullet {
                         return Err(RoadError::Stale("anchor target moved".into()));
                     }
-                    let indent: String =
-                        body.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                    let indent: String = body
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
                     lines.insert(*line + 1, format!("{indent}^{anchor}"));
                 }
             }
@@ -347,7 +384,12 @@ impl Gateway {
 /// Whether Obsidian.app is currently running. We check the process table before
 /// calling eval so the CLI cannot silently launch the app as a side effect.
 fn obsidian_running() -> bool {
-    Command::new("pgrep").arg("-x").arg("Obsidian").output().map(|o| o.status.success()).unwrap_or(false)
+    Command::new("pgrep")
+        .arg("-x")
+        .arg("Obsidian")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// Strict "this line is a checkbox bullet the AddAnchor transform accepts",
@@ -364,16 +406,19 @@ fn validate_edits(edits: &[Edit]) -> RoadResult<()> {
             Edit::AddAnchor { anchor, .. } => anchor,
             Edit::AttachId { id, .. } => id,
             // InsertLine carries a whole new line; its id (if any) is validated
-            // separately by the caller; here just sanity-cap its length.
+            // separately by the caller. An empty line is a legitimate blank
+            // separator (e.g. before a new `## heading`); only cap length.
             Edit::InsertLine { text, .. } => {
-                if text.is_empty() || text.len() > 4096 {
-                    return Err(RoadError::Gateway("insert line empty/too long".into()));
+                if text.len() > 4096 {
+                    return Err(RoadError::Gateway("insert line too long".into()));
                 }
                 continue;
             }
             Edit::ReplaceText { anchor, text } => {
                 if !crate::parser::is_valid_id(anchor) {
-                    return Err(RoadError::Gateway(format!("invalid replace anchor {anchor:?}")));
+                    return Err(RoadError::Gateway(format!(
+                        "invalid replace anchor {anchor:?}"
+                    )));
                 }
                 if text.trim().is_empty() || text.len() > 4096 {
                     return Err(RoadError::Gateway("replacement text empty/too long".into()));
@@ -429,7 +474,9 @@ fn eval_output(cmd: &mut Command, timeout: Duration) -> RoadResult<std::process:
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = waiter.join();
-            Err(RoadError::Gateway("unreachable: eval waiter disconnected".into()))
+            Err(RoadError::Gateway(
+                "unreachable: eval waiter disconnected".into(),
+            ))
         }
     }
 }
@@ -457,11 +504,17 @@ fn replace_body_text(line: &str, new_text: &str) -> String {
         LazyLock::new(|| regex::Regex::new(r"^(\s*- \[)(.)(\] .*)$").unwrap());
     static ID_TAIL: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\s*(\[\[r\d+(?:\|[^]]*)?\]])\s*$").unwrap());
-    let Some(c) = BULLET.captures(line) else { return line.to_string() };
+    let Some(c) = BULLET.captures(line) else {
+        return line.to_string();
+    };
     let body = &c[3]; // starts with "] "
     let id_tail = ID_TAIL
         .captures(body)
-        .map(|cc| cc.get(1).map(|g| g.as_str().to_string()).unwrap_or_default())
+        .map(|cc| {
+            cc.get(1)
+                .map(|g| g.as_str().to_string())
+                .unwrap_or_default()
+        })
         .filter(|s| !s.is_empty());
     let mut out = format!("{}{}] {}", &c[1], &c[2], new_text.trim());
     if let Some(t) = id_tail {
@@ -480,7 +533,10 @@ fn inline_id_present(line: &str, id: &str) -> bool {
 /// Index of the bullet line that owns `id`: inline `[[id]]` on the bullet
 /// itself, else the legacy standalone `^id` line (bullet above / ancestor).
 fn find_bullet_by_id(lines: &[String], id: &str) -> Option<usize> {
-    if let Some(i) = lines.iter().position(|l| bullet_caps(l) && inline_id_present(l, id)) {
+    if let Some(i) = lines
+        .iter()
+        .position(|l| bullet_caps(l) && inline_id_present(l, id))
+    {
         return Some(i);
     }
     let id_idx = lines.iter().position(|l| is_anchor(l, id))?;
@@ -495,7 +551,9 @@ fn replace_mark_char(line: &str, mark: char) -> String {
     // Closure-based replacement: `mark` is interpolated by format!, never by
     // the regex crate's `$`-substitution (which would mangle a literal `$`).
     BULLET
-        .replace(line, |c: &regex::Captures| format!("{}{}{}", &c[1], mark, &c[3]))
+        .replace(line, |c: &regex::Captures| {
+            format!("{}{}{}", &c[1], mark, &c[3])
+        })
         .to_string()
 }
 
@@ -503,7 +561,10 @@ fn current_mark(line: &str) -> Option<char> {
     use std::sync::LazyLock;
     static BULLET: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"^(\s*- \[)(.)(\] .*)$").unwrap());
-    BULLET.captures(line).and_then(|c| c.get(2)).and_then(|m| m.as_str().chars().next())
+    BULLET
+        .captures(line)
+        .and_then(|c| c.get(2))
+        .and_then(|m| m.as_str().chars().next())
 }
 
 fn bullet_for(lines: &[String], id_idx: usize) -> Option<usize> {
@@ -580,7 +641,10 @@ mod tests {
 
     #[test]
     fn replace_mark_char_changes_only_the_bracket() {
-        assert_eq!(replace_mark_char("- [x] body [keep]", '!'), "- [!] body [keep]");
+        assert_eq!(
+            replace_mark_char("- [x] body [keep]", '!'),
+            "- [!] body [keep]"
+        );
         assert_eq!(replace_mark_char("\t- [/] tab", 'x'), "\t- [x] tab");
         // '$' is special in regex replacement strings; it must survive verbatim.
         assert_eq!(replace_mark_char("- [x] m", '$'), "- [$] m");
@@ -609,17 +673,31 @@ mod tests {
         let (_tmp, roadmap) = tmp_vault("- [/] item\n\t^r1\n");
         let gw = Gateway::new("obsidian", "v", &roadmap).unwrap();
         let via = gw
-            .direct_apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: 'x' }])
+            .direct_apply(&[Edit::SetMark {
+                anchor: "r1".into(),
+                expected: Some('/'),
+                mark: 'x',
+            }])
             .unwrap();
         assert_eq!(via, "direct");
-        assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), "- [x] item\n\t^r1\n");
+        assert_eq!(
+            std::fs::read_to_string(&roadmap).unwrap(),
+            "- [x] item\n\t^r1\n"
+        );
 
         // Mismatched expected mark -> Stale, file byte-for-byte untouched.
         let err = gw
-            .direct_apply(&[Edit::SetMark { anchor: "r1".into(), expected: Some('/'), mark: '!' }])
+            .direct_apply(&[Edit::SetMark {
+                anchor: "r1".into(),
+                expected: Some('/'),
+                mark: '!',
+            }])
             .unwrap_err();
         assert!(matches!(err, RoadError::Stale(_)), "got {err:?}");
-        assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), "- [x] item\n\t^r1\n");
+        assert_eq!(
+            std::fs::read_to_string(&roadmap).unwrap(),
+            "- [x] item\n\t^r1\n"
+        );
     }
 
     #[test]
@@ -629,8 +707,14 @@ mod tests {
         // Descending line order: an insert shifts later indices, so apply the
         // higher line first to keep both targets valid.
         gw.direct_apply(&[
-            Edit::AddAnchor { line: 1, anchor: "r2".into() },
-            Edit::AddAnchor { line: 0, anchor: "r1".into() },
+            Edit::AddAnchor {
+                line: 1,
+                anchor: "r2".into(),
+            },
+            Edit::AddAnchor {
+                line: 0,
+                anchor: "r1".into(),
+            },
         ])
         .unwrap();
         assert_eq!(
@@ -641,7 +725,12 @@ mod tests {
         // Target moved (no checkbox) -> Stale.
         let (_tmp2, roadmap2) = tmp_vault("plain prose\n");
         let gw2 = Gateway::new("obsidian", "v", &roadmap2).unwrap();
-        let err = gw2.direct_apply(&[Edit::AddAnchor { line: 0, anchor: "r9".into() }]).unwrap_err();
+        let err = gw2
+            .direct_apply(&[Edit::AddAnchor {
+                line: 0,
+                anchor: "r9".into(),
+            }])
+            .unwrap_err();
         assert!(matches!(err, RoadError::Stale(_)));
     }
 
@@ -705,7 +794,10 @@ mod tests {
         let slow = stub_script(tmp.path(), "slow.sh", "#!/bin/sh\nsleep 2\n");
         let mut cmd = Command::new(&slow);
         let err = eval_output(&mut cmd, Duration::from_millis(200)).unwrap_err();
-        assert!(matches!(err, RoadError::Gateway(ref m) if m.contains("timed out")), "got {err:?}");
+        assert!(
+            matches!(err, RoadError::Gateway(ref m) if m.contains("timed out")),
+            "got {err:?}"
+        );
     }
 }
 

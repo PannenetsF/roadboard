@@ -16,7 +16,9 @@ where
     F: Fn() + Send + 'static,
 {
     let watch_path = if path.is_file() {
-        path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| path.to_path_buf())
+        path.parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| path.to_path_buf())
     } else {
         path.to_path_buf()
     };
@@ -24,7 +26,9 @@ where
 
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher = notify::recommended_watcher(tx).map_err(io_err)?;
-    watcher.watch(&watch_path, RecursiveMode::NonRecursive).map_err(io_err)?;
+    watcher
+        .watch(&watch_path, RecursiveMode::NonRecursive)
+        .map_err(io_err)?;
 
     std::thread::spawn(move || {
         // Keep the watcher alive in this thread.
@@ -33,9 +37,17 @@ where
         let mut pending = false;
         loop {
             match rx.recv_timeout(debounce) {
-                Ok(Ok(ev)) if matches!(ev.kind, EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)) => {
+                Ok(Ok(ev))
+                    if matches!(
+                        ev.kind,
+                        EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                    ) =>
+                {
                     let relevant = ev.paths.iter().any(|p| {
-                        file_name.as_deref().map(|n| p.file_name().and_then(|f| f.to_str()) == Some(n)).unwrap_or(true)
+                        file_name
+                            .as_deref()
+                            .map(|n| p.file_name().and_then(|f| f.to_str()) == Some(n))
+                            .unwrap_or(true)
                     });
                     if relevant {
                         pending = true;

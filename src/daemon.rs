@@ -270,6 +270,10 @@ fn frame_id(req: &Request) -> u64 {
         Request::RemoteStatus => 23,
         Request::RemoteProvision { .. } => 24,
         Request::RemoteReap { .. } => 25,
+        Request::ListProjects => 26,
+        Request::BindProject { .. } => 27,
+        Request::HandoffToCoordinator { .. } => 28,
+        Request::AddChain { .. } => 29,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
         Request::Done(_) => 7,
@@ -607,12 +611,14 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 "machine": machine,
                 "machine_reachable": machine_reachable,
                 "bound_workspace": resolved.workspace,
+                "project": resolved.project,
                 "sources": {
                     "cwd": resolved.sources.cwd.map(srclabel),
                     "harness": resolved.sources.harness.map(srclabel),
                     "timeout_minutes": resolved.sources.timeout_minutes.map(srclabel),
                     "workspace": resolved.sources.workspace.map(srclabel),
                     "machine": resolved.sources.machine.map(srclabel),
+                    "project": resolved.sources.project.map(srclabel),
                 },
                 "workspace": matched_ws,
                 "focused_workspace": focused,
@@ -740,6 +746,90 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 workspace.trim(),
             )?;
             Ok(serde_json::json!({"id": id, "workspace": workspace.trim()}))
+        }
+
+        Request::ListProjects => {
+            let items = crate::projects::list()?;
+            Ok(serde_json::json!({
+                "projects": items.iter().map(|p| serde_json::json!({
+                    "slug": p.slug, "summary": p.summary,
+                })).collect::<Vec<_>>(),
+                "root": crate::projects::root().to_string_lossy(),
+            }))
+        }
+
+        Request::BindProject { id, project } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            let project = project.trim();
+            if project.is_empty() {
+                return Err(crate::RoadError::Other(
+                    "clearing project: is done by hand in the detail note".into(),
+                ));
+            }
+            if !crate::projects::valid_slug(project) {
+                return Err(crate::RoadError::Other(format!(
+                    "invalid project slug {project:?}"
+                )));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let title = loaded
+                .tree
+                .find(id.as_str())
+                .map(|r| r.node.text.clone())
+                .unwrap_or_else(|| id.clone());
+            crate::details::set_binding(
+                &app.gateway,
+                &app.cfg.path,
+                id.as_str(),
+                &title,
+                "project",
+                project,
+            )?;
+            Ok(serde_json::json!({"id": id, "project": project}))
+        }
+
+        Request::HandoffToCoordinator { id, project, note } => {
+            if !crate::parser::is_valid_id(id.as_str()) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            if loaded.tree.find(id.as_str()).is_none() {
+                return Err(crate::RoadError::NotFound(format!("node {id}")));
+            }
+            app.store.lock().unwrap().reconcile_tree(&loaded.tree)?;
+            // Explicit slug wins; otherwise take the node's resolved binding
+            // (own note → ancestor → chain).
+            let project = match project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => p.to_string(),
+                None => {
+                    let roadmap = app.cfg.path.clone();
+                    let resolved = crate::binding::resolve(&loaded.tree, &app.cfg, id, &|node| {
+                        crate::paths::detail_path(&roadmap, node)
+                    });
+                    resolved.project.ok_or_else(|| {
+                        crate::RoadError::Other(
+                            "no project bound to this node (frontmatter project: <slug> on its \
+                             detail note or an ancestor's); pick one in the gate to bind it"
+                                .into(),
+                        )
+                    })?
+                }
+            };
+            let note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let disp = crate::dispatch::Dispatcher {
+                cfg: &app.cfg,
+                paths: &app.paths,
+                herdr: &app.herdr,
+                gateway: &app.gateway,
+                store: &app.store,
+                catalog: None,
+                ssh: None,
+            };
+            disp.handoff_to_coordinator(&loaded.tree, id, &project, note)?;
+            crate::events::run_update();
+            Ok(serde_json::json!({"id": id, "project": project, "handed_off": true}))
         }
 
         Request::RemoteStatus => {
@@ -874,6 +964,35 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::json!({"minted": minted, "count": n}))
         }
 
+        Request::AddChain { title, first_task } => {
+            let title = title.trim();
+            if title.is_empty() {
+                return Err(crate::RoadError::Other("chain title is empty".into()));
+            }
+            if title.contains('\n') || title.starts_with('#') {
+                return Err(crate::RoadError::Other(format!(
+                    "invalid chain title {title:?}"
+                )));
+            }
+            let first = first_task
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let store = app.store.lock().unwrap();
+            let (chain_title, new_id) = crate::reconcile::create_chain(
+                &app.gateway,
+                &store,
+                &loaded,
+                &app.cfg.path,
+                title,
+                first.as_deref(),
+            )?;
+            drop(store);
+            Ok(serde_json::json!({"title": chain_title, "id": new_id}))
+        }
+
         Request::RenameTask { id, text } => {
             if !crate::parser::is_valid_id(id) {
                 return Err(crate::RoadError::Other(format!("invalid id {id}")));
@@ -909,7 +1028,11 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::json!({"id": id, "description_set": true}))
         }
 
-        Request::PreviewPrompt { id, note } => {
+        Request::PreviewPrompt {
+            id,
+            note,
+            coordinator,
+        } => {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
             }
@@ -920,6 +1043,32 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             // Nodes must exist in the registry before reads; reconcile cheaply.
             app.store.lock().unwrap().reconcile_tree(&loaded.tree)?;
             let note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let description =
+                crate::details::read_description(&crate::paths::detail_path(&app.cfg.path, id));
+            let comments: Vec<(String, String)> = {
+                let store = app.store.lock().unwrap();
+                store
+                    .list_comments(id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.author, c.body))
+                    .collect()
+            };
+            let inputs = crate::prompt::PromptInputs {
+                tree: &loaded.tree,
+                id,
+                description: description.as_deref(),
+                operator_note: note,
+                stage: None,
+                comments: &comments,
+            };
+            if *coordinator {
+                let prompt = crate::prompt::build_coordinator(&inputs)
+                    .ok_or_else(|| crate::RoadError::Dispatch("prompt build failed".into()))?;
+                return Ok(
+                    serde_json::json!({"id": id, "prompt": prompt, "system": serde_json::Value::Null}),
+                );
+            }
             let disp = crate::dispatch::Dispatcher {
                 cfg: &app.cfg,
                 paths: &app.paths,

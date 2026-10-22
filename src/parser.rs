@@ -27,9 +27,8 @@ static GROUP_RE: LazyLock<Regex> =
 
 /// Trailing inline id wikilink: `  [[r12]]` or `  [[r12|alias]]`.
 /// Captures just the digits-bearing token `r12`; the visible text excludes it.
-static INLINE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\s*\[\[r(?P<num>\d+)(?:\|[^\]]*)?\]\]\s*$").unwrap()
-});
+static INLINE_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*\[\[r(?P<num>\d+)(?:\|[^\]]*)?\]\]\s*$").unwrap());
 
 /// Split a task/group body into (display text, optional inline id). The id is
 /// the stable node identity carried by a trailing `[[rN]]` wikilink; it is
@@ -59,7 +58,11 @@ pub(crate) fn split_inline_id(body: &str) -> (String, Option<String>) {
 ///   the Python `len(group(1))`. Original indent prefix is preserved verbatim.
 pub fn parse(text: &str) -> Tree {
     let lines: Vec<&str> = text.lines().collect();
-    let mut tree = Tree { title: None, chains: Vec::new(), line_count: lines.len() };
+    let mut tree = Tree {
+        title: None,
+        chains: Vec::new(),
+        line_count: lines.len(),
+    };
 
     // Frontmatter title extraction (Python `fm_title`).
     let mut fm_title: Option<String> = None;
@@ -104,7 +107,11 @@ pub fn parse(text: &str) -> Tree {
             continue;
         }
         if let Some(rest) = raw.strip_prefix("## ") {
-            tree.chains.push(Chain { title: rest.trim().to_string(), line: idx, children: Vec::new() });
+            tree.chains.push(Chain {
+                title: rest.trim().to_string(),
+                line: idx,
+                children: Vec::new(),
+            });
             current = Some(tree.chains.len() - 1);
             stack.clear();
             continue;
@@ -135,7 +142,14 @@ pub fn parse(text: &str) -> Tree {
             let mark = Mark::from_char(c.name("mark").unwrap().as_str().chars().next().unwrap());
             let body_raw = c.name("body").unwrap().as_str().trim();
             let (body, inline_id) = split_inline_id(body_raw);
-            push_node(&mut tree.chains[ci].children, &mut stack, idx, indent, body, Some(mark));
+            push_node(
+                &mut tree.chains[ci].children,
+                &mut stack,
+                idx,
+                indent,
+                body,
+                Some(mark),
+            );
             if let Some(id) = inline_id
                 && let Some((_, path)) = stack.last()
             {
@@ -154,7 +168,14 @@ pub fn parse(text: &str) -> Tree {
             if body.starts_with('[') {
                 continue;
             }
-            push_node(&mut tree.chains[ci].children, &mut stack, idx, indent, body, None);
+            push_node(
+                &mut tree.chains[ci].children,
+                &mut stack,
+                idx,
+                indent,
+                body,
+                None,
+            );
             if let Some(id) = inline_id
                 && let Some((_, path)) = stack.last()
             {
@@ -205,7 +226,11 @@ fn push_node(
     }
     let node = Node {
         id: None,
-        kind: if mark.is_some() { NodeKind::Task } else { NodeKind::Group },
+        kind: if mark.is_some() {
+            NodeKind::Task
+        } else {
+            NodeKind::Group
+        },
         line,
         indent: indent.to_string(),
         text,
@@ -265,12 +290,16 @@ mod tests {
         assert_eq!(group.children[0].mark, Some(Mark::Started));
         assert_eq!(group.children[0].children[0].mark, Some(Mark::Done));
         assert_eq!(group.children[1].mark, Some(Mark::Open));
-        assert_eq!(marks(&t).iter().find(|(x, _)| x == "ready").unwrap().1, Mark::Ready);
+        assert_eq!(
+            marks(&t).iter().find(|(x, _)| x == "ready").unwrap().1,
+            Mark::Ready
+        );
     }
 
     #[test]
     fn ignores_fenced_fake_bullets_file_level() {
-        let doc = "## C\n- [ ] real\n```\n- [x] fake in fence\n## not a chain\n```\n- [!] blocked\n";
+        let doc =
+            "## C\n- [ ] real\n```\n- [x] fake in fence\n## not a chain\n```\n- [!] blocked\n";
         let t = parse(doc);
         assert_eq!(t.chains.len(), 1);
         let texts: Vec<_> = marks(&t).into_iter().map(|(x, _)| x).collect();
@@ -292,7 +321,10 @@ mod tests {
     fn unknown_mark_is_preserved() {
         let doc = "## C\n- [~] weird\n";
         let t = parse(doc);
-        assert_eq!(t.chains[0].children[0].mark, Some(Mark::Unknown("~".into())));
+        assert_eq!(
+            t.chains[0].children[0].mark,
+            Some(Mark::Unknown("~".into()))
+        );
     }
 
     #[test]

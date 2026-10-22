@@ -179,7 +179,8 @@ impl Tree {
 
     /// Find a node by block id.
     pub fn find(&self, id: &str) -> Option<NodeRef<'_>> {
-        self.walk().find(|r| r.node.id.as_ref().map(|i| i.as_str()) == Some(id))
+        self.walk()
+            .find(|r| r.node.id.as_ref().map(|i| i.as_str()) == Some(id))
     }
 
     /// How many nodes carry this id. Normally exactly 1; a hand copy/paste can
@@ -201,7 +202,11 @@ impl Tree {
                 .iter()
                 .flat_map(|c| subtree(c))
                 .filter(|n| n.kind == NodeKind::Task && !n.mark.as_ref().is_some_and(Mark::is_done))
-                .map(|n| NodeRef { chain: r.chain, ancestors: vec![], node: n })
+                .map(|n| NodeRef {
+                    chain: r.chain,
+                    ancestors: vec![],
+                    node: n,
+                })
                 .collect(),
             None => Vec::new(),
         }
@@ -222,7 +227,11 @@ fn push_ref<'a>(
     node: &'a Node,
     ancestors: Vec<&'a Node>,
 ) {
-    out.push(NodeRef { chain, node, ancestors: ancestors.clone() });
+    out.push(NodeRef {
+        chain,
+        node,
+        ancestors: ancestors.clone(),
+    });
     for child in &node.children {
         let mut a = ancestors.clone();
         a.push(node);
@@ -242,8 +251,9 @@ pub struct NodeRef<'a> {
 impl Node {
     /// Whether this task is blocked by unfinished task descendants.
     pub fn has_open_task_children(&self) -> bool {
-        self.children.iter().flat_map(subtree).any(|n| {
-            n.kind == NodeKind::Task && !n.mark.as_ref().is_some_and(Mark::is_done)
-        })
+        self.children
+            .iter()
+            .flat_map(subtree)
+            .any(|n| n.kind == NodeKind::Task && !n.mark.as_ref().is_some_and(Mark::is_done))
     }
 }

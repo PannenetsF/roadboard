@@ -127,8 +127,16 @@ fn setup() -> Scratch {
         let _ = roadboard::daemon::run();
     });
 
-    let socket = tmp.path().join("data").join("roadboard").join("roadboard.sock");
-    Scratch { _tmp: tmp, socket, vault }
+    let socket = tmp
+        .path()
+        .join("data")
+        .join("roadboard")
+        .join("roadboard.sock");
+    Scratch {
+        _tmp: tmp,
+        socket,
+        vault,
+    }
 }
 
 /// Connect with retries (the daemon needs a moment to bind).
@@ -235,7 +243,10 @@ fn setmark_by_id_flips_bracket() {
     assert_eq!(v["mark"], "x");
 
     let after = std::fs::read_to_string(&roadmap).unwrap();
-    assert!(after.contains("- [x] task one"), "file did not change:\n{after}");
+    assert!(
+        after.contains("- [x] task one"),
+        "file did not change:\n{after}"
+    );
     assert!(!after.contains("- [ ] task one"));
 }
 
@@ -268,7 +279,10 @@ fn setmark_line_target_mints_anchor() {
     // "task two" is on line 6 (0-based) with no id.
     let v = client
         .call(&Request::SetMark {
-            target: NodeTarget::Line { chain: "Chain A".into(), line: 6 },
+            target: NodeTarget::Line {
+                chain: "Chain A".into(),
+                line: 6,
+            },
             mark: ">".into(),
             expected: None,
             run_id: None,
@@ -278,14 +292,19 @@ fn setmark_line_target_mints_anchor() {
     assert!(minted.starts_with('r'), "got: {minted}");
 
     let after = std::fs::read_to_string(&roadmap).unwrap();
-    assert!(after.contains(&format!("[[{minted}]]")), "no inline id minted");
+    assert!(
+        after.contains(&format!("[[{minted}]]")),
+        "no inline id minted"
+    );
     assert!(
         after.contains(&format!("- [>] task two  [[{minted}]]")),
         "mark/id not applied:\n{after}"
     );
     // Minting an id also creates the paired detail note immediately.
     assert!(
-        s.vault.join(format!("work/roadmap-details/{minted}.md")).exists(),
+        s.vault
+            .join(format!("work/roadmap-details/{minted}.md"))
+            .exists(),
         "detail note should be created when the id is minted"
     );
 }
@@ -300,7 +319,9 @@ fn opendetail_creates_file_once() {
     assert!(!detail.exists());
 
     let v = client
-        .call(&Request::OpenDetail { target: NodeTarget::Id("r1".into()) })
+        .call(&Request::OpenDetail {
+            target: NodeTarget::Id("r1".into()),
+        })
         .unwrap();
     let rel = v["path"].as_str().unwrap();
     assert!(rel.contains("roadmap-details/r1.md"), "got: {rel}");
@@ -310,7 +331,9 @@ fn opendetail_creates_file_once() {
 
     // Idempotent: second call does not recreate or error.
     let v2 = client
-        .call(&Request::OpenDetail { target: NodeTarget::Id("r1".into()) })
+        .call(&Request::OpenDetail {
+            target: NodeTarget::Id("r1".into()),
+        })
         .unwrap();
     assert_eq!(v2["path"], v["path"]);
     let content2 = std::fs::read_to_string(&detail).unwrap();
@@ -350,7 +373,9 @@ fn comment_then_list_returns_it() {
         .unwrap();
     assert!(v["comment_id"].is_number());
 
-    let comments = client.call(&Request::ListComments { id: "r1".into() }).unwrap();
+    let comments = client
+        .call(&Request::ListComments { id: "r1".into() })
+        .unwrap();
     let arr = comments.as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["body"], "agent was here");
@@ -404,10 +429,15 @@ fn path_traversal_id_is_rejected() {
     // A crafted id with .. must never create a file outside the vault.
     for bad in ["../../../esc", "..", "r1/../../x", "/abs/x", "abc"] {
         let err = client
-            .call(&Request::OpenDetail { target: NodeTarget::Id(bad.into()) })
+            .call(&Request::OpenDetail {
+                target: NodeTarget::Id(bad.into()),
+            })
             .unwrap_err_or_panic(bad);
         let msg = err.to_string();
-        assert!(msg.contains("invalid") || msg.contains("escapes"), "id {bad}: {msg}");
+        assert!(
+            msg.contains("invalid") || msg.contains("escapes"),
+            "id {bad}: {msg}"
+        );
     }
     // And nothing escaped above the vault root.
     assert!(!s.vault.parent().unwrap().join("esc.md").exists());
@@ -489,7 +519,11 @@ fn comment_done_bind_to_open_run_node_only() {
 
     // Comment for a non-existent/closed run is refused (cannot spoof author).
     let err = client
-        .call(&Request::Comment(CommentReq { run_id: Some(12345), node_id: None, body: "x".into() }))
+        .call(&Request::Comment(CommentReq {
+            run_id: Some(12345),
+            node_id: None,
+            body: "x".into(),
+        }))
         .unwrap_err();
     assert!(err.to_string().contains("no open run"), "{err}");
 }
@@ -527,14 +561,20 @@ fn rename_task_preserves_id_and_reparses() {
     let roadmap = s.vault.join("work/roadmap.md");
 
     let v = client
-        .call(&Request::RenameTask { id: "r1".into(), text: "renamed task one".into() })
+        .call(&Request::RenameTask {
+            id: "r1".into(),
+            text: "renamed task one".into(),
+        })
         .unwrap();
     assert_eq!(v["id"], "r1");
     assert_eq!(v["renamed"], "renamed task one");
 
     // File: body renamed; bracket mark and the legacy ^r1 anchor untouched.
     let after = std::fs::read_to_string(&roadmap).unwrap();
-    assert!(after.contains("- [ ] renamed task one\n\t^r1\n"), "file:\n{after}");
+    assert!(
+        after.contains("- [ ] renamed task one\n\t^r1\n"),
+        "file:\n{after}"
+    );
     assert!(!after.contains("- [ ] task one\n"));
 
     // Re-parse via GetTree: same stable id, new text.
@@ -553,7 +593,10 @@ fn delete_task_soft_sets_cancelled_mark() {
     let roadmap = s.vault.join("work/roadmap.md");
 
     let v = client
-        .call(&Request::DeleteTask { id: "r1".into(), hard: false })
+        .call(&Request::DeleteTask {
+            id: "r1".into(),
+            hard: false,
+        })
         .unwrap();
     assert_eq!(v["hard"], false);
     assert_eq!(v["mark"], "-");
@@ -579,14 +622,21 @@ fn delete_task_hard_removes_leaf_and_parent_subtree() {
 
     // Build a parent-with-children subtree under r3 ("task two").
     let child = client
-        .call(&Request::AddTask { target_id: "r3".into(), text: "child task".into(), as_child: true })
+        .call(&Request::AddTask {
+            target_id: "r3".into(),
+            text: "child task".into(),
+            as_child: true,
+        })
         .unwrap();
     let child_id = child["id"].as_str().unwrap().to_string();
     assert_eq!(child_id, "r5");
 
     // Hard-delete the LEAF: exactly 1 line.
     let v = client
-        .call(&Request::DeleteTask { id: child_id.clone(), hard: true })
+        .call(&Request::DeleteTask {
+            id: child_id.clone(),
+            hard: true,
+        })
         .unwrap();
     assert_eq!(v["removed_lines"], 1);
 
@@ -594,7 +644,11 @@ fn delete_task_hard_removes_leaf_and_parent_subtree() {
     // The hard-deleted r5 id is reused (it was removed from the file and is
     // not registered in the store), so the second child is also r5.
     let child2 = client
-        .call(&Request::AddTask { target_id: "r3".into(), text: "child task two".into(), as_child: true })
+        .call(&Request::AddTask {
+            target_id: "r3".into(),
+            text: "child task two".into(),
+            as_child: true,
+        })
         .unwrap();
     assert_eq!(child2["id"], "r5");
 
@@ -605,7 +659,10 @@ fn delete_task_hard_removes_leaf_and_parent_subtree() {
     );
 
     let v = client
-        .call(&Request::DeleteTask { id: "r3".into(), hard: true })
+        .call(&Request::DeleteTask {
+            id: "r3".into(),
+            hard: true,
+        })
         .unwrap();
     assert_eq!(v["removed_lines"], 2);
 
@@ -649,8 +706,66 @@ fn delete_task_hard_refused_when_open_run_exists() {
     let roadmap = s.vault.join("work/roadmap.md");
     let before = std::fs::read_to_string(&roadmap).unwrap();
     let err = client
-        .call(&Request::DeleteTask { id: "r1".into(), hard: true })
+        .call(&Request::DeleteTask {
+            id: "r1".into(),
+            hard: true,
+        })
         .unwrap_err();
     assert!(err.to_string().contains("open run"), "{err}");
     assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+}
+
+#[test]
+fn add_chain_appends_topic_with_first_task() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    let roadmap = s.vault.join("work/roadmap.md");
+
+    // Fixture tops out at r2; the new first task mints r3.
+    let v = client
+        .call(&Request::AddChain {
+            title: "Chain C".into(),
+            first_task: Some("first thing".into()),
+        })
+        .unwrap();
+    assert_eq!(v["title"], "Chain C");
+    assert_eq!(v["id"], "r3");
+
+    // One blank line separates the heading from previous content.
+    let after = std::fs::read_to_string(&roadmap).unwrap();
+    assert!(
+        after.contains("\n## Chain C\n- [ ] first thing  [[r3]]"),
+        "file:\n{after}"
+    );
+
+    // The new chain parses as the LAST chain, and the task resolves.
+    let tree = client.call(&Request::GetTree).unwrap();
+    let chains = &tree["tree"]["chains"];
+    assert_eq!(
+        chains.as_array().unwrap().last().unwrap()["title"],
+        "Chain C"
+    );
+    assert!(find_node(chains, "r3").is_some());
+
+    // A heading-only chain is allowed over the API (CLI use; TUI hides it).
+    let v = client
+        .call(&Request::AddChain {
+            title: "Chain D".into(),
+            first_task: None,
+        })
+        .unwrap();
+    assert!(v["id"].is_null());
+    let after = std::fs::read_to_string(&roadmap).unwrap();
+    assert!(after.ends_with("## Chain D"), "file:\n{after}");
+
+    // Markdown-injection titles are rejected before any write.
+    let err = client
+        .call(&Request::AddChain {
+            title: "## nope".into(),
+            first_task: None,
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid chain title"), "{err}");
 }

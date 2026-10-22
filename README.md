@@ -212,15 +212,44 @@ uses. Consequences worth knowing:
 
 - In herdr, press the bound key to open the popup tree: `j/k` move, `h/l` fold,
   `r` refresh, `Space > / ! ? x -` set state, `e` open/create the detail note,
-  `Enter` dispatches a task (folds a group/chain).
+  `Enter` dispatches a task (folds a group/chain), `C` hands the task off to a
+  herdr-projects coordinator (folds a group/chain), `T` appends a new
+  `## topic` chain with its first task.
 - CLI: `roadboard show`, `roadboard set r12 started`, `roadboard detail r12`,
   `roadboard run r12`, `roadboard runs r12`, `roadboard comments r12`,
+  `roadboard add-chain "Torch 2.20" --task "summarize the release"`,
   `roadboard skill`, `roadboard doctor`.
 - Install the skill for agents (`roadboard setup`); on dispatch the environment
   carries `ROADBOARD_NODE_ID / ROADBOARD_RUN_ID` (plus `ROADBOARD_TOKEN /
   ROADBOARD_SPOOL` on a remote machine — no socket there; the shim spools
   reports). The agent reports with `roadboard comment "…"` and
   `roadboard done --outcome ok|fail --summary "…"`.
+
+## Coordinator handoff (herdr-projects)
+
+Instead of spawning a fresh `road-rN` agent, a node can be sent as a chat
+message to an already-running **herdr-projects coordinator** — the coordinator
+then does the work through its normal threads/worktrees/PR flow.
+
+- TUI: `C` on a task → pick a project (`j/k`) → review the assembled message →
+  `y` sends it to the project's registered `hpc-<slug>` coordinator.
+- The target project binds like cwd: detail-note frontmatter
+  `project: <slug>` on the node or any ancestor, so a whole subtree can default
+  to one project. Picking a row in the `C` gate writes that binding.
+- The message carries the same chain path, `## Description`, unfinished
+  sub-tasks and prior comments as a dispatch, with a chat closeout (no agent
+  protocol — a coordinator must not call `roadboard done`; there is no run).
+- After successful delivery the node flips to `[/]` started and a sidecar
+  comment records the handoff. The later `?`/`x` transition stays the human's.
+- Delivery is fail-closed: a missing coordinator, dead plugin or bad slug
+  errors out before any roadmap mark changes.
+- CLI: `roadboard projects`, `roadboard bind-project r12 lagrange-system`,
+  `roadboard handoff r12 [--project slug] [--note '…']`,
+  `roadboard preview r12 --coordinator`.
+- The herdr-projects binary is found at `$HERDR_PROJECTS_BIN`,
+  `~/.local/bin/herdr-projects`, or PATH; the projects root is
+  `$HERDR_PROJECTS_ROOT` or `~/.herdr-projects`.
+
 
 ## Development
 

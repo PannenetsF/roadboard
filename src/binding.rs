@@ -35,6 +35,9 @@ pub struct ResolvedBinding {
     /// Remote herdr machine label (detail/ancestor/chain). None = the local
     /// server. When set, `cwd` is a REMOTE path and is not tilde-expanded here.
     pub machine: Option<String>,
+    /// herdr-projects slug to hand the node off to (via its registered
+    /// coordinator) instead of spawning a road-rN agent. Inherited like cwd.
+    pub project: Option<String>,
     /// Where each field came from, for the dry-run preview/debugging.
     pub sources: Sources,
 }
@@ -46,6 +49,7 @@ pub struct Sources {
     pub timeout_minutes: Option<BindingSource>,
     pub workspace: Option<BindingSource>,
     pub machine: Option<BindingSource>,
+    pub project: Option<BindingSource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +100,7 @@ pub fn parse_frontmatter(text: &str) -> HashMap<String, String> {
             let key = k.trim();
             if matches!(
                 key,
-                "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine"
+                "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine" | "project"
             ) {
                 out.insert(
                     key.to_string(),
@@ -263,7 +267,14 @@ fn apply_detail(out: &mut ResolvedBinding, detail_abs: PathBuf, id: &str, ancest
         && !mch.trim().is_empty()
     {
         out.machine = Some(mch.trim().to_string());
-        out.sources.machine = Some(src);
+        out.sources.machine = Some(src.clone());
+    }
+    if out.project.is_none()
+        && let Some(p) = fm.get("project")
+        && !p.trim().is_empty()
+    {
+        out.project = Some(p.trim().to_string());
+        out.sources.project = Some(src);
     }
 }
 
@@ -300,6 +311,10 @@ impl ResolvedBinding {
         match &self.machine {
             Some(m) => v.push(format!("machine @{}  ({})", m, src(&self.sources.machine))),
             None => v.push("machine <local>".into()),
+        }
+        match &self.project {
+            Some(p) => v.push(format!("project {}  ({})", p, src(&self.sources.project))),
+            None => v.push("project <none — Enter spawns a road-rN agent>".into()),
         }
         v
     }

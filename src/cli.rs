@@ -69,7 +69,25 @@ pub enum Cmd {
         id: String,
         #[arg(long)]
         note: Option<String>,
+        /// Preview the coordinator-handoff prompt instead of an agent dispatch.
+        #[arg(long)]
+        coordinator: bool,
     },
+    /// Hand a node off to a herdr-projects coordinator (no agent is spawned).
+    Handoff {
+        id: String,
+        /// Target project slug; defaults to the node's resolved `project:` binding.
+        #[arg(long)]
+        project: Option<String>,
+        /// One-shot instructions for this handoff (inlined into the prompt).
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List active herdr-projects projects (for coordinator handoff).
+    Projects,
+    /// Bind a node to a herdr-projects slug (detail frontmatter `project:`).
+    #[command(name = "bind-project")]
+    BindProject { id: String, project: String },
     /// Agent skill: post a comment.
     Comment {
         body: String,
@@ -121,6 +139,15 @@ pub enum Cmd {
         text: String,
         #[arg(long)]
         child: bool,
+    },
+    /// Append a new `## title` topic chain at the end of the roadmap.
+    #[command(name = "add-chain")]
+    AddChain {
+        title: String,
+        /// Also create this first open task under the new topic (the TUI
+        /// always asks for one; task-less chains stay hidden in the tree).
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Rename a task's visible text (id/detail preserved).
     Rename { id: String, text: String },
@@ -286,14 +313,42 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{v}");
             Ok(())
         }),
-        Cmd::Preview { id, note } => with_daemon(&paths, |c| {
-            let v = c.call(&Request::PreviewPrompt { id, note })?;
+        Cmd::Preview {
+            id,
+            note,
+            coordinator,
+        } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::PreviewPrompt {
+                id,
+                note,
+                coordinator,
+            })?;
+            if coordinator {
+                println!("===== COORDINATOR HANDOFF PROMPT =====");
+                println!("{}", v["prompt"].as_str().unwrap_or(""));
+                return Ok(());
+            }
             println!("===== USER PROMPT =====");
             println!("{}", v["prompt"].as_str().unwrap_or(""));
             if let Some(sys) = v["system"].as_str() {
                 println!("\n===== SYSTEM PROMPT =====");
                 println!("{sys}");
             }
+            Ok(())
+        }),
+        Cmd::Handoff { id, project, note } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::HandoffToCoordinator { id, project, note })?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Projects => with_daemon(&paths, |c| {
+            let v = c.call(&Request::ListProjects)?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            Ok(())
+        }),
+        Cmd::BindProject { id, project } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::BindProject { id, project })?;
+            println!("bound: {v}");
             Ok(())
         }),
         Cmd::Comment { body, node, run } => with_daemon(&paths, |c| {
@@ -418,6 +473,14 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
                 target_id: id,
                 text,
                 as_child: child,
+            })?;
+            println!("added: {v}");
+            Ok(())
+        }),
+        Cmd::AddChain { title, task } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::AddChain {
+                title,
+                first_task: task,
             })?;
             println!("added: {v}");
             Ok(())

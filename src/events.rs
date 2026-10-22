@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SUBS: OnceLock<Mutex<HashMap<u64, Sender<String>>>> = OnceLock::new();

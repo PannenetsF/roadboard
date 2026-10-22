@@ -380,6 +380,80 @@ impl<'a> Dispatcher<'a> {
         Ok((built.prompt, built.system))
     }
 
+    /// Hand a node off to a herdr-projects **coordinator** instead of
+    /// spawning a road-rN agent. Builds the same task prompt a dispatch would
+    /// send (minus the run-protocol trailer) and delivers it via
+    /// `herdr-projects coordinator prompt`. The node flips to started and a
+    /// user comment records the handoff; no run row is created — the human
+    /// owns the later state transition when the coordinator reports back.
+    pub fn handoff_to_coordinator(
+        &self,
+        tree: &Tree,
+        id: &str,
+        project: &str,
+        operator_note: Option<&str>,
+    ) -> RoadResult<()> {
+        let r = tree
+            .find(id)
+            .ok_or_else(|| RoadError::NotFound(id.into()))?;
+        if r.node.kind != crate::model::NodeKind::Task {
+            return Err(RoadError::Dispatch(
+                "group nodes cannot be dispatched".into(),
+            ));
+        }
+        if !crate::projects::valid_slug(project) {
+            return Err(RoadError::Dispatch(format!(
+                "invalid project slug {project:?}"
+            )));
+        }
+        // The CLI call happens BEFORE any vault mutation: a missing coordinator
+        // or a dead plugin must leave the node untouched.
+        let description =
+            crate::details::read_description(&crate::paths::detail_path(&self.cfg.path, id));
+        let comments: Vec<(String, String)> = {
+            let store = self.store.lock().unwrap();
+            store
+                .list_comments(id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.author, c.body))
+                .collect()
+        };
+        let prompt = crate::prompt::build_coordinator(&crate::prompt::PromptInputs {
+            tree,
+            id,
+            description: description.as_deref(),
+            operator_note,
+            stage: None,
+            comments: &comments,
+        })
+        .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
+        crate::projects::coordinator_prompt(project, &prompt)?;
+
+        // Delivery succeeded: mark the node started (never resurrect a human
+        // final verdict), and leave an audit comment in the sidecar.
+        if !matches!(
+            r.node.mark,
+            Some(crate::model::Mark::Done) | Some(crate::model::Mark::Cancelled)
+        ) {
+            let cur = r.node.mark.as_ref().map(crate::model::Mark::as_char);
+            self.gateway.apply(&[Edit::SetMark {
+                anchor: id.into(),
+                expected: cur,
+                mark: '/',
+            }])?;
+        }
+        if let Ok(store) = self.store.lock() {
+            let _ = store.add_comment(
+                id,
+                None,
+                "human",
+                &format!("handed off to herdr-projects coordinator `{project}`"),
+            );
+        }
+        Ok(())
+    }
+
     /// Shared prompt assembly: the detail's `## Description` (read from disk),
     /// recent comments, an optional one-shot note, and stage context.
     fn build_prompt(

@@ -6,11 +6,12 @@
 
 use std::collections::HashSet;
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::{Constraint, Direction};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use unicode_width::UnicodeWidthChar;
 
 use crate::client::Client;
 use crate::error::RoadResult;
@@ -166,6 +167,62 @@ pub fn clamp_cursor(len: usize, cursor: usize) -> usize {
     cursor.min(len.saturating_sub(1))
 }
 
+/// Greedily wrap one already-formatted row into visual terminal lines of at
+/// most `width` columns, honoring double-width CJK characters. The tree renders
+/// these segments with Paragraph wrapping disabled, so the returned segment
+/// count is exactly the number of visual lines Paragraph will show — which is
+/// what its scroll offset counts.
+pub fn wrap_visual(s: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut col = 0usize;
+    for ch in s.chars() {
+        if ch == '\n' {
+            out.push(std::mem::take(&mut cur));
+            col = 0;
+            continue;
+        }
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + w > width {
+            out.push(std::mem::take(&mut cur));
+            col = 0;
+        }
+        cur.push(ch);
+        col += w;
+    }
+    out.push(cur);
+    out
+}
+
+/// Follow-cursor scroll (in visual lines). Returns the new top offset so that
+/// the cursor row (whose first visual line is `tops[cursor]` and which occupies
+/// `heights[cursor]` lines inside a viewport of `h`) stays visible, moving by
+/// the minimum amount from `prev`.
+pub fn follow_scroll(
+    tops: &[usize],
+    heights: &[usize],
+    total: usize,
+    cursor: usize,
+    h: usize,
+    prev: usize,
+) -> usize {
+    if tops.is_empty() || h == 0 {
+        return 0;
+    }
+    let cursor = cursor.min(tops.len() - 1);
+    let max_sc = total.saturating_sub(h);
+    let mut sc = prev.min(max_sc);
+    let top = tops[cursor];
+    let bottom = top + heights[cursor].saturating_sub(1);
+    if top < sc {
+        sc = top;
+    } else if bottom > sc + h - 1 {
+        sc = bottom + 1 - h;
+    }
+    sc.min(max_sc)
+}
+
 /// Whether the row immediately following `idx` is nested under it (used to draw
 /// a fold affordance).
 pub fn has_following_child(rows: &[Row], idx: usize) -> bool {
@@ -179,10 +236,20 @@ enum View {
     Comments,
     /// Pre-dispatch confirmation / binding gate.
     Confirm,
+    /// Coordinator-handoff gate: pick a herdr-projects project, then send.
+    Handoff,
     /// Read-only preview of the exact prompt about to be sent.
     Prompt,
     /// Key/concept help.
     Help,
+}
+
+/// Which action the Prompt view confirms: a road-rN agent dispatch, or a
+/// handoff to a herdr-projects coordinator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewMode {
+    Dispatch,
+    Handoff,
 }
 
 struct Ui {
@@ -196,12 +263,17 @@ struct Ui {
     view: View,
     /// Vertical scroll within Detail/Comments views.
     scroll: u16,
+    /// Vertical scroll (in wrapped visual lines) within the Tree view;
+    /// follow-cursor adjusted in [`draw_tree`].
+    tree_scroll: u16,
     detail: DetailView,
     comments: Vec<CommentView>,
     /// When Some, the user is typing a comment; keystrokes append here.
     composing: Option<String>,
     /// When Some, the user is typing a new task title; the bool = as_child.
     adding: Option<(String, bool)>,
+    /// When Some, the user is creating a new `## topic` chain.
+    adding_chain: Option<ChainDraft>,
     /// When Some, the user is renaming a node: (id, current text buffer).
     renaming: Option<(String, String)>,
     /// When Some, hard-delete confirmation pending for this node id.
@@ -212,8 +284,29 @@ struct Ui {
     gate_input: Option<GateInput>,
     /// Pre-dispatch confirmation state.
     confirm: ConfirmView,
+    /// Coordinator-handoff gate state.
+    handoff: HandoffView,
+    /// What the Prompt view is currently confirming.
+    preview_mode: PreviewMode,
     /// Exact-prompt preview reached from the gate.
     preview: PreviewView,
+}
+
+/// Two-phase input for creating a new `## topic` chain: title first, then the
+/// chain's first task (a task-less chain stays hidden in the flattened tree).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChainDraft {
+    phase: ChainPhase,
+    /// Confirmed topic title (set when leaving [`ChainPhase::Title`]).
+    title: String,
+    /// Current input-line buffer.
+    buf: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainPhase {
+    Title,
+    FirstTask,
 }
 
 /// One-line text entry reached from the dispatch confirmation gate.
@@ -223,6 +316,9 @@ enum GateInput {
     /// Writing this run's one-shot operator note. Opened from either the gate
     /// or the prompt preview; Enter returns to that screen.
     Note(String),
+    /// One-shot note for a coordinator handoff; Enter returns to the handoff
+    /// gate.
+    HandoffNote(String),
 }
 
 #[derive(Default, Clone)]
@@ -278,6 +374,31 @@ struct MachineItem {
     enabled: bool,
 }
 
+/// Coordinator-handoff gate: pick a herdr-projects project, optionally add a
+/// one-shot note, review the prompt, send via `coordinator prompt`.
+#[derive(Default, Clone)]
+struct HandoffView {
+    id: String,
+    /// Active projects (from `herdr-projects list`).
+    projects: Vec<ProjectItem>,
+    /// Selected row in `projects`.
+    cursor: usize,
+    /// Slug preselected from the node's resolved `project:` binding.
+    bound_project: String,
+    /// One-shot operator note for this handoff only.
+    note: String,
+    /// Non-empty when the plugin binary/list call failed (gate still opens so
+    /// the error is visible; sending is then blocked).
+    load_error: String,
+}
+
+#[derive(Default, Clone, serde::Deserialize)]
+struct ProjectItem {
+    slug: String,
+    #[serde(default)]
+    summary: String,
+}
+
 #[derive(Default, Clone)]
 struct DetailView {
     id: String,
@@ -314,15 +435,19 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         path: String::new(),
         view: View::Tree,
         scroll: 0,
+        tree_scroll: 0,
         detail: DetailView::default(),
         comments: Vec::new(),
         composing: None,
         adding: None,
+        adding_chain: None,
         renaming: None,
         delete_confirm: None,
         id_prompt: None,
         gate_input: None,
         confirm: ConfirmView::default(),
+        handoff: HandoffView::default(),
+        preview_mode: PreviewMode::Dispatch,
         preview: PreviewView::default(),
     };
     refresh(&mut client, &mut ui)?;
@@ -394,8 +519,7 @@ fn loop_main(
         dlog("loop start".into());
     }
     loop {
-        terminal.draw(|f| draw(f, ui))?;
-        // Block briefly for a key on the main thread; broadcast file events are
+        terminal.draw(|f| draw(f, ui))?; // Block briefly for a key on the main thread; broadcast file events are
         // folded in between polls.
         if event::poll(std::time::Duration::from_millis(200))? {
             let mut should_quit = false;
@@ -435,6 +559,7 @@ fn loop_main(
         if changed
             && ui.composing.is_none()
             && ui.adding.is_none()
+            && ui.adding_chain.is_none()
             && ui.renaming.is_none()
             && ui.delete_confirm.is_none()
             && matches!(ui.view, View::Tree)
@@ -513,6 +638,56 @@ fn handle_key(
             KeyCode::Char(c) => {
                 buf.push(c);
                 ui.adding = Some((buf, as_child));
+            }
+            _ => {}
+        }
+        return Ok(false);
+    }
+
+    // New-topic composition: title -> first task; the request is sent only on
+    // the final Enter, so Esc at either phase leaves the roadmap untouched.
+    if let Some(draft) = ui.adding_chain.clone() {
+        let mut draft = draft;
+        match key.code {
+            KeyCode::Esc => {
+                ui.adding_chain = None;
+                ui.status = "new topic cancelled".into();
+            }
+            KeyCode::Enter => match draft.phase {
+                ChainPhase::Title => {
+                    let title = draft.buf.trim().to_string();
+                    if title.is_empty() {
+                        ui.status = "topic title is empty — type a title, Esc cancels".into();
+                    } else {
+                        draft.title = title;
+                        draft.buf.clear();
+                        draft.phase = ChainPhase::FirstTask;
+                        ui.adding_chain = Some(draft);
+                        ui.status =
+                            "first task under the topic — type it, Enter creates, Esc cancels"
+                                .into();
+                    }
+                }
+                ChainPhase::FirstTask => {
+                    let task = draft.buf.trim().to_string();
+                    if task.is_empty() {
+                        ui.status =
+                            "first task is required (empty topics stay hidden) — Esc cancels"
+                                .into();
+                    } else {
+                        let title = draft.title.clone();
+                        ui.adding_chain = None;
+                        submit_add_chain(client, ui, title, task)?;
+                    }
+                }
+            },
+            KeyCode::Backspace => {
+                draft.buf.pop();
+                ui.adding_chain = Some(draft);
+            }
+            KeyCode::Char(c) => {
+                draft.buf.push(c);
+                ui.adding_chain = Some(draft);
             }
             _ => {}
         }
@@ -617,20 +792,24 @@ fn handle_key(
     // preview) stays put while typing; Enter returns to it.
     if let Some(gate) = ui.gate_input.take() {
         let is_note = matches!(gate, GateInput::Note(_));
+        let is_handoff_note = matches!(gate, GateInput::HandoffNote(_));
         let mut buf = match &gate {
             GateInput::Description(b) => b.clone(),
             GateInput::Note(b) => b.clone(),
+            GateInput::HandoffNote(b) => b.clone(),
         };
         let rebuild = |buf: String| -> GateInput {
             if is_note {
                 GateInput::Note(buf)
+            } else if is_handoff_note {
+                GateInput::HandoffNote(buf)
             } else {
                 GateInput::Description(buf)
             }
         };
         match key.code {
             KeyCode::Esc => {
-                ui.status = if is_note {
+                ui.status = if is_note || is_handoff_note {
                     "note entry cancelled".into()
                 } else {
                     "description entry cancelled".into()
@@ -644,10 +823,24 @@ fn handle_key(
                 buf.push(c);
                 ui.gate_input = Some(rebuild(buf));
             }
+            KeyCode::Enter if is_handoff_note => {
+                ui.handoff.note = buf.trim().to_string();
+                if ui.view == View::Prompt {
+                    load_handoff_preview(client, ui, Some(&ui.handoff.bound_project.clone()))?;
+                } else {
+                    ui.status =
+                        "operator note saved for this handoff; y/Enter to review the prompt".into();
+                }
+            }
             KeyCode::Enter => submit_gate_input(client, ui, is_note, buf)?,
             _ => ui.gate_input = Some(rebuild(buf)),
         }
         return Ok(false);
+    }
+
+    // Coordinator-handoff gate has its own keys.
+    if ui.view == View::Handoff {
+        return handle_handoff_key(client, ui, key);
     }
 
     // Confirm gate has its own keys.
@@ -728,29 +921,60 @@ fn handle_key(
         ui.view = View::Tree;
         return Ok(false);
     }
-    // Prompt preview is the DEFAULT final confirmation: review the exact
-    // prompt here, then y/Enter actually dispatches. q/Esc/h returns to the
-    // gate; i edits the one-shot note in place; a edits the description.
+    // Prompt preview is the final confirmation: review the exact prompt here,
+    // then y/Enter actually dispatches (or hands off to a coordinator).
+    // q/Esc/h returns to the originating gate; i edits the one-shot note in
+    // place; a edits the description.
     if ui.view == View::Prompt {
+        let mode = ui.preview_mode;
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
-                ui.view = View::Confirm;
+                ui.view = match mode {
+                    PreviewMode::Dispatch => View::Confirm,
+                    PreviewMode::Handoff => View::Handoff,
+                };
                 ui.status.clear();
             }
             KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
-            KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => load_preview(client, ui)?,
-            KeyCode::Char('i') => {
-                ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
-                ui.status =
-                    "operator note for this run only; Enter returns to the preview · Esc cancels"
-                        .into();
-            }
-            KeyCode::Char('a') => {
-                ui.gate_input = Some(GateInput::Description(String::new()));
-                ui.status = "write the ## Description (persistent); Enter returns to the preview · Esc cancels".into();
-            }
-            KeyCode::Enter | KeyCode::Char('y') => do_dispatch(client, ui)?,
+            KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match mode {
+                PreviewMode::Dispatch => load_preview(client, ui)?,
+                PreviewMode::Handoff => {
+                    load_handoff_preview(client, ui, Some(&ui.handoff.bound_project.clone()))?
+                }
+            },
+            KeyCode::Char('i') => match mode {
+                PreviewMode::Dispatch => {
+                    ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
+                    ui.status =
+                        "operator note for this run only; Enter returns to the preview · Esc cancels"
+                            .into();
+                }
+                PreviewMode::Handoff => {
+                    ui.gate_input = Some(GateInput::HandoffNote(ui.handoff.note.clone()));
+                    ui.status = "operator note for this handoff only; Enter returns to the preview · Esc cancels".into();
+                }
+            },
+            KeyCode::Char('a') => match mode {
+                PreviewMode::Dispatch => {
+                    ui.gate_input = Some(GateInput::Description(String::new()));
+                    ui.status = "write the ## Description (persistent); Enter returns to the preview · Esc cancels".into();
+                }
+                PreviewMode::Handoff => {
+                    let id = ui.handoff.id.clone();
+                    ui.view = View::Handoff;
+                    let _ = client.call(&Request::OpenDetail {
+                        target: NodeTarget::Id(id),
+                    });
+                    ui.status =
+                        "detail note ensured in Obsidian; add Description/project, then r to reload"
+                            .into();
+                }
+            },
+            KeyCode::Enter | KeyCode::Char('y') => match mode {
+                PreviewMode::Dispatch => do_dispatch(client, ui)?,
+                PreviewMode::Handoff => do_handoff(client, ui)?,
+            },
             _ => {}
         }
         return Ok(false);
@@ -768,7 +992,8 @@ fn handle_key(
             KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
                 View::Detail => load_detail(client, ui)?,
                 View::Comments => load_comments(client, ui)?,
-                View::Confirm | View::Help | View::Tree | View::Prompt => {}
+                // Handoff has its own key handler earlier; reaching here is impossible.
+                View::Confirm | View::Handoff | View::Help | View::Tree | View::Prompt => {}
             },
             KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
             _ => {}
@@ -803,6 +1028,7 @@ fn handle_key(
         KeyCode::Char('c') => show_comments(client, ui)?,
         KeyCode::Char('a') => start_add(ui, false),
         KeyCode::Char('A') => start_add(ui, true),
+        KeyCode::Char('T') => start_add_chain(ui),
         KeyCode::Char('f') => {
             ui.filter = ui.filter.next();
             ui.collapsed.clear();
@@ -814,6 +1040,7 @@ fn handle_key(
             ui.scroll = 0;
         }
         KeyCode::Enter => activate(client, ui)?,
+        KeyCode::Char('C') => open_handoff(client, ui)?,
         KeyCode::Char(ch) => {
             if let Some(mark) = Mark::from_key(ch) {
                 set_mark(client, ui, mark)?;
@@ -930,6 +1157,52 @@ fn submit_add_task(
                 if as_child { "as" } else { "sibling, not" }
             );
             refresh(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+/// Begin creating a new `## topic` chain (appended at the end of the roadmap).
+/// Works from any row; the new topic always lands last.
+fn start_add_chain(ui: &mut Ui) {
+    ui.adding_chain = Some(ChainDraft {
+        phase: ChainPhase::Title,
+        title: String::new(),
+        buf: String::new(),
+    });
+    ui.status = "new topic — type the ## heading title, Enter continues, Esc cancels".into();
+}
+
+/// Send the AddChain request, then move the cursor onto the new first task.
+fn submit_add_chain(
+    client: &mut Client,
+    ui: &mut Ui,
+    title: String,
+    first_task: String,
+) -> RoadResult<()> {
+    match client.call(&Request::AddChain {
+        title: title.clone(),
+        first_task: Some(first_task.clone()),
+    }) {
+        Ok(v) => {
+            let new_id = v["id"].as_str().map(str::to_string);
+            refresh(client, ui)?;
+            if let Some(id) = &new_id {
+                if let Some(idx) = ui
+                    .rows
+                    .iter()
+                    .position(|r| r.id.as_deref() == Some(id.as_str()))
+                {
+                    ui.cursor = idx;
+                }
+            } else if let Some(idx) = ui.rows.iter().rposition(|r| r.is_chain && r.text == title) {
+                ui.cursor = idx;
+            }
+            match new_id {
+                Some(id) => ui.status = format!("added topic {title:?} with first task {id}"),
+                None => ui.status = format!("added topic {title:?} (no tasks; hidden in tree)"),
+            }
         }
         Err(e) => ui.status = format!("error: {e}"),
     }
@@ -1263,6 +1536,186 @@ fn bind_selected_workspace(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     Ok(())
 }
 
+/// Open the coordinator-handoff gate for the selected tree node (`C`).
+fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let Some(row) = selected_row(ui).cloned() else {
+        return Ok(());
+    };
+    if row.is_chain || row.kind == NodeKind::Group {
+        ui.status = "only checkbox tasks can be handed off".into();
+        return Ok(());
+    }
+    let Some(id) = row.id.clone() else {
+        ui.status = "no id yet — set a state first to mint one".into();
+        return Ok(());
+    };
+    ui.handoff = HandoffView {
+        id: id.clone(),
+        ..Default::default()
+    };
+    // Resolve the node's bound project (own note → ancestor → chain).
+    match client.call(&Request::ResolveBinding {
+        id: id.clone(),
+        machine: None,
+    }) {
+        Ok(v) => {
+            ui.handoff.bound_project = v["project"].as_str().unwrap_or("").to_string();
+        }
+        Err(e) => {
+            ui.view = View::Tree;
+            ui.status = format!("error: {e}");
+            return Ok(());
+        }
+    }
+    // Load active projects.
+    match client.call(&Request::ListProjects) {
+        Ok(v) => {
+            ui.handoff.projects = serde_json::from_value(v["projects"].clone()).unwrap_or_default();
+            if let Some(pos) = ui
+                .handoff
+                .projects
+                .iter()
+                .position(|p| p.slug == ui.handoff.bound_project)
+            {
+                ui.handoff.cursor = pos;
+            }
+        }
+        Err(e) => ui.handoff.load_error = e.to_string(),
+    }
+    ui.view = View::Handoff;
+    ui.status = if ui.handoff.bound_project.is_empty() {
+        "pick a project (j/k), Enter binds it for this node · y sends now · i note · q cancel"
+            .into()
+    } else {
+        format!(
+            "bound project: {} · y/Enter review prompt · j/k pick another · i note · q cancel",
+            ui.handoff.bound_project
+        )
+    };
+    Ok(())
+}
+
+/// Keys inside the handoff gate.
+fn handle_handoff_key(client: &mut Client, ui: &mut Ui, key: KeyEvent) -> RoadResult<bool> {
+    match key.code {
+        KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+            ui.view = View::Tree;
+            ui.status.clear();
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            if !ui.handoff.projects.is_empty() {
+                ui.handoff.cursor = clamp_cursor(ui.handoff.projects.len(), ui.handoff.cursor + 1);
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            ui.handoff.cursor = ui.handoff.cursor.saturating_sub(1);
+        }
+        KeyCode::Char('r') => {
+            // Re-open to refresh the project list and bound project.
+            let id = ui.handoff.id.clone();
+            open_handoff_by_id(client, ui, &id)?;
+        }
+        KeyCode::Char('i') => {
+            ui.gate_input = Some(GateInput::HandoffNote(ui.handoff.note.clone()));
+            ui.status =
+                "operator note for this handoff only; Enter returns to the gate · Esc cancels"
+                    .into();
+        }
+        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+            // Pick the highlighted project (binding it into the note when it
+            // differs from the current binding), then review the exact prompt.
+            let Some(p) = ui.handoff.projects.get(ui.handoff.cursor).cloned() else {
+                if ui.handoff.bound_project.is_empty() {
+                    ui.status = "no projects available (create one with herdr-new-project)".into();
+                } else {
+                    // List failed to load but a binding exists; still preview.
+                    load_handoff_preview(client, ui, None)?;
+                }
+                return Ok(false);
+            };
+            let id = ui.handoff.id.clone();
+            if p.slug != ui.handoff.bound_project {
+                if let Err(e) = client.call(&Request::BindProject {
+                    id: id.clone(),
+                    project: p.slug.clone(),
+                }) {
+                    ui.status = format!("error: {e}");
+                    return Ok(false);
+                }
+                ui.handoff.bound_project = p.slug.clone();
+            }
+            load_handoff_preview(client, ui, Some(&p.slug))?;
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+/// Re-open the gate by node id after `r` (list may have changed).
+fn open_handoff_by_id(client: &mut Client, ui: &mut Ui, id: &str) -> RoadResult<()> {
+    // Drive open_handoff from the matching tree row.
+    if let Some(idx) = ui.rows.iter().position(|r| r.id.as_deref() == Some(id)) {
+        ui.cursor = idx;
+        open_handoff(client, ui)?;
+    }
+    Ok(())
+}
+
+/// Build the coordinator-handoff prompt preview for the selected project
+/// (None = use the resolved binding) and enter the Prompt view.
+fn load_handoff_preview(client: &mut Client, ui: &mut Ui, project: Option<&str>) -> RoadResult<()> {
+    let id = ui.handoff.id.clone();
+    let note = ui.handoff.note.trim();
+    match client.call(&Request::PreviewPrompt {
+        id: id.clone(),
+        note: (!note.is_empty()).then(|| note.to_string()),
+        coordinator: true,
+    }) {
+        Ok(v) => {
+            ui.preview = PreviewView {
+                id,
+                prompt: v["prompt"].as_str().unwrap_or("").to_string(),
+                // Coordinator prompt has no system section.
+                system: String::new(),
+            };
+            // The selected project becomes the send target; persist it on the
+            // node when it differs from the binding.
+            ui.handoff.bound_project = project.unwrap_or(&ui.handoff.bound_project).to_string();
+            ui.preview_mode = PreviewMode::Handoff;
+            ui.scroll = 0;
+            ui.view = View::Prompt;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+/// Send the reviewed handoff prompt to the bound project's coordinator.
+fn do_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let id = ui.handoff.id.clone();
+    let project = ui.handoff.bound_project.clone();
+    let note = ui.handoff.note.trim();
+    if project.is_empty() {
+        ui.status = "no project selected; q back to pick one".into();
+        return Ok(());
+    }
+    let res = client.call(&Request::HandoffToCoordinator {
+        id: id.clone(),
+        project: Some(project.clone()),
+        note: (!note.is_empty()).then(|| note.to_string()),
+    });
+    ui.view = View::Tree;
+    ui.handoff.note.clear();
+    match res {
+        Ok(_) => {
+            ui.status = format!("handoff {id} → coordinator `{project}`; node marked [/]");
+            refresh(client, ui)?;
+        }
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
 /// Actually dispatch after the user confirms a valid binding.
 fn do_dispatch(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     let id = ui.confirm.id.clone();
@@ -1301,6 +1754,7 @@ fn load_preview(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     match client.call(&Request::PreviewPrompt {
         id: id.clone(),
         note: (!note.is_empty()).then(|| note.to_string()),
+        coordinator: false,
     }) {
         Ok(v) => {
             ui.preview = PreviewView {
@@ -1308,6 +1762,7 @@ fn load_preview(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
                 prompt: v["prompt"].as_str().unwrap_or("").to_string(),
                 system: v["system"].as_str().unwrap_or("").to_string(),
             };
+            ui.preview_mode = PreviewMode::Dispatch;
             ui.scroll = 0;
             ui.view = View::Prompt;
         }
@@ -1376,7 +1831,7 @@ fn mark_style(m: &Mark) -> Style {
     }
 }
 
-fn draw(f: &mut ratatui::Frame, ui: &Ui) {
+fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
     let area = f.area();
     // Body + persistent legend + one-line status (+ composition line).
     let mut constraints = vec![
@@ -1386,6 +1841,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     ];
     if ui.composing.is_some()
         || ui.adding.is_some()
+        || ui.adding_chain.is_some()
         || ui.renaming.is_some()
         || ui.gate_input.is_some()
     {
@@ -1398,26 +1854,36 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
 
     let (title, body_lines, scroll): (String, Vec<Line>, (u16, u16)) = match ui.view {
         View::Tree => {
-            let mut out = Vec::new();
+            // Rows are pre-wrapped to the body's inner width (double-width
+            // aware) instead of letting Paragraph wrap them: Paragraph scroll
+            // offsets count WRAPPED visual lines, so a logical-row cursor
+            // offset would lag behind every long line and the selection could
+            // disappear below the popup border.
+            let inner_w = chunks[0].width.saturating_sub(2) as usize;
+            let inner_h = chunks[0].height.saturating_sub(2) as usize;
+            let mut out: Vec<Line> = Vec::new();
+            let mut tops = Vec::with_capacity(ui.rows.len());
+            let mut heights = Vec::with_capacity(ui.rows.len());
             for (i, r) in ui.rows.iter().enumerate() {
                 let indent = "  ".repeat(r.depth);
-                let span = if r.is_chain {
-                    Span::styled(
-                        format!("▸ {}", r.text),
-                        Style::default()
-                            .fg(Color::Blue)
-                            .add_modifier(Modifier::BOLD),
-                    )
+                let span_style = if r.is_chain {
+                    Style::default()
+                        .fg(Color::Blue)
+                        .add_modifier(Modifier::BOLD)
+                } else if r.kind == NodeKind::Group {
+                    Style::default().fg(Color::White)
+                } else {
+                    mark_style(&r.mark.clone().unwrap_or(Mark::Open))
+                };
+                let formatted = if r.is_chain {
+                    format!("▸ {}", r.text)
                 } else if r.kind == NodeKind::Group {
                     let fold = if has_following_child(&ui.rows, i) {
                         " ▾"
                     } else {
                         ""
                     };
-                    Span::styled(
-                        format!("{indent}• {}{fold}", r.text),
-                        Style::default().fg(Color::White),
-                    )
+                    format!("{indent}• {}{fold}", r.text)
                 } else {
                     let m = r.mark.clone().unwrap_or(Mark::Open);
                     let badge = if matches!(m, Mark::Unknown(_)) {
@@ -1431,19 +1897,31 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                     } else {
                         ""
                     };
-                    Span::styled(
-                        format!("{indent}{badge}{id}{}{fold}", r.text),
-                        mark_style(&m),
-                    )
+                    format!("{indent}{badge}{id}{}{fold}", r.text)
                 };
-                let style = if i == ui.cursor {
+                let row_style = if i == ui.cursor {
                     Style::default().bg(Color::DarkGray).fg(Color::Black)
                 } else {
                     Style::default()
                 };
-                out.push(Line::from(vec![span]).style(style));
+                let segments = wrap_visual(&formatted, inner_w);
+                tops.push(out.len());
+                for seg in &segments {
+                    out.push(
+                        Line::from(vec![Span::styled(seg.clone(), span_style)]).style(row_style),
+                    );
+                }
+                heights.push(segments.len().max(1));
             }
-            let tree_scroll = (ui.cursor as u16).saturating_sub(area.height.saturating_sub(4));
+            let total = out.len();
+            ui.tree_scroll = follow_scroll(
+                &tops,
+                &heights,
+                total,
+                ui.cursor,
+                inner_h,
+                ui.tree_scroll as usize,
+            ) as u16;
             let filter_tag = match ui.filter {
                 Filter::All => String::new(),
                 other => format!("  [filter: f → {}]", other.label()),
@@ -1451,31 +1929,45 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             (
                 format!(" roadboard — {}{filter_tag} ", ui.path),
                 out,
-                (tree_scroll, 0),
+                (ui.tree_scroll, 0),
             )
         }
         View::Prompt => {
+            let (mode_label, action_label) = match ui.preview_mode {
+                PreviewMode::Dispatch => ("dispatch", "y/Enter dispatches"),
+                PreviewMode::Handoff => ("coordinator handoff", "y/Enter sends to coordinator"),
+            };
             let title = format!(
-                " review prompt {} — y/Enter dispatches · q back ",
-                ui.preview.id
+                " review prompt {} ({}) — {} · q back ",
+                ui.preview.id, mode_label, action_label
             );
             let mut body: Vec<Line> = Vec::new();
             // System first: it is the fixed framework the harness applies to
-            // every message; the user turn below is this specific task.
-            body.push(Line::from(Span::styled(
-                "===== SYSTEM (--append-system-prompt-file) =====",
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            body.extend(ui.preview.system.lines().map(Line::from));
-            body.push(Line::from(""));
-            body.push(Line::from(Span::styled(
-                "===== USER (positional to `herdr agent prompt`) =====",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )));
+            // every message; the user turn below is this specific task. A
+            // coordinator handoff has no system section.
+            if ui.preview.system.trim().is_empty() {
+                body.push(Line::from(Span::styled(
+                    "===== MESSAGE TO COORDINATOR (plain chat, no agent protocol) =====",
+                    Style::default()
+                        .fg(Color::Blue)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                body.push(Line::from(Span::styled(
+                    "===== SYSTEM (--append-system-prompt-file) =====",
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                body.extend(ui.preview.system.lines().map(Line::from));
+                body.push(Line::from(""));
+                body.push(Line::from(Span::styled(
+                    "===== USER (positional to `herdr agent prompt`) =====",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
             body.extend(ui.preview.prompt.lines().map(Line::from));
             (title, body, (ui.scroll, 0))
         }
@@ -1528,6 +2020,88 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 }
                 (title, body, (ui.scroll, 0))
             }
+        }
+        View::Handoff => {
+            let h = &ui.handoff;
+            let title = format!(" handoff {} — choose coordinator project ", h.id);
+            let mut body: Vec<Line> = Vec::new();
+            if h.bound_project.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "project: <not bound — Enter on a row binds it into the detail note>",
+                    Style::default().fg(Color::Yellow),
+                )));
+            } else {
+                body.push(Line::from(vec![
+                    Span::styled("project: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        h.bound_project.clone(),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "  (from detail/ancestor frontmatter)",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+            }
+            if h.note.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "note: (none — press i for one-shot instructions)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                body.push(Line::from(vec![
+                    Span::styled("note: ", Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(h.note.clone()),
+                    Span::styled("  (i to edit)", Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+            body.push(Line::from(""));
+            if !h.load_error.is_empty() {
+                body.push(Line::from(Span::styled(
+                    format!("herdr-projects list failed: {}", h.load_error),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+                body.push(Line::from(Span::styled(
+                    "a bound project can still be used; fix the plugin and press r",
+                    Style::default().fg(Color::DarkGray),
+                )));
+                body.push(Line::from(""));
+            }
+            if h.projects.is_empty() && h.load_error.is_empty() {
+                body.push(Line::from(Span::styled(
+                    "(no active projects — create one in herdr with P S-c, then r)",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            } else {
+                for (i, p) in h.projects.iter().enumerate() {
+                    let marker = if i == h.cursor {
+                        "▶"
+                    } else if p.slug == h.bound_project {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let sty = if i == h.cursor {
+                        Style::default().bg(Color::DarkGray).fg(Color::Black)
+                    } else if p.slug == h.bound_project {
+                        Style::default().fg(Color::Cyan)
+                    } else {
+                        Style::default()
+                    };
+                    body.push(Line::from(Span::styled(
+                        format!(" {marker} {:<22} {}", p.slug, p.summary),
+                        sty,
+                    )));
+                }
+                body.push(Line::from(""));
+                body.push(Line::from(Span::styled(
+                    "j/k move · Enter/y review prompt (binds highlighted) · i note · r reload · q cancel",
+                    Style::default().fg(Color::Green),
+                )));
+            }
+            (title, body, (0, 0))
         }
         View::Confirm => {
             let c = &ui.confirm;
@@ -1762,6 +2336,11 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                     "add a new first child task under the selected node",
                     false,
                 ),
+                (
+                    "T",
+                    "append a new ## topic chain at the end, with its first task",
+                    true,
+                ),
                 ("E", "rename the task text (inline id preserved)", false),
                 ("d", "soft-delete: mark [-] cancelled (recoverable)", false),
                 (
@@ -1775,6 +2354,11 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                     false,
                 ),
                 ("c", "comments view; press c there to add a comment", false),
+                (
+                    "C",
+                    "hand off to a herdr-projects coordinator pane (no agent spawned)",
+                    true,
+                ),
                 (
                     "Enter",
                     "dispatch gate — bind a herdr workspace, then confirm",
@@ -1848,6 +2432,7 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
     let mut extra_idx: Option<usize> = None;
     if ui.composing.is_some()
         || ui.adding.is_some()
+        || ui.adding_chain.is_some()
         || ui.renaming.is_some()
         || ui.gate_input.is_some()
     {
@@ -1860,6 +2445,9 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
             let (label, typed, color) = match gate {
                 GateInput::Description(b) => (" description: ", b.as_str(), Color::Cyan),
                 GateInput::Note(buf) => (" note: ", buf.as_str(), Color::Blue),
+                GateInput::HandoffNote(buf) => {
+                    (" coordinator note: ", buf.as_str(), Color::Magenta)
+                }
             };
             Line::from(vec![
                 Span::styled(label, Style::default().fg(Color::Black).bg(color)),
@@ -1878,6 +2466,16 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
                 ),
                 Span::raw(typed.clone()),
                 Span::styled("▏", Style::default().fg(Color::Yellow)),
+            ])
+        } else if let Some(draft) = &ui.adding_chain {
+            let label = match draft.phase {
+                ChainPhase::Title => " new topic: ",
+                ChainPhase::FirstTask => " first task: ",
+            };
+            Line::from(vec![
+                Span::styled(label, Style::default().fg(Color::Black).bg(Color::Blue)),
+                Span::raw(draft.buf.clone()),
+                Span::styled("▏", Style::default().fg(Color::Blue)),
             ])
         } else if let Some((_, typed)) = &ui.renaming {
             Line::from(vec![
@@ -1919,11 +2517,12 @@ fn draw(f: &mut ratatui::Frame, ui: &Ui) {
         "y confirm hard delete · any other key cancels".to_string()
     } else {
         match ui.view {
-            View::Tree => "state:Space > / ! v x - | f filter | a task A child | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
+            View::Tree => "state:Space > / ! v x - | f filter | a task A child T topic | C coordinator | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
             View::Confirm => "y review prompt · a description · i note · j/k choose · w pin space · b bind cwd · m machine · e edit · r reload · q cancel".to_string(),
-            View::Prompt => "y/Enter DISPATCH · i note · a description · j/k scroll · r reload · q/h back".to_string(),
+            View::Handoff => "j/k choose project · Enter/y review prompt · i note · r reload · q cancel".to_string(),
+            View::Prompt => "y/Enter SEND · i note · a description · j/k scroll · r reload · q/h back".to_string(),
             View::Help => "any key closes help".to_string(),
         }
     };
@@ -2164,5 +2763,55 @@ mod tests {
         assert!(has_following_child(&rows, grp));
         let child = rows.iter().position(|r| r.text == "child").unwrap();
         assert!(!has_following_child(&rows, child));
+    }
+
+    #[test]
+    fn wrap_visual_splits_long_ascii_rows() {
+        // 10 chars, width 4 -> 3 segments (4,4,2)
+        assert_eq!(wrap_visual("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        // Fits exactly: no wrap.
+        assert_eq!(wrap_visual("abcd", 4), vec!["abcd"]);
+        // Zero width is treated as 1 so output never explodes.
+        assert_eq!(wrap_visual("ab", 0), vec!["a", "b"]);
+        // Embedded newline forces a break.
+        assert_eq!(wrap_visual("ab\ncd", 10), vec!["ab", "cd"]);
+    }
+
+    #[test]
+    fn wrap_visual_counts_cjk_as_two_columns() {
+        // Three full-width chars = 6 columns; width 4 -> 2 chars then 1.
+        assert_eq!(wrap_visual("中文字", 4), vec!["中文", "字"]);
+        // A double-width char may not straddle the boundary (3 used, 1 left).
+        assert_eq!(wrap_visual("a中文", 4), vec!["a中", "文"]);
+    }
+
+    #[test]
+    fn follow_scroll_keeps_cursor_in_view() {
+        // Five one-line rows in a viewport of 3.
+        let tops = vec![0, 1, 2, 3, 4];
+        let heights = vec![1; 5];
+        // Moving down past the bottom edge scrolls one line at a time.
+        let mut sc = 0;
+        sc = follow_scroll(&tops, &heights, 5, 3, 3, sc);
+        assert_eq!(sc, 1);
+        sc = follow_scroll(&tops, &heights, 5, 4, 3, sc);
+        assert_eq!(sc, 2);
+        // Moving back up brings the row to the top edge.
+        sc = follow_scroll(&tops, &heights, 5, 0, 3, sc);
+        assert_eq!(sc, 0);
+    }
+
+    #[test]
+    fn follow_scroll_accounts_for_wrapped_rows() {
+        // Rows occupy 1, 3 and 1 visual lines in a viewport of 3.
+        let tops = vec![0, 1, 4];
+        let heights = vec![1, 3, 1];
+        // Row 1 spans visual lines 1..=3; at sc=0 only 0..=2 show, so it
+        // scrolls one line to reveal the row's last segment.
+        assert_eq!(follow_scroll(&tops, &heights, 5, 1, 3, 0), 1);
+        // Selecting row 2 (line 4) scrolls so line 4 is the last visible.
+        assert_eq!(follow_scroll(&tops, &heights, 5, 2, 3, 0), 2);
+        // Never scrolls past the end: 5 lines, h 3 -> max 2.
+        assert_eq!(follow_scroll(&tops, &heights, 5, 2, 3, 9), 2);
     }
 }

@@ -17,6 +17,7 @@ pub mod obsidian;
 pub mod obsidian_js;
 pub mod parser;
 pub mod paths;
+pub mod projects;
 pub mod prompt;
 pub mod protocol;
 pub mod reconcile;

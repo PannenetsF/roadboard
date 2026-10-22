@@ -20,7 +20,10 @@ const B64_PLACEHOLDER: &str = "\"__ROADBOARD_B64__\"";
 /// `{"ok":true,"via":"editor|process"}` or
 /// `{"ok":false,"kind":"stale|not_found|exists|bad_op|Error", "message":…}`.
 pub fn render_script(b64: &str) -> String {
-    TEMPLATE.replace(B64_PLACEHOLDER, &serde_json::to_string(b64).unwrap_or_default())
+    TEMPLATE.replace(
+        B64_PLACEHOLDER,
+        &serde_json::to_string(b64).unwrap_or_default(),
+    )
 }
 
 /// Hand-authored gateway script. All roadmap edits go through one
@@ -217,11 +220,17 @@ mod tests {
         if f.write_all(s.as_bytes()).is_err() {
             return;
         }
-        let out = std::process::Command::new("node").arg("--check").arg(f.path()).output();
+        let out = std::process::Command::new("node")
+            .arg("--check")
+            .arg(f.path())
+            .output();
         drop(f);
         match out {
             Ok(o) if o.status.success() => {}
-            Ok(o) => panic!("node --check rejected the rendered script: {}", String::from_utf8_lossy(&o.stderr)),
+            Ok(o) => panic!(
+                "node --check rejected the rendered script: {}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
             Err(_) => {} // node not installed: skip the assertion
         }
     }

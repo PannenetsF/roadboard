@@ -212,7 +212,7 @@ pub fn set_binding(
 ) -> RoadResult<()> {
     if !matches!(
         key,
-        "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine"
+        "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine" | "project"
     ) {
         return Err(RoadError::Other(format!("unknown binding key {key}")));
     }
@@ -232,7 +232,7 @@ pub fn set_bindings(
     for (k, _) in pairs {
         if !matches!(
             *k,
-            "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine"
+            "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine" | "project"
         ) {
             return Err(RoadError::Other(format!("unknown binding key {k}")));
         }

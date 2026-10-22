@@ -1,0 +1,285 @@
+//! Bridge to the herdr-projects plugin CLI (`hp` / `herdr-projects`).
+//!
+//! Roadboard can hand a node off to an already-running herdr-projects
+//! **coordinator** instead of spawning its own `road-rN` agent. The bridge is
+//! CLI-only by design (mirrors `HerdrCli`):
+//! - `herdr-projects --root <root> list`           — pick the target project
+//! - `herdr-projects coordinator prompt <slug> --text-file -` — deliver the
+//!   assembled task text to that project's registered coordinator pane
+//!
+//! The binary is discovered the same way the nix-hm popup launchers discover
+//! it: `$HERDR_PROJECTS_BIN`, then `~/.local/bin/herdr-projects`, then PATH.
+//! The projects root is `$HERDR_PROJECTS_ROOT` or `~/.herdr-projects`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use crate::error::{RoadError, RoadResult};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectItem {
+    pub slug: String,
+    /// The raw remainder of the `list` line after the slug (status + summary).
+    pub summary: String,
+}
+
+/// Slug charset enforced by herdr-projects itself; mirrored so a corrupted
+/// `list` line can never become an argument to `coordinator prompt`.
+pub fn valid_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=40).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && matches!(bytes.first(), Some(b) if b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+pub fn root() -> PathBuf {
+    std::env::var("HERDR_PROJECTS_ROOT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".herdr-projects"))
+                .unwrap_or_else(|_| PathBuf::from(".herdr-projects"))
+        })
+}
+
+/// Locate the herdr-projects binary. The env var may point at any executable
+/// (tests use it to inject a stub).
+pub fn bin() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("HERDR_PROJECTS_BIN")
+        && !p.is_empty()
+    {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".local/bin/herdr-projects");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    which("herdr-projects")
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Active projects from `herdr-projects list` (archived ones are already
+/// excluded by that command). Lines are tab-separated: slug, status, summary.
+pub fn list() -> RoadResult<Vec<ProjectItem>> {
+    let Some(b) = bin() else {
+        return Err(RoadError::Other(
+            "herdr-projects binary not found (set HERDR_PROJECTS_BIN or install it to ~/.local/bin)"
+                .into(),
+        ));
+    };
+    let out = Command::new(&b)
+        .arg("--root")
+        .arg(root())
+        .arg("list")
+        .output()?;
+    if !out.status.success() {
+        return Err(RoadError::Other(format!(
+            "herdr-projects list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    parse_list(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub(crate) fn parse_list(stdout: &str) -> RoadResult<Vec<ProjectItem>> {
+    let mut items = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut it = line.splitn(3, '\t');
+        let slug = it.next().unwrap_or("").trim();
+        if !valid_slug(slug) {
+            // Header / unexpected output shape: skip rather than feed garbage
+            // into a coordinator prompt later.
+            continue;
+        }
+        let summary = format!("{}\t{}", it.next().unwrap_or(""), it.next().unwrap_or(""))
+            .trim_matches('\t')
+            .trim()
+            .to_string();
+        items.push(ProjectItem {
+            slug: slug.to_string(),
+            summary,
+        });
+    }
+    Ok(items)
+}
+
+/// Deliver `text` to the registered coordinator of project `slug` (non-zero
+/// exit — notably "no coordinator running" — surfaces as an error). The text
+/// travels over stdin (`--text-file -`), never as an argv interpolation.
+pub fn coordinator_prompt(slug: &str, text: &str) -> RoadResult<()> {
+    if !valid_slug(slug) {
+        return Err(RoadError::Other(format!("invalid project slug {slug:?}")));
+    }
+    let Some(b) = bin() else {
+        return Err(RoadError::Other(
+            "herdr-projects binary not found (set HERDR_PROJECTS_BIN or install it to ~/.local/bin)"
+                .into(),
+        ));
+    };
+    let mut child = Command::new(&b)
+        .arg("--root")
+        .arg(root())
+        .arg("coordinator")
+        .arg("prompt")
+        .arg(slug)
+        .arg("--text-file")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if msg.is_empty() {
+            msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+        return Err(RoadError::Other(format!(
+            "coordinator prompt to {slug} failed: {msg}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tab_separated_list_and_skips_garbage() {
+        let stdout = concat!(
+            "lagrange-system\tactive\tReady for review: 10, Working: 1\n",
+            "learning\tactive\tResolved: 520\n",
+            "nix-hm\tactive\tno threads\n",
+            "not a slug line at all\n",
+            "\n",
+        );
+        let items = parse_list(stdout).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].slug, "lagrange-system");
+        assert_eq!(items[0].summary, "active\tReady for review: 10, Working: 1");
+        assert_eq!(items[2].slug, "nix-hm");
+        assert_eq!(items[2].summary, "active\tno threads");
+    }
+
+    #[test]
+    fn slug_charset() {
+        assert!(valid_slug("a"));
+        assert!(valid_slug("lagrange-system-2"));
+        assert!(valid_slug("x".repeat(40).as_str()));
+        assert!(!valid_slug(""));
+        assert!(!valid_slug("-bad"));
+        assert!(!valid_slug("bad_slug"));
+        assert!(!valid_slug("Bad"));
+        assert!(!valid_slug("x".repeat(41).as_str()));
+    }
+
+    /// A POSIX `sh` stub standing in for herdr-projects: records argv and the
+    /// stdin text, serves a canned `list`, and exits nonzero for everything
+    /// else when `ok` is false.
+    fn stub_bin(ok: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hp-stub");
+        let body = format!(
+            "#!/bin/sh\n\
+             echo \"ARGS:$*\" >> \"$STUB_LOG\"\n\
+             cat >> \"$STUB_LOG.in\"\n\
+             if [ \"$1\" = \"--root\" ]; then shift 2; fi\n\
+             if [ \"$1\" = \"list\" ]; then\n\
+             \tprintf '%s\\n' 'alpha\tactive\tWorking: 1' 'beta\tactive\tno threads'\n\
+             \texit 0\n\
+             fi\n\
+             exit {fail}\n",
+            fail = if ok { 0 } else { 1 }
+        );
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        dir
+    }
+
+    /// Env vars are process-global and Rust runs tests in parallel; tests that
+    /// point the bridge at a stub must serialize. Edition 2024 also makes
+    /// `std::env::set_var` unsafe.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_stub_env(ok: bool, body: impl FnOnce(&tempfile::TempDir)) {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = stub_bin(ok);
+        let root = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        // Safety: single-threaded w.r.t. other env-touching tests via ENV_LOCK.
+        unsafe {
+            std::env::set_var("HERDR_PROJECTS_BIN", dir.path().join("hp-stub"));
+            std::env::set_var("HERDR_PROJECTS_ROOT", root.path());
+            std::env::set_var("STUB_LOG", &log);
+        }
+        body(&dir);
+        unsafe {
+            std::env::remove_var("HERDR_PROJECTS_BIN");
+            std::env::remove_var("HERDR_PROJECTS_ROOT");
+            std::env::remove_var("STUB_LOG");
+        }
+    }
+
+    #[test]
+    fn list_and_prompt_go_through_the_stub() {
+        with_stub_env(true, |dir| {
+            let items = list().unwrap();
+            assert_eq!(
+                items.iter().map(|i| i.slug.as_str()).collect::<Vec<_>>(),
+                ["alpha", "beta"]
+            );
+
+            coordinator_prompt("alpha", "hello coordinator").unwrap();
+
+            let argv = std::fs::read_to_string(dir.path().join("log")).unwrap();
+            assert!(
+                argv.contains("coordinator prompt alpha --text-file -"),
+                "{argv}"
+            );
+            let stdin = std::fs::read_to_string(dir.path().join("log.in")).unwrap();
+            assert!(stdin.contains("hello coordinator"));
+        });
+    }
+
+    #[test]
+    fn prompt_failure_is_an_error() {
+        with_stub_env(false, |_| {
+            assert!(coordinator_prompt("alpha", "x").is_err());
+            assert!(coordinator_prompt("bad_slug", "x").is_err());
+        });
+    }
+}
