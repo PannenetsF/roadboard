@@ -403,7 +403,7 @@ impl<'a> Dispatcher<'a> {
         }
         if !crate::projects::valid_slug(project) {
             return Err(RoadError::Dispatch(format!(
-                "invalid project slug {project:?}"
+                "invalid project repo {project:?}"
             )));
         }
         // The CLI call happens BEFORE any vault mutation: a missing coordinator
@@ -428,7 +428,7 @@ impl<'a> Dispatcher<'a> {
             comments: &comments,
         })
         .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
-        crate::projects::coordinator_prompt(project, &prompt)?;
+        crate::projects::coordinator_tell(project, &prompt)?;
 
         // Delivery succeeded: mark the node started (never resurrect a human
         // final verdict), and leave an audit comment in the sidecar.

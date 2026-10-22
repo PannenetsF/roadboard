@@ -228,27 +228,34 @@ uses. Consequences worth knowing:
 ## Coordinator handoff (herdr-projects)
 
 Instead of spawning a fresh `road-rN` agent, a node can be sent as a chat
-message to an already-running **herdr-projects coordinator** — the coordinator
-then does the work through its normal threads/worktrees/PR flow.
+message to a **project coordinator** in the herdr-projects 1.2 board model —
+the coordinator then turns it into tasks/delegated work through its normal
+flow.
 
-- TUI: `C` on a task → pick a project (`j/k`) → review the assembled message →
-  `y` sends it to the project's registered `hpc-<slug>` coordinator.
-- The target project binds like cwd: detail-note frontmatter
-  `project: <slug>` on the node or any ancestor, so a whole subtree can default
-  to one project. Picking a row in the `C` gate writes that binding.
+- TUI: `C` on a task → pick a registered project repo (`j/k`) → review the
+  assembled message → `y` sends it with
+  `herdr-projects coordinator tell --project <repo>`. The plugin's pump
+  starts that repo's `sw-coordinator-<repo>` agent when it is not running.
+- The target repo binds like cwd: detail-note frontmatter
+  `project: <repo>` on the node or any ancestor, so a whole subtree can
+  default to one project. Picking a row in the `C` gate writes that binding.
+  Projects come straight from `data/repos.json`; register repos first with
+  the herdr-projects pickers (nix-hm: `P S-c` / `P S-a`).
 - The message carries the same chain path, `## Description`, unfinished
   sub-tasks and prior comments as a dispatch, with a chat closeout (no agent
   protocol — a coordinator must not call `roadboard done`; there is no run).
 - After successful delivery the node flips to `[/]` started and a sidecar
   comment records the handoff. The later `?`/`x` transition stays the human's.
-- Delivery is fail-closed: a missing coordinator, dead plugin or bad slug
-  errors out before any roadmap mark changes.
-- CLI: `roadboard projects`, `roadboard bind-project r12 lagrange-system`,
-  `roadboard handoff r12 [--project slug] [--note '…']`,
+- Delivery is fail-closed: an unregistered repo, dead plugin or unreachable
+  herdr makes `coordinator tell` exit nonzero before any roadmap mark changes.
+- CLI: `roadboard projects`, `roadboard bind-project r12 nix-hm`,
+  `roadboard handoff r12 [--project repo] [--note '…']`,
   `roadboard preview r12 --coordinator`.
-- The herdr-projects binary is found at `$HERDR_PROJECTS_BIN`,
-  `~/.local/bin/herdr-projects`, or PATH; the projects root is
-  `$HERDR_PROJECTS_ROOT` or `~/.herdr-projects`.
+- The herdr-projects binary is found like the nix-hm popup launchers find it:
+  `$HERDR_PROJECTS_BIN` → `~/.herdr-projects/data/bin/herdr-projects` (the
+  board-written shim) → `~/.local/bin` → the release asset in the plugin
+  checkout → PATH. The data home is `$HERDR_PROJECTS_HOME` or
+  `~/.herdr-projects`.
 
 
 ## Development

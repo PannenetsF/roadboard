@@ -1626,7 +1626,8 @@ fn handle_handoff_key(client: &mut Client, ui: &mut Ui, key: KeyEvent) -> RoadRe
             // differs from the current binding), then review the exact prompt.
             let Some(p) = ui.handoff.projects.get(ui.handoff.cursor).cloned() else {
                 if ui.handoff.bound_project.is_empty() {
-                    ui.status = "no projects available (create one with herdr-new-project)".into();
+                    ui.status =
+                        "no registered project repos (register one in herdr with P S-c)".into();
                 } else {
                     // List failed to load but a binding exists; still preview.
                     load_handoff_preview(client, ui, None)?;
@@ -2071,7 +2072,7 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
             }
             if h.projects.is_empty() && h.load_error.is_empty() {
                 body.push(Line::from(Span::styled(
-                    "(no active projects — create one in herdr with P S-c, then r)",
+                    "(no registered project repos — register one in herdr with P S-c, then r)",
                     Style::default().fg(Color::DarkGray),
                 )));
             } else {
