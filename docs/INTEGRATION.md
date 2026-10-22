@@ -32,17 +32,9 @@ planning. Read this alongside the README.
   written back to the file.
 - `client.rs::Client::connect/call`; `daemon.rs::{run,kick,App}`;
   `dispatch.rs::Dispatcher`.
-- Coordinator handoff (2026-10): module `projects.rs` is a CLI bridge to
-  **herdr-projects 1.2.x** (the 1.2 task/repo board model; the 0.2.x
-  `--root … list` / `coordinator prompt <slug>` bridge was replaced):
-  `{home,root,bin,list_from,list,coordinator_tell,valid_slug}` — project list
-  is read DIRECTLY from `$HERDR_PROJECTS_HOME/data/repos.json` (a sorted
-  `{name: path}` object; missing file = empty list), binary discovery follows
-  the nix-hm popup-launcher order (env → data shim → ~/.local/bin → plugin
-  checkout release asset incl. github-installations staging → PATH), delivery
-  is `coordinator tell --project <repo> <text>` (one positional argv; the
-  pump starts the sw-coordinator when stopped; unknown repo exits nonzero).
-  Requests `ListProjects` / `BindProject {id,project}` /
+- Coordinator handoff (additive, 2026-10): new module `projects.rs`
+  (`{bin,root,list,coordinator_prompt,valid_slug}` — CLI bridge to
+  herdr-projects); new requests `ListProjects` / `BindProject {id,project}` /
   `HandoffToCoordinator {id,project,note}` (ids 26/27/28); `PreviewPrompt`
   gains serde-default `coordinator: bool`; detail frontmatter gains the
   inherited scalar key `project` (same own→ancestor resolution as cwd);

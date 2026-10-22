@@ -770,7 +770,7 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             }
             if !crate::projects::valid_slug(project) {
                 return Err(crate::RoadError::Other(format!(
-                    "invalid project repo {project:?}"
+                    "invalid project slug {project:?}"
                 )));
             }
             let loaded = crate::reconcile::load(&app.cfg.path)?;
