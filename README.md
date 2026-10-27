@@ -212,8 +212,10 @@ uses. Consequences worth knowing:
 
 - In herdr, press the bound key to open the popup tree: `j/k` move, `h/l` fold,
   `r` refresh, `Space > / ! ? x -` set state, `e` open/create the detail note,
-  `Enter` dispatches a task (folds a group/chain), `C` hands the task off to a
-  herdr-projects coordinator (folds a group/chain), `T` appends a new
+  `Enter` opens the project/coordinator picker for a task (groups/chains fold), `C` is
+  the explicit coordinator shortcut; in the picker/preview, `a` opens the
+  description in `$VISUAL`/`$EDITOR`/`nvim` and `i` edits the one-shot note. `R`
+  opens the explicit workspace dispatch gate, and `T` appends a new
   `## topic` chain with its first task.
 - CLI: `roadboard show`, `roadboard set r12 started`, `roadboard detail r12`,
   `roadboard run r12`, `roadboard runs r12`, `roadboard comments r12`,

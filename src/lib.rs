@@ -9,6 +9,7 @@ pub mod config;
 pub mod daemon;
 pub mod details;
 pub mod dispatch;
+mod editor;
 pub mod error;
 pub mod events;
 pub mod herdr_cli;

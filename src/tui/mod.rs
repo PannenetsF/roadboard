@@ -280,8 +280,6 @@ struct Ui {
     delete_confirm: Option<String>,
     /// Cold-start prompt: when Some(n), offer to assign ids to n id-less tasks.
     id_prompt: Option<usize>,
-    /// Dispatch-gate one-line input: writing a description or the run note.
-    gate_input: Option<GateInput>,
     /// Pre-dispatch confirmation state.
     confirm: ConfirmView,
     /// Coordinator-handoff gate state.
@@ -307,18 +305,6 @@ struct ChainDraft {
 enum ChainPhase {
     Title,
     FirstTask,
-}
-
-/// One-line text entry reached from the dispatch confirmation gate.
-enum GateInput {
-    /// Writing the detail note's persistent `## Description` section.
-    Description(String),
-    /// Writing this run's one-shot operator note. Opened from either the gate
-    /// or the prompt preview; Enter returns to that screen.
-    Note(String),
-    /// One-shot note for a coordinator handoff; Enter returns to the handoff
-    /// gate.
-    HandoffNote(String),
 }
 
 #[derive(Default, Clone)]
@@ -444,7 +430,6 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         renaming: None,
         delete_confirm: None,
         id_prompt: None,
-        gate_input: None,
         confirm: ConfirmView::default(),
         handoff: HandoffView::default(),
         preview_mode: PreviewMode::Dispatch,
@@ -581,7 +566,6 @@ fn handle_key(
     _events: &std::sync::mpsc::Receiver<String>,
     key: crossterm::event::KeyEvent,
 ) -> RoadResult<bool> {
-    let _ = terminal;
     if key.kind != KeyEventKind::Press && key.kind != KeyEventKind::Repeat {
         return Ok(false);
     }
@@ -786,61 +770,9 @@ fn handle_key(
         return Ok(false);
     }
 
-    // Dispatch-gate one-line entry: writing the description (persistent) or
-    // the run's one-shot operator note. Same Enter-submit/Esc-cancel shape
-    // as the other composers. The underlying screen (gate or prompt
-    // preview) stays put while typing; Enter returns to it.
-    if let Some(gate) = ui.gate_input.take() {
-        let is_note = matches!(gate, GateInput::Note(_));
-        let is_handoff_note = matches!(gate, GateInput::HandoffNote(_));
-        let mut buf = match &gate {
-            GateInput::Description(b) => b.clone(),
-            GateInput::Note(b) => b.clone(),
-            GateInput::HandoffNote(b) => b.clone(),
-        };
-        let rebuild = |buf: String| -> GateInput {
-            if is_note {
-                GateInput::Note(buf)
-            } else if is_handoff_note {
-                GateInput::HandoffNote(buf)
-            } else {
-                GateInput::Description(buf)
-            }
-        };
-        match key.code {
-            KeyCode::Esc => {
-                ui.status = if is_note || is_handoff_note {
-                    "note entry cancelled".into()
-                } else {
-                    "description entry cancelled".into()
-                };
-            }
-            KeyCode::Backspace => {
-                buf.pop();
-                ui.gate_input = Some(rebuild(buf));
-            }
-            KeyCode::Char(c) => {
-                buf.push(c);
-                ui.gate_input = Some(rebuild(buf));
-            }
-            KeyCode::Enter if is_handoff_note => {
-                ui.handoff.note = buf.trim().to_string();
-                if ui.view == View::Prompt {
-                    load_handoff_preview(client, ui, Some(&ui.handoff.bound_project.clone()))?;
-                } else {
-                    ui.status =
-                        "operator note saved for this handoff; y/Enter to review the prompt".into();
-                }
-            }
-            KeyCode::Enter => submit_gate_input(client, ui, is_note, buf)?,
-            _ => ui.gate_input = Some(rebuild(buf)),
-        }
-        return Ok(false);
-    }
-
     // Coordinator-handoff gate has its own keys.
     if ui.view == View::Handoff {
-        return handle_handoff_key(client, ui, key);
+        return handle_handoff_key(terminal, client, ui, key);
     }
 
     // Confirm gate has its own keys.
@@ -892,16 +824,8 @@ fn handle_key(
                     }
                 }
             }
-            KeyCode::Char('a') => {
-                ui.gate_input = Some(GateInput::Description(String::new()));
-                ui.status =
-                    "write the ## Description (persistent in the note); Enter saves · Esc cancels"
-                        .into();
-            }
-            KeyCode::Char('i') if !ui.confirm.needs_binding => {
-                ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
-                ui.status = "operator note for this run only; Enter saves · Esc cancels".into();
-            }
+            KeyCode::Char('a') => edit_gate_text(terminal, client, ui, false)?,
+            KeyCode::Char('i') => edit_gate_text(terminal, client, ui, true)?,
             KeyCode::Enter if ui.confirm.needs_binding => {
                 bind_selected_workspace(client, ui)?;
             }
@@ -943,34 +867,8 @@ fn handle_key(
                     load_handoff_preview(client, ui, Some(&ui.handoff.bound_project.clone()))?
                 }
             },
-            KeyCode::Char('i') => match mode {
-                PreviewMode::Dispatch => {
-                    ui.gate_input = Some(GateInput::Note(ui.confirm.note.clone()));
-                    ui.status =
-                        "operator note for this run only; Enter returns to the preview · Esc cancels"
-                            .into();
-                }
-                PreviewMode::Handoff => {
-                    ui.gate_input = Some(GateInput::HandoffNote(ui.handoff.note.clone()));
-                    ui.status = "operator note for this handoff only; Enter returns to the preview · Esc cancels".into();
-                }
-            },
-            KeyCode::Char('a') => match mode {
-                PreviewMode::Dispatch => {
-                    ui.gate_input = Some(GateInput::Description(String::new()));
-                    ui.status = "write the ## Description (persistent); Enter returns to the preview · Esc cancels".into();
-                }
-                PreviewMode::Handoff => {
-                    let id = ui.handoff.id.clone();
-                    ui.view = View::Handoff;
-                    let _ = client.call(&Request::OpenDetail {
-                        target: NodeTarget::Id(id),
-                    });
-                    ui.status =
-                        "detail note ensured in Obsidian; add Description/project, then r to reload"
-                            .into();
-                }
-            },
+            KeyCode::Char('i') => edit_gate_text(terminal, client, ui, true)?,
+            KeyCode::Char('a') => edit_gate_text(terminal, client, ui, false)?,
             KeyCode::Enter | KeyCode::Char('y') => match mode {
                 PreviewMode::Dispatch => do_dispatch(client, ui)?,
                 PreviewMode::Handoff => do_handoff(client, ui)?,
@@ -1039,7 +937,8 @@ fn handle_key(
             ui.view = View::Help;
             ui.scroll = 0;
         }
-        KeyCode::Enter => activate(client, ui)?,
+        KeyCode::Enter => activate(client, ui, false)?,
+        KeyCode::Char('R') => activate(client, ui, true)?,
         KeyCode::Char('C') => open_handoff(client, ui)?,
         KeyCode::Char(ch) => {
             if let Some(mark) = Mark::from_key(ch) {
@@ -1387,7 +1286,7 @@ fn submit_comment(client: &mut Client, ui: &mut Ui, id: &str, body: String) -> R
     Ok(())
 }
 
-fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+fn activate(client: &mut Client, ui: &mut Ui, direct: bool) -> RoadResult<()> {
     let Some(row) = selected_row(ui).cloned() else {
         return Ok(());
     };
@@ -1401,11 +1300,14 @@ fn activate(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         refresh(client, ui)?;
         return Ok(());
     }
+    if !direct {
+        return open_handoff(client, ui);
+    }
     let Some(id) = row.id.clone() else {
         ui.status = "no id yet — set a state first to mint one".into();
         return Ok(());
     };
-    // Enter opens the confirmation/binding gate rather than dispatching.
+    // R opens the explicit workspace confirmation/binding gate.
     ui.confirm = ConfirmView {
         id,
         ..Default::default()
@@ -1584,11 +1486,10 @@ fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     }
     ui.view = View::Handoff;
     ui.status = if ui.handoff.bound_project.is_empty() {
-        "pick a project (j/k), Enter binds it for this node · y sends now · i note · q cancel"
-            .into()
+        "pick a project (j/k), Enter/y review prompt · a description · i note · q cancel".into()
     } else {
         format!(
-            "bound project: {} · y/Enter review prompt · j/k pick another · i note · q cancel",
+            "bound project: {} · y/Enter review prompt · a description · j/k pick another · i note · q cancel",
             ui.handoff.bound_project
         )
     };
@@ -1596,7 +1497,12 @@ fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
 }
 
 /// Keys inside the handoff gate.
-fn handle_handoff_key(client: &mut Client, ui: &mut Ui, key: KeyEvent) -> RoadResult<bool> {
+fn handle_handoff_key(
+    terminal: &mut ratatui::DefaultTerminal,
+    client: &mut Client,
+    ui: &mut Ui,
+    key: KeyEvent,
+) -> RoadResult<bool> {
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
             ui.view = View::Tree;
@@ -1615,12 +1521,8 @@ fn handle_handoff_key(client: &mut Client, ui: &mut Ui, key: KeyEvent) -> RoadRe
             let id = ui.handoff.id.clone();
             open_handoff_by_id(client, ui, &id)?;
         }
-        KeyCode::Char('i') => {
-            ui.gate_input = Some(GateInput::HandoffNote(ui.handoff.note.clone()));
-            ui.status =
-                "operator note for this handoff only; Enter returns to the gate · Esc cancels"
-                    .into();
-        }
+        KeyCode::Char('a') => edit_gate_text(terminal, client, ui, false)?,
+        KeyCode::Char('i') => edit_gate_text(terminal, client, ui, true)?,
         KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
             // Pick the highlighted project (binding it into the note when it
             // differs from the current binding), then review the exact prompt.
@@ -1771,46 +1673,105 @@ fn load_preview(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     Ok(())
 }
 
-/// Submit the gate's one-line entry: a persistent description write, or a
-/// one-shot operator note (optionally dispatching immediately).
-fn submit_gate_input(
+/// Description is persisted through the daemon/gateway; notes stay in this
+/// gate until sending. The editor itself only ever touches a private draft.
+fn edit_gate_text(
+    terminal: &mut ratatui::DefaultTerminal,
     client: &mut Client,
     ui: &mut Ui,
     is_note: bool,
-    buf: String,
 ) -> RoadResult<()> {
-    let buf = buf.trim().to_string();
-    ui.gate_input = None;
-    if is_note {
-        ui.confirm.note = buf;
-        // Return to the screen we were on; refresh the preview if that's where
-        // the note was edited, so the new text shows immediately.
-        if ui.view == View::Prompt {
-            load_preview(client, ui)?;
+    let handoff = ui.view == View::Handoff
+        || (ui.view == View::Prompt && ui.preview_mode == PreviewMode::Handoff);
+    let id = if handoff {
+        &ui.handoff.id
+    } else {
+        &ui.confirm.id
+    }
+    .clone();
+    let initial = if is_note {
+        if handoff {
+            ui.handoff.note.clone()
         } else {
-            ui.status = "operator note saved for this run; y/Enter to review the prompt".into();
+            ui.confirm.note.clone()
         }
-        return Ok(());
-    }
-    if buf.is_empty() {
-        ui.status = "description empty — left unchanged".into();
-        return Ok(());
-    }
-    let id = ui.confirm.id.clone();
-    match client.call(&Request::SetDescription {
-        id: id.clone(),
-        text: buf,
-    }) {
-        Ok(_) => {
-            ui.status = format!("{id}: ## Description saved to detail note");
-            if ui.view == View::Prompt {
-                load_preview(client, ui)?;
-            } else {
-                load_confirm(client, ui)?;
+    } else {
+        match client.call(&Request::GetDetail { id: id.clone() }) {
+            Ok(v) => crate::details::extract_description(v["content"].as_str().unwrap_or(""))
+                .unwrap_or_default(),
+            Err(e) => {
+                ui.status = format!("error: {e}");
+                return Ok(());
             }
         }
-        Err(e) => ui.status = format!("error: {e}"),
+    };
+    let draft = match crate::editor::Draft::new(&initial) {
+        Ok(draft) => draft,
+        Err(e) => {
+            ui.status = format!("editor: {e}");
+            return Ok(());
+        }
+    };
+    ratatui::restore();
+    let edited = draft.edit();
+    *terminal = ratatui::init();
+    let text = match edited {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            ui.status = "edit cancelled or unchanged".into();
+            return Ok(());
+        }
+        Err(e) => {
+            ui.status = format!("editor: {e}");
+            return Ok(());
+        }
+    };
+    apply_gate_text(client, ui, handoff, is_note, &id, text)
+}
+
+fn apply_gate_text(
+    client: &mut Client,
+    ui: &mut Ui,
+    handoff: bool,
+    is_note: bool,
+    id: &str,
+    text: String,
+) -> RoadResult<()> {
+    if is_note {
+        if handoff {
+            ui.handoff.note = text.trim().to_string();
+        } else {
+            ui.confirm.note = text.trim().to_string();
+        }
+    } else {
+        if text.trim().is_empty() {
+            ui.status = "description empty — left unchanged".into();
+            return Ok(());
+        }
+        if let Err(e) = client.call(&Request::SetDescription {
+            id: id.into(),
+            text,
+        }) {
+            ui.status = format!("error: {e}");
+            return Ok(());
+        }
     }
+    if ui.view == View::Prompt {
+        if handoff {
+            load_handoff_preview(client, ui, Some(&ui.handoff.bound_project.clone()))?;
+        } else {
+            load_confirm(client, ui)?;
+            load_preview(client, ui)?;
+        }
+    } else if !handoff {
+        load_confirm(client, ui)?;
+    }
+    ui.status = if is_note {
+        "operator note saved for this send"
+    } else {
+        "Description saved"
+    }
+    .into();
     Ok(())
 }
 
@@ -1843,7 +1804,6 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
         || ui.adding.is_some()
         || ui.adding_chain.is_some()
         || ui.renaming.is_some()
-        || ui.gate_input.is_some()
     {
         constraints.insert(2, Constraint::Length(1));
     }
@@ -2097,7 +2057,7 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 }
                 body.push(Line::from(""));
                 body.push(Line::from(Span::styled(
-                    "j/k move · Enter/y review prompt (binds highlighted) · i note · r reload · q cancel",
+                    "j/k move · Enter/y review prompt (binds highlighted) · a description · i note · r reload · q cancel",
                     Style::default().fg(Color::Green),
                 )));
             }
@@ -2361,8 +2321,13 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 ),
                 (
                     "Enter",
-                    "dispatch gate — bind a herdr workspace, then confirm",
+                    "project picker — send to its registered coordinator",
                     true,
+                ),
+                (
+                    "R",
+                    "explicit workspace dispatch gate (legacy direct-agent path)",
+                    false,
                 ),
                 ("", "", false),
                 ("DISPATCH BINDING (where an agent runs)", "", true),
@@ -2373,7 +2338,7 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 ),
                 (
                     "• no cwd bound?",
-                    "Enter shows open herdr workspaces; pick one to bind it",
+                    "R shows open herdr workspaces for an explicit direct-agent run",
                     false,
                 ),
                 (
@@ -2434,27 +2399,13 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
         || ui.adding.is_some()
         || ui.adding_chain.is_some()
         || ui.renaming.is_some()
-        || ui.gate_input.is_some()
     {
         extra_idx = Some(2);
     }
     let status_idx = 2 + extra_idx.map_or(0, |_| 1);
 
     if let Some(idx) = extra_idx {
-        let line = if let Some(gate) = &ui.gate_input {
-            let (label, typed, color) = match gate {
-                GateInput::Description(b) => (" description: ", b.as_str(), Color::Cyan),
-                GateInput::Note(buf) => (" note: ", buf.as_str(), Color::Blue),
-                GateInput::HandoffNote(buf) => {
-                    (" coordinator note: ", buf.as_str(), Color::Magenta)
-                }
-            };
-            Line::from(vec![
-                Span::styled(label, Style::default().fg(Color::Black).bg(color)),
-                Span::raw(typed.to_string()),
-                Span::styled("▏", Style::default().fg(color)),
-            ])
-        } else if let Some((typed, child)) = &ui.adding {
+        let line = if let Some((typed, child)) = &ui.adding {
             Line::from(vec![
                 Span::styled(
                     if *child {
@@ -2517,11 +2468,11 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
         "y confirm hard delete · any other key cancels".to_string()
     } else {
         match ui.view {
-            View::Tree => "state:Space > / ! v x - | f filter | a task A child T topic | C coordinator | E rename d cancel D delete | e detail c comments Enter run ? help q".to_string(),
+            View::Tree => "state:Space > / ! v x - | f filter | a task A child T topic | C coordinator | E rename d cancel D delete | e detail c comments Enter/C project · R direct run ? help q".to_string(),
             View::Detail => "j/k scroll · r reload · q back".to_string(),
             View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
             View::Confirm => "y review prompt · a description · i note · j/k choose · w pin space · b bind cwd · m machine · e edit · r reload · q cancel".to_string(),
-            View::Handoff => "j/k choose project · Enter/y review prompt · i note · r reload · q cancel".to_string(),
+            View::Handoff => "j/k choose project · Enter/y review prompt · a description · i note · r reload · q cancel".to_string(),
             View::Prompt => "y/Enter SEND · i note · a description · j/k scroll · r reload · q/h back".to_string(),
             View::Help => "any key closes help".to_string(),
         }
