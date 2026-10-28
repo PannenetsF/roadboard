@@ -1620,10 +1620,14 @@ fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     }
     ui.view = View::Handoff;
     ui.status = if ui.handoff.bound_project.is_empty() {
-        "pick a project (j/k), Enter/y review prompt · a description · i note · q cancel".into()
+        format!(
+            "machine @{} · pick a project (j/k), Enter/y review · a description · i note · q cancel",
+            ui.handoff.machine.as_deref().unwrap_or("local")
+        )
     } else {
         format!(
-            "bound project: {} · y/Enter review prompt · a description · j/k pick another · i note · q cancel",
+            "machine @{} · bound project: {} · y/Enter review · a description · j/k pick another · i note · q cancel",
+            ui.handoff.machine.as_deref().unwrap_or("local"),
             ui.handoff.bound_project
         )
     };
@@ -1990,6 +1994,19 @@ fn handoff_lines(h: &HandoffView, width: usize, height: usize) -> Vec<Line<'stat
             h.bound_project.clone()
         }),
     ])];
+    let machine = h.machine.as_deref().unwrap_or("local");
+    body.push(Line::from(vec![
+        Span::styled("Machine: ", bold),
+        Span::raw(machine.to_string()),
+        Span::styled(
+            if h.machine.is_some() {
+                "  (remote Herdr machine; projects below are from that machine)"
+            } else {
+                "  (local Herdr machine)"
+            },
+            dim,
+        ),
+    ]));
     let description_limit = (height.saturating_sub(7) / 2).clamp(1, 6);
     body.extend(handoff_excerpt(
         "Description [a]",
@@ -2011,7 +2028,10 @@ fn handoff_lines(h: &HandoffView, width: usize, height: usize) -> Vec<Line<'stat
         dim,
     )));
     body.push(Line::from(""));
-    body.push(Line::from(Span::styled("Coordinator Project", bold)));
+    body.push(Line::from(vec![
+        Span::styled("Coordinator Project", bold),
+        Span::styled(format!(" @{}", machine), dim),
+    ]));
     if !h.load_error.is_empty() {
         body.extend(handoff_excerpt("List failed", &h.load_error, "", width, 1));
         body.push(Line::from(
@@ -2245,7 +2265,11 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
         }
         View::Handoff => {
             let h = &ui.handoff;
-            let title = format!(" handoff {} — choose coordinator project ", h.id);
+            let title = format!(
+                " handoff {} — choose coordinator project @{} ",
+                h.id,
+                h.machine.as_deref().unwrap_or("local")
+            );
             let body = handoff_lines(
                 h,
                 chunks[0].width.saturating_sub(2) as usize,
@@ -3184,6 +3208,22 @@ mod tests {
             screen.contains("Description [a]: (empty; press a to edit)"),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn handoff_identifies_remote_machine_without_creating_a_remote_project() {
+        let mut ui = handoff_ui();
+        ui.view = View::Handoff;
+        ui.handoff.machine = Some("boe-fyq".into());
+        ui.handoff.projects = vec![ProjectItem {
+            slug: "learning".into(),
+            summary: "active".into(),
+        }];
+        let screen = rendered(&mut ui, 100, 24);
+        assert!(screen.contains("Machine: boe-fyq"), "{screen}");
+        assert!(screen.contains("Coordinator Project @boe-fyq"), "{screen}");
+        assert!(screen.contains("learning"), "{screen}");
+        assert!(!screen.contains("herdr-remote"), "{screen}");
     }
 
     #[test]
