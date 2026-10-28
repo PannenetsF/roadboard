@@ -2607,25 +2607,45 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
 fn section_line(title: &str, entries: &[(&str, &str)], color: Color) -> Line<'static> {
     let mut spans = Vec::new();
     spans.push(Span::styled(
-        format!(" {title:<8} "),
-        Style::default().fg(color).add_modifier(Modifier::BOLD),
+        format!(" {title:<6} "),
+        Style::default()
+            .fg(legend_accent(color))
+            .add_modifier(Modifier::BOLD),
     ));
     for (index, (key, label)) in entries.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                "  ·  ",
+                Style::default().fg(Color::Rgb(147, 161, 161)),
+            ));
         }
         spans.push(Span::styled(
             (*key).to_string(),
             Style::default()
-                .fg(Color::White)
+                .fg(Color::Rgb(38, 70, 78))
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
             format!(" {label}"),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Rgb(88, 110, 117)),
         ));
     }
     Line::from(spans)
+}
+
+/// ANSI bright colors are often low-contrast on light terminal themes. Keep
+/// the semantic category colors, but use a muted Solarized-compatible palette
+/// that remains legible on both light and dark backgrounds.
+fn legend_accent(color: Color) -> Color {
+    match color {
+        Color::Cyan => Color::Rgb(42, 110, 125),
+        Color::Yellow => Color::Rgb(164, 105, 18),
+        Color::Blue => Color::Rgb(35, 96, 145),
+        Color::Green => Color::Rgb(45, 112, 78),
+        Color::Magenta => Color::Rgb(125, 75, 125),
+        Color::Red => Color::Rgb(155, 60, 52),
+        _ => Color::Rgb(38, 70, 78),
+    }
 }
 
 fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize) {
