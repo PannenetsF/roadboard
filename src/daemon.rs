@@ -847,9 +847,6 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             let out: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|m| {
-                    let reachable =
-                        crate::herdr_cli::HerdrCli::machine_status(&app.cfg.herdr_bin, &m.label)
-                            .unwrap_or(false);
                     let cached = app
                         .store
                         .lock()
@@ -859,7 +856,11 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                         .flatten();
                     serde_json::json!({
                         "id": m.id, "label": m.label, "target": m.target,
-                        "enabled": m.enabled, "reachable": reachable,
+                        "enabled": m.enabled,
+                        // Do not probe every machine while opening a picker.
+                        // Connectivity is checked by the operation that uses
+                        // the selected machine (and surfaced there).
+                        "reachable": serde_json::Value::Null,
                         "remote_base": cached.and_then(|c| c.remote_base),
                     })
                 })
