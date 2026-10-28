@@ -211,7 +211,8 @@ uses. Consequences worth knowing:
 ## Usage
 
 - In herdr, press the bound key to open the popup tree: `j/k` move, `h/l` fold,
-  `r` refresh, `Space > / ! ? x -` set state, `e` open/create the detail note,
+  `r` refresh, `Space > / ! ? x -` set state, `e` edit a task/topic title inline (Left/Right, Home/End, Delete),
+  `E` edit its title in `$VISUAL` / `$EDITOR` / `nvim`, `o` open/create the detail note,
   `Enter` opens the project/coordinator picker for a task (groups/chains fold), `C` is
   the explicit coordinator shortcut; in the picker/preview, `a` opens the
   description in `$VISUAL`/`$EDITOR`/`nvim` and `i` edits the one-shot note. `R`

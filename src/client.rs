@@ -98,6 +98,7 @@ fn request_id(req: &Request) -> u64 {
         Request::AddTask { .. } => 14,
         Request::EnsureAllIds => 15,
         Request::RenameTask { .. } => 16,
+        Request::RenameTitle { .. } => 30,
         Request::DeleteTask { .. } => 17,
         Request::SetDescription { .. } => 18,
         Request::PreviewPrompt { .. } => 19,

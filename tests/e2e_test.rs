@@ -585,6 +585,63 @@ fn rename_task_preserves_id_and_reparses() {
 }
 
 #[test]
+fn rename_topic_and_group_preserves_children_and_rejects_stale() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    let roadmap = s.vault.join("work/roadmap.md");
+    let before = std::fs::read_to_string(&roadmap).unwrap();
+    client
+        .call(&Request::RenameTitle {
+            chain: "Chain A".into(),
+            line: 3,
+            expected: "Chain A".into(),
+            text: "新 Topic".into(),
+        })
+        .unwrap();
+    let after = std::fs::read_to_string(&roadmap).unwrap();
+    assert_eq!(after, before.replacen("## Chain A", "## 新 Topic", 1));
+    assert!(
+        client
+            .call(&Request::RenameTitle {
+                chain: "Chain A".into(),
+                line: 3,
+                expected: "Chain A".into(),
+                text: "Stale edit".into(),
+            })
+            .is_err()
+    );
+    for text in ["", "two\nlines", "# heading"] {
+        assert!(
+            client
+                .call(&Request::RenameTitle {
+                    chain: "新 Topic".into(),
+                    line: 3,
+                    expected: "新 Topic".into(),
+                    text: text.into(),
+                })
+                .is_err()
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), after);
+    let group_doc = "## Topic\n-  Group  [[r9|alias]]\n\t- [/] Child  [[r1]]\n";
+    std::fs::write(&roadmap, group_doc).unwrap();
+    client
+        .call(&Request::RenameTitle {
+            chain: "Topic".into(),
+            line: 1,
+            expected: "Group".into(),
+            text: "New group".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&roadmap).unwrap(),
+        group_doc.replace("Group", "New group")
+    );
+}
+
+#[test]
 fn delete_task_soft_sets_cancelled_mark() {
     let _lock = lock_env();
     let _env = EnvGuard::new(BASE_VARS);

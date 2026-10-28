@@ -59,6 +59,7 @@ pub fn emit_for(req: &crate::protocol::Request) {
         req,
         Request::SetMark { .. }
             | Request::RenameTask { .. }
+            | Request::RenameTitle { .. }
             | Request::AddTask { .. }
             | Request::DeleteTask { .. }
             | Request::Done(_)

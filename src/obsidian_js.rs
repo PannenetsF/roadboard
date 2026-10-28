@@ -113,6 +113,10 @@ const TEMPLATE: &str = r#"
           const idm = f.m[3].match(/^(.*?)\s*(\[\[r\d+(?:\|[^\]]*)?\]\])\s*$/s);
           const tail = idm ? idm[2] : "";
           lines[f.b] = f.m[1] + f.m[2] + "] " + op.text + (tail ? "  " + tail : "");
+        } else if (op.kind === "replace_line") {
+          if (lines[op.line] !== op.expected)
+            throw { name: "stale", message: "title moved or changed; refresh and retry" };
+          lines[op.line] = op.text;
         } else if (op.kind === "remove_lines") {
           const want = [...new Set(op.lines || [])].sort((a,b)=>b-a);
           for (const i of want) {
@@ -205,6 +209,44 @@ mod tests {
         let s = render_script("QUJD");
         let expected = include_str!("../tests/fixtures/obsidian/eval_script_snapshot.js");
         assert_eq!(s, expected);
+    }
+
+    #[test]
+    fn title_line_cas_runs_inside_vault_process() {
+        use base64::Engine;
+        let payload = serde_json::json!({"path": "work/roadmap.md", "edits": [
+            {"kind": "replace_line", "line": 0, "expected": "## Old", "text": "## New"}
+        ]});
+        let script =
+            render_script(&base64::engine::general_purpose::STANDARD.encode(payload.to_string()));
+        let harness = format!(
+            r###"
+            let content = "## Old\n- [/] child  [[r1]]\n";
+            global.app = {{ vault: {{
+                getAbstractFileByPath: p => ({{path: p}}),
+                process: async (file, transform) => {{ content = transform(content); }}
+            }} }};
+            (async () => {{
+                const first = await {script};
+                if (!first.ok || content !== "## New\n- [/] child  [[r1]]\n") throw new Error(JSON.stringify(first));
+                const second = await {script};
+                if (second.ok || second.kind !== "stale" || !content.startsWith("## New\n")) throw new Error(JSON.stringify(second));
+            }})().catch(e => {{ console.error(e); process.exitCode = 1; }});
+        "###
+        );
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .output()
+        {
+            Ok(out) => assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("node: {e}"),
+        }
     }
 
     /// The rendered IIFE must parse as JavaScript. When `node` is on PATH,

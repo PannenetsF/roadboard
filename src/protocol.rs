@@ -143,6 +143,13 @@ pub enum Request {
         id: String,
         text: String,
     },
+    /// Rename a topic heading or non-checkbox group, with stale-view protection.
+    RenameTitle {
+        chain: String,
+        line: usize,
+        expected: String,
+        text: String,
+    },
     /// Write the detail note's `## Description` section (the only detail
     /// content inlined into a run prompt).
     SetDescription {

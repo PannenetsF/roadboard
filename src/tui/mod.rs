@@ -274,8 +274,7 @@ struct Ui {
     adding: Option<(String, bool)>,
     /// When Some, the user is creating a new `## topic` chain.
     adding_chain: Option<ChainDraft>,
-    /// When Some, the user is renaming a node: (id, current text buffer).
-    renaming: Option<(String, String)>,
+    renaming: Option<RenameDraft>,
     /// When Some, hard-delete confirmation pending for this node id.
     delete_confirm: Option<String>,
     /// Cold-start prompt: when Some(n), offer to assign ids to n id-less tasks.
@@ -305,6 +304,74 @@ struct ChainDraft {
 enum ChainPhase {
     Title,
     FirstTask,
+}
+
+#[derive(Clone, Debug)]
+struct RenameDraft {
+    request: Request,
+    input: TitleInput,
+}
+
+/// Byte cursor always sits on a character boundary; terminal columns are
+/// computed separately so moving through CJK text never corrupts UTF-8.
+#[derive(Clone, Debug)]
+struct TitleInput {
+    text: String,
+    cursor: usize,
+}
+
+impl TitleInput {
+    fn new(text: String) -> Self {
+        Self {
+            cursor: text.len(),
+            text,
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        let prev = |s: &str, at: usize| s[..at].char_indices().next_back().map_or(0, |(i, _)| i);
+        let next = |s: &str, at: usize| s[at..].chars().next().map_or(at, |c| at + c.len_utf8());
+        match key.code {
+            KeyCode::Left => self.cursor = prev(&self.text, self.cursor),
+            KeyCode::Right => self.cursor = next(&self.text, self.cursor),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace if self.cursor > 0 => {
+                let start = prev(&self.text, self.cursor);
+                self.text.replace_range(start..self.cursor, "");
+                self.cursor = start;
+            }
+            KeyCode::Delete => {
+                let end = next(&self.text, self.cursor);
+                self.text.replace_range(self.cursor..end, "");
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(event::KeyModifiers::CONTROL | event::KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                self.text.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    fn visible(&self, width: usize) -> (String, usize) {
+        let width = width.max(1);
+        let mut start = self.cursor;
+        let mut column = 0;
+        for (i, c) in self.text[..self.cursor].char_indices().rev() {
+            let w = UnicodeWidthChar::width(c).unwrap_or(0);
+            if column + w >= width {
+                break;
+            }
+            start = i;
+            column += w;
+        }
+        (wrap_visual(&self.text[start..], width)[0].clone(), column)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -680,39 +747,22 @@ fn handle_key(
         return Ok(false);
     }
 
-    // Rename composition: Enter saves (RenameTask), Esc cancels.
-    if let Some((rid, buf)) = ui.renaming.clone() {
-        let mut buf = buf;
+    // Rename captures navigation keys instead of moving the selected tree row.
+    if let Some(mut draft) = ui.renaming.take() {
         match key.code {
             KeyCode::Esc => {
-                ui.renaming = None;
                 ui.status = "rename cancelled".into();
             }
             KeyCode::Enter => {
-                let new_text = buf.trim().to_string();
-                ui.renaming = None;
-                if !new_text.is_empty() {
-                    match client.call(&Request::RenameTask {
-                        id: rid,
-                        text: new_text,
-                    }) {
-                        Ok(_) => {
-                            ui.status = "renamed".into();
-                            refresh(client, ui)?;
-                        }
-                        Err(e) => ui.status = format!("error: {e}"),
-                    }
+                let text = draft.input.text.clone();
+                if !save_title(client, ui, &mut draft, &text)? {
+                    ui.renaming = Some(draft);
                 }
             }
-            KeyCode::Backspace => {
-                buf.pop();
-                ui.renaming = Some((rid, buf));
+            _ => {
+                draft.input.key(key);
+                ui.renaming = Some(draft);
             }
-            KeyCode::Char(c) => {
-                buf.push(c);
-                ui.renaming = Some((rid, buf));
-            }
-            _ => {}
         }
         return Ok(false);
     }
@@ -921,8 +971,9 @@ fn handle_key(
             set_fold(ui, false);
             refresh(client, ui)?;
         }
-        KeyCode::Char('e') => open_detail(client, ui)?,
-        KeyCode::Char('E') => start_rename(ui),
+        KeyCode::Char('o') => open_detail(client, ui)?,
+        KeyCode::Char('e') => start_rename(ui),
+        KeyCode::Char('E') => edit_title(terminal, client, ui)?,
         KeyCode::Char('d') => soft_delete_selected(client, ui)?,
         KeyCode::Char('D') => start_hard_delete(ui),
         KeyCode::Char('c') => show_comments(client, ui)?,
@@ -982,17 +1033,90 @@ fn start_rename(ui: &mut Ui) {
     let Some(row) = selected_row(ui).cloned() else {
         return;
     };
-    let Some(id) = row.id.clone() else {
-        ui.status = "no id; press a state key first, then rename".into();
+    let request = if row.is_chain || row.kind == NodeKind::Group {
+        Request::RenameTitle {
+            chain: row.chain,
+            line: row.line,
+            expected: row.text.clone(),
+            text: String::new(),
+        }
+    } else if let Some(id) = row.id {
+        Request::RenameTask {
+            id,
+            text: String::new(),
+        }
+    } else {
+        ui.status = "no id; press a state key first, then edit".into();
         return;
     };
-    if row.kind != NodeKind::Task {
-        ui.status = "only checkbox tasks can be renamed".into();
-        return;
+    ui.renaming = Some(RenameDraft {
+        request,
+        input: TitleInput::new(row.text),
+    });
+    ui.status = "edit title — Left/Right move, Home/End, Delete, Enter save, Esc cancel".into();
+}
+
+fn save_title(
+    client: &mut Client,
+    ui: &mut Ui,
+    draft: &mut RenameDraft,
+    text: &str,
+) -> RoadResult<bool> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(['\n', '\r']) {
+        ui.status = "title must be one non-empty line; edit not saved".into();
+        return Ok(false);
     }
-    let text = row.text.clone();
-    ui.renaming = Some((id, text));
-    ui.status = "rename — edit text, Enter save, Esc cancel".into();
+    match &mut draft.request {
+        Request::RenameTask { text: value, .. } | Request::RenameTitle { text: value, .. } => {
+            *value = text.into()
+        }
+        _ => unreachable!(),
+    }
+    match client.call(&draft.request) {
+        Ok(_) => {
+            ui.collapsed.clear();
+            refresh(client, ui)?;
+            ui.status = "title saved".into();
+            Ok(true)
+        }
+        Err(e) => {
+            ui.status = format!("error: {e}");
+            Ok(false)
+        }
+    }
+}
+
+fn edit_title(
+    terminal: &mut ratatui::DefaultTerminal,
+    client: &mut Client,
+    ui: &mut Ui,
+) -> RoadResult<()> {
+    start_rename(ui);
+    let Some(mut rename) = ui.renaming.take() else {
+        return Ok(());
+    };
+    let draft = match crate::editor::Draft::new(&rename.input.text) {
+        Ok(draft) => draft,
+        Err(e) => {
+            ui.status = format!("editor: {e}");
+            return Ok(());
+        }
+    };
+    ratatui::restore();
+    let edited = draft.edit();
+    *terminal = ratatui::init();
+    match edited {
+        Ok(Some(text)) => {
+            if !save_title(client, ui, &mut rename, &text)? {
+                rename.input = TitleInput::new(text.trim().replace(['\n', '\r'], " "));
+                ui.renaming = Some(rename);
+            }
+        }
+        Ok(None) => ui.status = "edit cancelled or unchanged".into(),
+        Err(e) => ui.status = format!("editor: {e}"),
+    }
+    Ok(())
 }
 
 /// Soft delete: mark the node [-] cancelled (recoverable).
@@ -2354,7 +2478,11 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                     "append a new ## topic chain at the end, with its first task",
                     true,
                 ),
-                ("E", "rename the task text (inline id preserved)", false),
+                (
+                    "e / E",
+                    "edit task/topic title inline / in default editor",
+                    false,
+                ),
                 ("d", "soft-delete: mark [-] cancelled (recoverable)", false),
                 (
                     "D",
@@ -2362,7 +2490,7 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                     true,
                 ),
                 (
-                    "e",
+                    "o",
                     "open/create the task detail note (in Obsidian / detail view)",
                     false,
                 ),
@@ -2481,14 +2609,20 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 Span::raw(draft.buf.clone()),
                 Span::styled("▏", Style::default().fg(Color::Blue)),
             ])
-        } else if let Some((_, typed)) = &ui.renaming {
+        } else if let Some(draft) = &ui.renaming {
+            let label = " edit: ";
+            let (text, column) = draft
+                .input
+                .visible(chunks[idx].width.saturating_sub(label.len() as u16) as usize);
+            if chunks[idx].width > label.len() as u16 {
+                f.set_cursor_position((
+                    chunks[idx].x + label.len() as u16 + column as u16,
+                    chunks[idx].y,
+                ));
+            }
             Line::from(vec![
-                Span::styled(
-                    " rename: ",
-                    Style::default().fg(Color::Black).bg(Color::Magenta),
-                ),
-                Span::raw(typed.clone()),
-                Span::styled("▏", Style::default().fg(Color::Magenta)),
+                Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+                Span::raw(text),
             ])
         } else {
             let typed = ui.composing.clone().unwrap_or_default();
@@ -2537,7 +2671,13 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
     if ui.renaming.is_some() {
         return vec![section_line(
             "RENAME",
-            &[("Enter", "save"), ("Esc", "cancel")],
+            &[
+                ("Left/Right", "move"),
+                ("Home/End", "jump"),
+                ("Del", "delete"),
+                ("Enter", "save"),
+                ("Esc", "cancel"),
+            ],
         )];
     }
     if ui.delete_confirm.is_some() {
@@ -2555,7 +2695,7 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                 "EDIT",
                 &[
                     ("a/A/T", "task/child/topic"),
-                    ("E", "rename"),
+                    ("e/E", "inline/editor"),
                     ("d/D", "cancel/delete"),
                 ],
             ),
@@ -2565,7 +2705,7 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                     ("Enter", "project"),
                     ("C", "coordinator"),
                     ("R", "direct run"),
-                    ("e", "detail"),
+                    ("o", "detail"),
                     ("c", "comments"),
                     ("?", "help"),
                     ("q", "quit"),
@@ -2753,6 +2893,69 @@ fn textwrap_lines(s: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::model::{Chain, Node, NodeId};
+
+    #[test]
+    fn inline_title_edits_at_cursor_with_unicode() {
+        let mut input = TitleInput::new("a中文z".into());
+        let key = |code| KeyEvent::new(code, event::KeyModifiers::NONE);
+        input.key(key(KeyCode::Left));
+        input.key(key(KeyCode::Left));
+        input.key(key(KeyCode::Char('新')));
+        assert_eq!(input.text, "a中新文z");
+        input.key(key(KeyCode::Delete));
+        assert_eq!(input.text, "a中新z");
+        input.key(key(KeyCode::Backspace));
+        assert_eq!(input.text, "a中z");
+        input.key(key(KeyCode::Home));
+        input.key(key(KeyCode::Backspace));
+        input.key(key(KeyCode::Char('>')));
+        assert_eq!(input.text, ">a中z");
+        input.key(key(KeyCode::End));
+        input.key(key(KeyCode::Right));
+        input.key(key(KeyCode::Delete));
+        input.key(key(KeyCode::Char('!')));
+        assert_eq!(input.text, ">a中z!");
+    }
+
+    #[test]
+    fn inline_title_scroll_keeps_cursor_visible() {
+        let mut input = TitleInput::new("0123456789中文".into());
+        let (visible, column) = input.visible(8);
+        assert_eq!(visible, "789中文");
+        assert_eq!(column, 7);
+        input.cursor = 2;
+        assert_eq!(input.visible(8), ("01234567".into(), 2));
+    }
+
+    #[test]
+    fn rename_selects_task_topic_and_group_targets() {
+        let mut ui = handoff_ui();
+        start_rename(&mut ui);
+        assert!(
+            matches!(&ui.renaming.as_ref().unwrap().request, Request::RenameTask { id, .. } if id == "r1")
+        );
+        ui.cursor = 0;
+        start_rename(&mut ui);
+        assert!(
+            matches!(&ui.renaming.as_ref().unwrap().request, Request::RenameTitle { chain, line: 0, expected, .. } if chain == "C" && expected == "C")
+        );
+        ui.cursor = 1;
+        start_rename(&mut ui);
+        assert!(
+            matches!(&ui.renaming.as_ref().unwrap().request, Request::RenameTitle { line: 1, expected, .. } if expected == "grp")
+        );
+    }
+
+    #[test]
+    fn title_editor_rejects_multiline_without_writing() {
+        let (mut client, server) = mock_client(vec![]);
+        let mut ui = handoff_ui();
+        start_rename(&mut ui);
+        let mut draft = ui.renaming.take().unwrap();
+        assert!(!save_title(&mut client, &mut ui, &mut draft, "two\nlines").unwrap());
+        assert!(!save_title(&mut client, &mut ui, &mut draft, "   ").unwrap());
+        server.join().unwrap();
+    }
 
     fn handoff_ui() -> Ui {
         Ui {

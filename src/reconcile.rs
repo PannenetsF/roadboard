@@ -422,6 +422,61 @@ pub fn ensure_all_ids(
     Ok(assigned.into_iter().map(|(_, id)| id).collect())
 }
 
+/// Rename a topic/group without touching its descendants or racing a live edit.
+pub fn rename_title(
+    gateway: &Gateway,
+    loaded: &Loaded,
+    chain: &str,
+    line: usize,
+    expected: &str,
+    text: &str,
+) -> RoadResult<()> {
+    let text = text.trim();
+    if text.is_empty()
+        || text.contains(['\n', '\r'])
+        || text.starts_with('#')
+        || text.starts_with('[')
+        || text.len() > 200
+    {
+        return Err(crate::RoadError::Other(
+            "title must be a single non-empty line (max 200 bytes), without leading # or [".into(),
+        ));
+    }
+    let section = loaded
+        .tree
+        .chains
+        .iter()
+        .find(|c| c.title == chain && (c.line == line || find_by_line(&c.children, line).is_some()))
+        .ok_or_else(|| crate::RoadError::Stale("topic changed; refresh and retry".into()))?;
+    let raw = loaded
+        .text
+        .lines()
+        .nth(line)
+        .ok_or_else(|| crate::RoadError::Stale("title line missing".into()))?;
+    let replacement = if section.line == line && section.title == expected {
+        format!("## {text}")
+    } else if let Some(node) = find_by_line(&section.children, line)
+        .filter(|n| n.kind == NodeKind::Group && n.text == expected)
+    {
+        let body = raw[node.indent.len()..]
+            .strip_prefix('-')
+            .unwrap_or("")
+            .trim_start();
+        let prefix_len = raw.len() - body.len();
+        format!("{}{text}{}", &raw[..prefix_len], &body[expected.len()..])
+    } else {
+        return Err(crate::RoadError::Stale(
+            "title changed; refresh and retry".into(),
+        ));
+    };
+    gateway.apply(&[Edit::ReplaceLine {
+        line,
+        expected: raw.into(),
+        text: replacement,
+    }])?;
+    Ok(())
+}
+
 /// Rename a node's visible text; bracket mark and trailing inline id preserved.
 pub fn rename_task(
     gateway: &crate::obsidian::Gateway,
@@ -431,8 +486,10 @@ pub fn rename_task(
     text: &str,
 ) -> RoadResult<()> {
     let text = text.trim();
-    if text.is_empty() {
-        return Err(crate::RoadError::Other("new text is empty".into()));
+    if text.is_empty() || text.contains(['\n', '\r']) || text.len() > 4096 {
+        return Err(crate::RoadError::Other(
+            "title must be a single non-empty line (max 4096 bytes)".into(),
+        ));
     }
     if loaded.tree.find(id).is_none() {
         return Err(crate::RoadError::NotFound(format!("node {id}")));

@@ -38,6 +38,12 @@ pub enum Edit {
     /// preserving indent, bracket mark, and trailing inline id. Id-based so a
     /// line shift can't make it hit the wrong bullet.
     ReplaceText { anchor: String, text: String },
+    /// Compare the complete source line before replacing a heading/group.
+    ReplaceLine {
+        line: usize,
+        expected: String,
+        text: String,
+    },
     /// Remove whole source lines (inclusive, any content). Batch in
     /// DESCENDING order; the caller computes the exact subtree range.
     RemoveLines { lines: Vec<usize> },
@@ -340,6 +346,18 @@ impl Gateway {
                     })?;
                     lines[idx] = replace_body_text(&lines[idx], text);
                 }
+                Edit::ReplaceLine {
+                    line,
+                    expected,
+                    text,
+                } => {
+                    if lines.get(*line) != Some(expected) {
+                        return Err(RoadError::Stale(
+                            "title moved or changed; refresh and retry".into(),
+                        ));
+                    }
+                    lines[*line] = text.clone();
+                }
                 Edit::RemoveLines { lines: targets } => {
                     for &i in targets {
                         if i >= lines.len() {
@@ -422,6 +440,16 @@ fn validate_edits(edits: &[Edit]) -> RoadResult<()> {
                 }
                 if text.trim().is_empty() || text.len() > 4096 {
                     return Err(RoadError::Gateway("replacement text empty/too long".into()));
+                }
+                continue;
+            }
+            Edit::ReplaceLine { expected, text, .. } => {
+                if text.is_empty()
+                    || text.len() > 4096
+                    || text.contains(['\n', '\r'])
+                    || expected.contains(['\n', '\r'])
+                {
+                    return Err(RoadError::Gateway("invalid replacement line".into()));
                 }
                 continue;
             }
@@ -777,6 +805,34 @@ mod tests {
         ] {
             assert_eq!(replace_body_text(line, new_text), expected, "line={line:?}");
         }
+    }
+
+    #[test]
+    fn replace_title_line_is_compare_and_set() {
+        let (_tmp, roadmap) = tmp_vault("## Old\n- [/] child  [[r1]]\n");
+        let gw = Gateway::new("obsidian", "v", &roadmap).unwrap();
+        gw.direct_apply(&[Edit::ReplaceLine {
+            line: 0,
+            expected: "## Old".into(),
+            text: "## New".into(),
+        }])
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&roadmap).unwrap(),
+            "## New\n- [/] child  [[r1]]\n"
+        );
+        let err = gw
+            .direct_apply(&[Edit::ReplaceLine {
+                line: 0,
+                expected: "## Old".into(),
+                text: "## Stale".into(),
+            }])
+            .unwrap_err();
+        assert!(matches!(err, RoadError::Stale(_)));
+        assert_eq!(
+            std::fs::read_to_string(&roadmap).unwrap(),
+            "## New\n- [/] child  [[r1]]\n"
+        );
     }
 
     #[test]

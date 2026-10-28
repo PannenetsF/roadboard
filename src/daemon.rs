@@ -261,6 +261,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::AddTask { .. } => 14,
         Request::EnsureAllIds => 15,
         Request::RenameTask { .. } => 16,
+        Request::RenameTitle { .. } => 30,
         Request::DeleteTask { .. } => 17,
         Request::SetDescription { .. } => 18,
         Request::PreviewPrompt { .. } => 19,
@@ -991,6 +992,17 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             )?;
             drop(store);
             Ok(serde_json::json!({"title": chain_title, "id": new_id}))
+        }
+
+        Request::RenameTitle {
+            chain,
+            line,
+            expected,
+            text,
+        } => {
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            crate::reconcile::rename_title(&app.gateway, &loaded, chain, *line, expected, text)?;
+            Ok(serde_json::json!({"renamed": text.trim()}))
         }
 
         Request::RenameTask { id, text } => {

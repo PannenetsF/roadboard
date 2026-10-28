@@ -82,6 +82,10 @@
           const idm = f.m[3].match(/^(.*?)\s*(\[\[r\d+(?:\|[^\]]*)?\]\])\s*$/s);
           const tail = idm ? idm[2] : "";
           lines[f.b] = f.m[1] + f.m[2] + "] " + op.text + (tail ? "  " + tail : "");
+        } else if (op.kind === "replace_line") {
+          if (lines[op.line] !== op.expected)
+            throw { name: "stale", message: "title moved or changed; refresh and retry" };
+          lines[op.line] = op.text;
         } else if (op.kind === "remove_lines") {
           const want = [...new Set(op.lines || [])].sort((a,b)=>b-a);
           for (const i of want) {
