@@ -439,6 +439,9 @@ struct HandoffView {
     /// Slug preselected from the node's resolved `project:` binding.
     bound_project: String,
     machine: Option<String>,
+    /// Saved enabled machines available for coordinator handoff. `None`
+    /// represents the local Herdr instance.
+    machines: Vec<MachineItem>,
     /// Persisted description, kept current after editing in either gate view.
     description: String,
     /// One-shot operator note for this handoff only.
@@ -1618,19 +1621,73 @@ fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         }
         Err(e) => ui.handoff.load_error = e.to_string(),
     }
+    // Load the machine catalog so an unbound task can explicitly target a
+    // remote Herdr machine instead of implicitly pretending every project is
+    // local.  Keep this after the project request for compatibility with
+    // older clients/tests that only provide a local project listing.
+    if let Ok(v) = client.call(&Request::RemoteStatus) {
+        ui.handoff.machines = serde_json::from_value(v["machines"].clone()).unwrap_or_default();
+    }
     ui.view = View::Handoff;
     ui.status = if ui.handoff.bound_project.is_empty() {
         format!(
-            "machine @{} · pick a project (j/k), Enter/y review · a description · i note · q cancel",
+            "machine @{} · m switch machine · pick a project (j/k), Enter/y review · a description · i note · q cancel",
             ui.handoff.machine.as_deref().unwrap_or("local")
         )
     } else {
         format!(
-            "machine @{} · bound project: {} · y/Enter review · a description · j/k pick another · i note · q cancel",
+            "machine @{} · bound project: {} · m switch machine · y/Enter review · a description · j/k pick another · i note · q cancel",
             ui.handoff.machine.as_deref().unwrap_or("local"),
             ui.handoff.bound_project
         )
     };
+    Ok(())
+}
+
+/// Cycle the handoff target through local and enabled remote Herdr machines,
+/// then reload the project list from that machine.
+fn cycle_handoff_machine(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let enabled: Vec<String> = ui
+        .handoff
+        .machines
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.label.clone())
+        .collect();
+    let next = match ui.handoff.machine.as_deref() {
+        None => enabled.first().cloned(),
+        Some(cur) => {
+            let pos = enabled.iter().position(|m| m == cur);
+            match pos {
+                Some(i) if i + 1 < enabled.len() => Some(enabled[i + 1].clone()),
+                _ => None,
+            }
+        }
+    };
+    ui.handoff.machine = next;
+    ui.handoff.cursor = 0;
+    ui.handoff.bound_project.clear();
+    ui.handoff.load_error.clear();
+    match client.call(&Request::ListProjects {
+        machine: ui.handoff.machine.clone(),
+    }) {
+        Ok(v) => {
+            ui.handoff.projects = serde_json::from_value(v["projects"].clone()).unwrap_or_default();
+            ui.status = format!(
+                "machine @{} · loaded {} projects · m switch machine · Enter/y review",
+                ui.handoff.machine.as_deref().unwrap_or("local"),
+                ui.handoff.projects.len()
+            );
+        }
+        Err(e) => {
+            ui.handoff.projects.clear();
+            ui.handoff.load_error = e.to_string();
+            ui.status = format!(
+                "machine @{} · project list failed: {e}",
+                ui.handoff.machine.as_deref().unwrap_or("local")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1658,6 +1715,7 @@ fn handle_handoff_key(
             let id = ui.handoff.id.clone();
             open_handoff_by_id(client, ui, &id)?;
         }
+        KeyCode::Char('m') => cycle_handoff_machine(client, ui)?,
         KeyCode::Char('a') => edit_gate_text(terminal, client, ui, false)?,
         KeyCode::Char('i') => edit_gate_text(terminal, client, ui, true)?,
         KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -2032,6 +2090,10 @@ fn handoff_lines(h: &HandoffView, width: usize, height: usize) -> Vec<Line<'stat
         Span::styled("Coordinator Project", bold),
         Span::styled(format!(" @{}", machine), dim),
     ]));
+    body.push(Line::from(Span::styled(
+        "m: switch target machine (local and enabled remotes)",
+        dim,
+    )));
     if !h.load_error.is_empty() {
         body.extend(handoff_excerpt("List failed", &h.load_error, "", width, 1));
         body.push(Line::from(
