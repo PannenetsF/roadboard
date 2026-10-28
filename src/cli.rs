@@ -426,10 +426,10 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             MachineCmd::List => with_daemon(&paths, |c| {
                 let v = c.call(&Request::RemoteStatus)?;
                 for m in v["machines"].as_array().cloned().unwrap_or_default() {
-                    let reach = if m["reachable"].as_bool().unwrap_or(false) {
-                        "reachable"
-                    } else {
-                        "OFFLINE "
+                    let reach = match m["reachable"].as_bool() {
+                        Some(true) => "reachable",
+                        Some(false) => "OFFLINE ",
+                        None => "unknown  ",
                     };
                     let enabled = if m["enabled"].as_bool().unwrap_or(true) {
                         ""
