@@ -2471,102 +2471,157 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
 
 fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
     if ui.composing.is_some() {
-        return vec![hint_line(&[("Enter", "save comment"), ("Esc", "cancel")])];
+        return vec![section_line(
+            "COMMENT",
+            &[("Enter", "save"), ("Esc", "cancel")],
+            Color::Green,
+        )];
     }
     if ui.adding.is_some() {
-        return vec![hint_line(&[("Enter", "add task"), ("Esc", "cancel")])];
+        return vec![section_line(
+            "NEW TASK",
+            &[("Enter", "add"), ("Esc", "cancel")],
+            Color::Yellow,
+        )];
     }
     if ui.renaming.is_some() {
-        return vec![hint_line(&[("Enter", "save rename"), ("Esc", "cancel")])];
+        return vec![section_line(
+            "RENAME",
+            &[("Enter", "save"), ("Esc", "cancel")],
+            Color::Magenta,
+        )];
     }
     if ui.delete_confirm.is_some() {
-        return vec![hint_line(&[
-            ("y", "confirm hard delete"),
-            ("other", "cancel"),
-        ])];
+        return vec![section_line(
+            "DELETE",
+            &[("y", "confirm hard delete"), ("other", "cancel")],
+            Color::Red,
+        )];
     }
 
     match ui.view {
         View::Tree => vec![
-            hint_line(&[
-                ("j/k", "move"),
-                ("h/l", "fold"),
-                ("Space > / ! v x -", "state"),
-                ("f", "filter"),
-            ]),
-            hint_line(&[
-                ("Enter", "project"),
-                ("C", "coordinator"),
-                ("a/A/T", "task/child/topic"),
-                ("E", "rename"),
-                ("d/D", "cancel/delete"),
-            ]),
-            hint_line(&[
-                ("e", "detail"),
-                ("c", "comments"),
-                ("R", "direct run"),
-                ("?", "help"),
-                ("q", "quit"),
-            ]),
+            section_line(
+                "NAV",
+                &[("j/k", "move"), ("h/l", "fold"), ("f", "filter")],
+                Color::Cyan,
+            ),
+            section_line(
+                "STATE",
+                &[("Space > / ! v x -", "mark"), ("f", "filter")],
+                Color::Yellow,
+            ),
+            section_line(
+                "EDIT",
+                &[
+                    ("a/A/T", "task/child/topic"),
+                    ("E", "rename"),
+                    ("d/D", "cancel/delete"),
+                ],
+                Color::Yellow,
+            ),
+            section_line(
+                "OPEN",
+                &[
+                    ("Enter", "project"),
+                    ("C", "coordinator"),
+                    ("R", "direct run"),
+                    ("e", "detail"),
+                    ("c", "comments"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ],
+                Color::Blue,
+            ),
         ],
-        View::Detail => vec![hint_line(&[
-            ("j/k", "scroll"),
-            ("r", "reload"),
-            ("q", "back"),
-        ])],
-        View::Comments => vec![hint_line(&[
-            ("c", "add comment"),
-            ("j/k", "scroll"),
-            ("r", "reload"),
-            ("q", "back"),
-        ])],
-        View::Confirm => vec![
-            hint_line(&[
-                ("j/k", "choose"),
-                ("a", "description"),
-                ("i", "note"),
-                ("b", "bind cwd"),
-                ("w", "pin space"),
-                ("m", "machine"),
-            ]),
-            hint_line(&[
-                ("y/Enter", "review prompt"),
+        View::Detail => vec![section_line(
+            "DETAIL",
+            &[("j/k", "scroll"), ("r", "reload"), ("q", "back")],
+            Color::Cyan,
+        )],
+        View::Comments => vec![section_line(
+            "COMMENTS",
+            &[
+                ("c", "add"),
+                ("j/k", "scroll"),
                 ("r", "reload"),
-                ("q", "cancel"),
-            ]),
+                ("q", "back"),
+            ],
+            Color::Green,
+        )],
+        View::Confirm => vec![
+            section_line(
+                "BIND",
+                &[
+                    ("j/k", "choose"),
+                    ("a", "description"),
+                    ("i", "note"),
+                    ("b", "bind cwd"),
+                    ("w", "pin space"),
+                    ("m", "machine"),
+                ],
+                Color::Cyan,
+            ),
+            section_line(
+                "SEND",
+                &[
+                    ("y/Enter", "review prompt"),
+                    ("r", "reload"),
+                    ("q", "cancel"),
+                ],
+                Color::Blue,
+            ),
         ],
         View::Handoff => vec![
-            hint_line(&[
-                ("j/k", "choose project"),
-                ("a", "description"),
-                ("i", "note"),
-            ]),
-            hint_line(&[
-                ("Enter/y", "review prompt"),
-                ("r", "reload"),
-                ("q", "cancel"),
-            ]),
+            section_line(
+                "PROJECT",
+                &[("j/k", "choose"), ("a", "description"), ("i", "note")],
+                Color::Cyan,
+            ),
+            section_line(
+                "SEND",
+                &[
+                    ("Enter/y", "review prompt"),
+                    ("r", "reload"),
+                    ("q", "cancel"),
+                ],
+                Color::Blue,
+            ),
         ],
         View::Prompt => vec![
-            hint_line(&[("j/k", "scroll"), ("a", "description"), ("i", "note")]),
-            hint_line(&[("y/Enter", "send"), ("r", "reload"), ("q/h", "back")]),
+            section_line(
+                "REVIEW",
+                &[("j/k", "scroll"), ("a", "description"), ("i", "note")],
+                Color::Cyan,
+            ),
+            section_line(
+                "SEND",
+                &[("y/Enter", "send"), ("r", "reload"), ("q/h", "back")],
+                Color::Blue,
+            ),
         ],
-        View::Help => vec![hint_line(&[("any key", "close help")])],
+        View::Help => vec![section_line("HELP", &[("any key", "close")], Color::Cyan)],
     }
 }
 
-fn hint_line(entries: &[(&str, &str)]) -> Line<'static> {
+fn section_line(title: &str, entries: &[(&str, &str)], color: Color) -> Line<'static> {
     let mut spans = Vec::new();
-    for (key, label) in entries {
+    spans.push(Span::styled(
+        format!(" {title:<8} "),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    ));
+    for (index, (key, label)) in entries.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+        }
         spans.push(Span::styled(
-            format!(" {key} "),
+            (*key).to_string(),
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::DarkGray)
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
-            format!(" {label}  "),
+            format!(" {label}"),
             Style::default().fg(Color::DarkGray),
         ));
     }
