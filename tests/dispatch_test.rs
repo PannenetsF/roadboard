@@ -373,6 +373,88 @@ fn tree_of(env: &Env) -> roadboard::model::Tree {
     roadboard::parser::parse(&std::fs::read_to_string(&env.roadmap).unwrap())
 }
 
+#[test]
+fn coordinator_handoff_creates_new_pane_before_mark_and_never_prompts_old() {
+    let _lock = ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = EnvGuard::new();
+    let env = setup();
+    guard.prepend_path(&env.bin_dir);
+    let root = env._tmp.path().join("projects");
+    std::fs::create_dir_all(root.join("alpha")).unwrap();
+    let hp = env.bin_dir.join("hp");
+    let opened = env._tmp.path().join("opened");
+    write_exec(
+        &hp,
+        &format!(
+            r#"#!/bin/sh
+[ "$3 $4 $5 $6" = 'open alpha --new --tab' ] || exit 1
+touch '{}'
+echo 'opened `alpha` in workspace ws (pane new)'
+"#,
+            opened.display()
+        ),
+    );
+    let log = env._tmp.path().join("handoff.log");
+    let herdr_bin = env.bin_dir.join("handoff-herdr");
+    write_exec(
+        &herdr_bin,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1 $2" = 'pane list' ]; then
+  if [ -f '{opened}' ]; then
+    printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"new","workspace_id":"ws","cwd":"{cwd}","agent":"claude","agent_status":"idle"}}]}}}}'
+  else printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"old","workspace_id":"ws","agent":"claude","agent_status":"working"}}]}}}}'; fi
+elif [ "$1 $2 $3" = 'agent prompt new' ]; then
+  printf '%s\n' "$4" > '{log}'
+  printf '%s\n' '{{"result":{{}}}}'
+else exit 1; fi
+"#,
+            opened = opened.display(),
+            cwd = root.join("alpha").display(),
+            log = log.display()
+        ),
+    );
+    guard.set("HERDR_PROJECTS_ROOT", root.to_str().unwrap());
+    guard.set("HERDR_PROJECTS_BIN", hp.to_str().unwrap());
+    let herdr = HerdrCli::new(herdr_bin.to_string_lossy());
+    let tree = tree_of(&env);
+    assert_eq!(
+        dispatcher(&env, &herdr)
+            .handoff_to_coordinator(&tree, "r1", "alpha", Some("one-shot note"))
+            .unwrap(),
+        "new"
+    );
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("one-shot note")
+    );
+    assert_eq!(
+        tree_of(&env).find("r1").unwrap().node.mark,
+        Some(roadboard::model::Mark::Started)
+    );
+    let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.body.contains("new") && c.body.contains("alpha"))
+    );
+
+    // A failed fresh launch must leave the task and its audit log untouched.
+    write_exec(&hp, "#!/bin/sh\nexit 1\n");
+    let before = std::fs::read_to_string(&env.roadmap).unwrap();
+    assert!(
+        dispatcher(&env, &herdr)
+            .handoff_to_coordinator(&tree_of(&env), "r1", "alpha", None)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&env.roadmap).unwrap(), before);
+    assert_eq!(
+        env.store.lock().unwrap().list_comments("r1").unwrap().len(),
+        comments.len()
+    );
+}
+
 fn dispatcher<'e>(env: &'e Env, herdr: &'e HerdrCli) -> Dispatcher<'e> {
     Dispatcher {
         cfg: &env.cfg,

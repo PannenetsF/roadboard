@@ -87,15 +87,15 @@ pub enum Request {
     /// Active herdr-projects projects (for the coordinator-handoff picker).
     ListProjects,
     /// Bind a node to a herdr-projects slug (frontmatter `project:`); the node
-    /// is then handed to that project's registered coordinator instead of
+    /// is then handed to a fresh coordinator in that project instead of
     /// spawning a road-rN agent. Empty string clears the binding.
     BindProject {
         id: String,
         project: String,
     },
     /// Hand a node off to a herdr-projects coordinator: build the same prompt a
-    /// dispatch would send, deliver it via `herdr-projects coordinator prompt`,
-    /// and mark the node started. No run row, no spawned agent.
+    /// dispatch would send, create a fresh coordinator via `open --new --tab`,
+    /// send only to its new pane, and mark the node started. No run row.
     HandoffToCoordinator {
         id: String,
         /// Target project slug; None uses the node's resolved `project:` binding.

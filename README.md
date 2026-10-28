@@ -230,12 +230,13 @@ uses. Consequences worth knowing:
 
 ## Coordinator handoff (herdr-projects)
 
-Instead of spawning a fresh `road-rN` agent, a node can be sent as a chat
-message to an already-running **herdr-projects coordinator** — the coordinator
-then does the work through its normal threads/worktrees/PR flow.
+Each project handoff starts a **new herdr-projects coordinator** in a new
+tab/pane with a fresh agent session. Existing coordinator conversations are
+never reused. The new coordinator uses the project's configured profile and
+normal threads/worktrees/PR flow.
 
 - TUI: `C` on a task → pick a project (`j/k`) → review the assembled message →
-  `y` sends it to the project's registered `hpc-<slug>` coordinator.
+  `y` creates a new coordinator and sends the task only to that new pane.
 - The target project binds like cwd: detail-note frontmatter
   `project: <slug>` on the node or any ancestor, so a whole subtree can default
   to one project. Picking a row in the `C` gate writes that binding.
@@ -244,8 +245,10 @@ then does the work through its normal threads/worktrees/PR flow.
   protocol — a coordinator must not call `roadboard done`; there is no run).
 - After successful delivery the node flips to `[/]` started and a sidecar
   comment records the handoff. The later `?`/`x` transition stays the human's.
-- Delivery is fail-closed: a missing coordinator, dead plugin or bad slug
-  errors out before any roadmap mark changes.
+- Delivery is fail-closed: launch failure, an unready/incorrect new pane, a dead
+  plugin or a bad slug errors out before any roadmap mark changes; it never
+  falls back to an existing coordinator. A new pane may remain open on error
+  for inspection. Preview alone creates nothing.
 - CLI: `roadboard projects`, `roadboard bind-project r12 lagrange-system`,
   `roadboard handoff r12 [--project slug] [--note '…']`,
   `roadboard preview r12 --coordinator`.

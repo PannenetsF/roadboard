@@ -380,19 +380,15 @@ impl<'a> Dispatcher<'a> {
         Ok((built.prompt, built.system))
     }
 
-    /// Hand a node off to a herdr-projects **coordinator** instead of
-    /// spawning a road-rN agent. Builds the same task prompt a dispatch would
-    /// send (minus the run-protocol trailer) and delivers it via
-    /// `herdr-projects coordinator prompt`. The node flips to started and a
-    /// user comment records the handoff; no run row is created — the human
-    /// owns the later state transition when the coordinator reports back.
+    /// Start a fresh project coordinator in its own tab and deliver the task.
+    /// No roadboard run is created: the human owns the later state transition.
     pub fn handoff_to_coordinator(
         &self,
         tree: &Tree,
         id: &str,
         project: &str,
         operator_note: Option<&str>,
-    ) -> RoadResult<()> {
+    ) -> RoadResult<String> {
         let r = tree
             .find(id)
             .ok_or_else(|| RoadError::NotFound(id.into()))?;
@@ -406,8 +402,7 @@ impl<'a> Dispatcher<'a> {
                 "invalid project slug {project:?}"
             )));
         }
-        // The CLI call happens BEFORE any vault mutation: a missing coordinator
-        // or a dead plugin must leave the node untouched.
+        // The new-session launch and prompt must succeed before any vault mutation.
         let description =
             crate::details::read_description(&crate::paths::detail_path(&self.cfg.path, id));
         let comments: Vec<(String, String)> = {
@@ -428,7 +423,7 @@ impl<'a> Dispatcher<'a> {
             comments: &comments,
         })
         .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
-        crate::projects::coordinator_prompt(project, &prompt)?;
+        let pane = crate::projects::coordinator_new(project, &prompt, self.herdr)?;
 
         // Delivery succeeded: mark the node started (never resurrect a human
         // final verdict), and leave an audit comment in the sidecar.
@@ -448,10 +443,10 @@ impl<'a> Dispatcher<'a> {
                 id,
                 None,
                 "human",
-                &format!("handed off to herdr-projects coordinator `{project}`"),
+                &format!("handed off to new herdr-projects coordinator `{project}` in pane {pane}"),
             );
         }
-        Ok(())
+        Ok(pane)
     }
 
     /// Shared prompt assembly: the detail's `## Description` (read from disk),

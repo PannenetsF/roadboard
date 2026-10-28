@@ -73,7 +73,7 @@ pub enum Cmd {
         #[arg(long)]
         coordinator: bool,
     },
-    /// Hand a node off to a herdr-projects coordinator (no agent is spawned).
+    /// Start a fresh project coordinator in a new pane and send it this node.
     Handoff {
         id: String,
         /// Target project slug; defaults to the node's resolved `project:` binding.

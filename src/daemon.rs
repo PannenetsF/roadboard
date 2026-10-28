@@ -828,9 +828,11 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 catalog: None,
                 ssh: None,
             };
-            disp.handoff_to_coordinator(&loaded.tree, id, &project, note)?;
+            let pane = disp.handoff_to_coordinator(&loaded.tree, id, &project, note)?;
             crate::events::run_update();
-            Ok(serde_json::json!({"id": id, "project": project, "handed_off": true}))
+            Ok(
+                serde_json::json!({"id": id, "project": project, "handed_off": true, "pane_id": pane}),
+            )
         }
 
         Request::RemoteStatus => {

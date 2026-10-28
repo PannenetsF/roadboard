@@ -428,7 +428,7 @@ struct MachineItem {
 }
 
 /// Coordinator-handoff gate: pick a herdr-projects project, optionally add a
-/// one-shot note, review the prompt, send via `coordinator prompt`.
+/// one-shot note, review the prompt, start a fresh coordinator in a new tab.
 #[derive(Default, Clone)]
 struct HandoffView {
     id: String,
@@ -1751,8 +1751,10 @@ fn do_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     ui.view = View::Tree;
     ui.handoff.note.clear();
     match res {
-        Ok(_) => {
-            ui.status = format!("handoff {id} → coordinator `{project}`; node marked [/]");
+        Ok(v) => {
+            let pane = v["pane_id"].as_str().unwrap_or("?");
+            ui.status =
+                format!("handoff {id} → NEW coordinator `{project}` ({pane}); node marked [/]");
             refresh(client, ui)?;
         }
         Err(e) => ui.status = format!("error: {e}"),
@@ -1997,7 +1999,7 @@ fn handoff_lines(h: &HandoffView, width: usize, height: usize) -> Vec<Line<'stat
         note_limit,
     ));
     body.push(Line::from(Span::styled(
-        "Enter/y reviews the full prompt before sending.",
+        "Enter/y: review, then NEW coordinator pane/session.",
         dim,
     )));
     body.push(Line::from(""));
@@ -2144,7 +2146,10 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
         View::Prompt => {
             let (mode_label, action_label) = match ui.preview_mode {
                 PreviewMode::Dispatch => ("dispatch", "y/Enter dispatches"),
-                PreviewMode::Handoff => ("coordinator handoff", "y/Enter sends to coordinator"),
+                PreviewMode::Handoff => (
+                    "new coordinator session",
+                    "y/Enter creates a new pane + sends",
+                ),
             };
             let title = format!(
                 " review prompt {} ({}) — {} · q back ",
@@ -2497,7 +2502,7 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 ("c", "comments view; press c there to add a comment", false),
                 (
                     "C",
-                    "hand off to a herdr-projects coordinator pane (no agent spawned)",
+                    "start a fresh project coordinator in a new pane/session",
                     true,
                 ),
                 (

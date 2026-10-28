@@ -384,13 +384,13 @@ impl HerdrCli {
 }
 
 #[derive(Clone, Debug, Default)]
-struct ProcOutput {
-    status: std::process::ExitStatus,
-    stdout: String,
-    stderr: String,
+pub(crate) struct ProcOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
-fn wait_output(cmd: &mut Command, timeout: Duration) -> RoadResult<ProcOutput> {
+pub(crate) fn wait_output(cmd: &mut Command, timeout: Duration) -> RoadResult<ProcOutput> {
     // Hard timeout: a stalled herdr CLI (e.g. `pane list` over a wedged ssh
     // ControlMaster) must not hang the remote settle loop past its deadline.
     // Killing the CLI is safe — it only reads; it never mutates state itself.

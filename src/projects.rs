@@ -1,11 +1,11 @@
 //! Bridge to the herdr-projects plugin CLI (`hp` / `herdr-projects`).
 //!
-//! Roadboard can hand a node off to an already-running herdr-projects
-//! **coordinator** instead of spawning its own `road-rN` agent. The bridge is
+//! Each handoff starts a fresh herdr-projects **coordinator** in a new tab
+//! instead of appending to an existing conversation. The bridge is
 //! CLI-only by design (mirrors `HerdrCli`):
 //! - `herdr-projects --root <root> list`           — pick the target project
-//! - `herdr-projects coordinator prompt <slug> --text-file -` — deliver the
-//!   assembled task text to that project's registered coordinator pane
+//! - `herdr-projects open <slug> --new --tab` — create a fresh coordinator
+//! - `herdr agent prompt <new-pane> <text>` — deliver only to that new pane
 //!
 //! The binary is discovered the same way the nix-hm popup launchers discover
 //! it: `$HERDR_PROJECTS_BIN`, then `~/.local/bin/herdr-projects`, then the
@@ -14,9 +14,8 @@
 //! `~/.local/bin` link does), then PATH.
 //! The projects root is `$HERDR_PROJECTS_ROOT` or `~/.herdr-projects`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::error::{RoadError, RoadResult};
 
@@ -93,7 +92,9 @@ fn newest_build(cfg: &Path) -> Option<PathBuf> {
     ];
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for pattern in globs {
-        let Some(pat) = pattern.to_str() else { continue };
+        let Some(pat) = pattern.to_str() else {
+            continue;
+        };
         for cand in glob_paths(pat) {
             if cand.is_file() {
                 let mtime = std::fs::metadata(&cand).and_then(|m| m.modified()).ok();
@@ -153,7 +154,9 @@ fn glob_seg_matches(pattern: &str, name: &str) -> bool {
     }
     let mut rest = &name[first.len()..name.len() - last.len()];
     for chunk in &chunks[1..chunks.len() - 1] {
-        let Some(at) = rest.find(chunk) else { return false };
+        let Some(at) = rest.find(chunk) else {
+            return false;
+        };
         rest = &rest[at + chunk.len()..];
     }
     true
@@ -219,45 +222,107 @@ pub(crate) fn parse_list(stdout: &str) -> RoadResult<Vec<ProjectItem>> {
     Ok(items)
 }
 
-/// Deliver `text` to the registered coordinator of project `slug` (non-zero
-/// exit — notably "no coordinator running" — surfaces as an error). The text
-/// travels over stdin (`--text-file -`), never as an argv interpolation.
-pub fn coordinator_prompt(slug: &str, text: &str) -> RoadResult<()> {
+/// Create a fresh coordinator and address only the pane returned by that open.
+/// Never use `coordinator prompt`: its most-recently-active selection can send
+/// this task into an unrelated, already-running coordinator conversation.
+pub fn coordinator_new(
+    slug: &str,
+    text: &str,
+    herdr: &crate::herdr_cli::HerdrCli,
+) -> RoadResult<String> {
     if !valid_slug(slug) {
         return Err(RoadError::Other(format!("invalid project slug {slug:?}")));
     }
-    let Some(b) = bin() else {
-        return Err(RoadError::Other(
-            "herdr-projects binary not found (set HERDR_PROJECTS_BIN or install it to ~/.local/bin)"
-                .into(),
-        ));
+    let b = bin().ok_or_else(|| RoadError::Other(
+        "herdr-projects binary not found (set HERDR_PROJECTS_BIN or install it to ~/.local/bin)".into(),
+    ))?;
+    let root = root();
+    let project_dir = root.join(slug).canonicalize()?;
+    // Follow the project's session, not the pane that originally spawned the
+    // long-lived roadboard daemon. Read only the socket, never a target pane.
+    let record_path = root.join(slug).join(".state/coordinator.json");
+    let socket = if record_path.exists() {
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(record_path)?)?;
+        record["socket"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    } else {
+        None
     };
-    let mut child = Command::new(&b)
-        .arg("--root")
-        .arg(root())
-        .arg("coordinator")
-        .arg("prompt")
-        .arg(slug)
-        .arg("--text-file")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
+    let mut target = herdr.clone();
+    target.machine = None;
+    target.socket = socket;
+    let before = target.panes(None)?;
+    let mut cmd = Command::new(b);
+    cmd.env_remove("HERDR_SOCKET_PATH")
+        .env_remove("HERDR_SESSION")
+        .args(["--root"])
+        .arg(&root)
+        .args(["open", slug, "--new", "--tab"]);
+    if let Some(socket) = &target.socket {
+        cmd.arg("--socket").arg(socket);
     }
-    let out = child.wait_with_output()?;
+    let out = crate::herdr_cli::wait_output(&mut cmd, std::time::Duration::from_secs(18))?;
     if !out.status.success() {
-        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if msg.is_empty() {
-            msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
         return Err(RoadError::Other(format!(
-            "coordinator prompt to {slug} failed: {msg}"
+            "new coordinator for {slug} failed: {} {}",
+            out.stderr.trim(),
+            out.stdout.trim()
         )));
     }
-    Ok(())
+    let prefix = format!("opened `{slug}` in workspace ");
+    let pane = out
+        .stdout
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(&prefix)?
+                .split_once(" (pane ")?
+                .1
+                .strip_suffix(')')
+        })
+        .filter(|pane| !pane.is_empty() && !before.iter().any(|p| p.pane_id == *pane))
+        .ok_or_else(|| {
+            RoadError::Other(
+                "plugin did not report a fresh coordinator pane; no prompt sent".into(),
+            )
+        })?
+        .to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    loop {
+        let panes = target.panes(None)?;
+        let new = panes.iter().find(|p| p.pane_id == pane).ok_or_else(|| {
+            RoadError::Other(format!(
+                "new coordinator pane {pane} disappeared; no prompt sent"
+            ))
+        })?;
+        if std::fs::canonicalize(&new.cwd).ok().as_ref() != Some(&project_dir) {
+            return Err(RoadError::Other(format!(
+                "new coordinator pane {pane} has unexpected cwd; no prompt sent"
+            )));
+        }
+        if new
+            .session_id()
+            .is_some_and(|session| before.iter().any(|p| p.session_id() == Some(session)))
+        {
+            return Err(RoadError::Other(format!(
+                "new pane {pane} reused an existing agent session; no prompt sent"
+            )));
+        }
+        if !new.agent.is_empty() && matches!(new.agent_status.as_str(), "idle" | "done" | "working")
+        {
+            target.agent_prompt_nowait(&pane, text)?;
+            return Ok(pane);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(RoadError::Other(format!(
+                "new coordinator pane {pane} is not ready ({}); task not sent, existing coordinators untouched",
+                new.agent_status
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 #[cfg(test)]
@@ -346,39 +411,117 @@ mod tests {
         }
     }
 
+    fn fresh_stubs(dir: &Path, mode: &str) -> crate::herdr_cli::HerdrCli {
+        use std::os::unix::fs::PermissionsExt;
+        let root = root();
+        std::fs::create_dir_all(root.join("alpha/.state")).unwrap();
+        std::fs::write(
+            root.join("alpha/.state/coordinator.json"),
+            serde_json::json!({"socket": "/test/project.sock", "pane_id": "old"}).to_string(),
+        )
+        .unwrap();
+        let plugin = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{dir}/log'
+[ "$1" = --root ] && shift 2
+if [ "$1" = list ]; then printf 'alpha\tactive\tWorking: 1\n'; exit 0; fi
+[ "$1 $2 $3 $4" = 'open alpha --new --tab' ] || exit 9
+[ '{mode}' = fail ] && exit 1
+touch '{dir}/opened'
+echo 'opened `alpha` in workspace ws (pane {reported})'
+"#,
+            dir = dir.display(),
+            reported = if mode == "old" { "old" } else { "new" }
+        );
+        let herdr = format!(
+            r#"#!/bin/sh
+printf 'socket=%s args=%s\n' "$HERDR_SOCKET_PATH" "$*" >> '{dir}/herdr.log'
+if [ "$1 $2" = 'pane list' ]; then
+  if [ -f '{dir}/opened' ]; then
+    printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"old","workspace_id":"ws","cwd":"{cwd}","agent":"claude","agent_status":"working","agent_session":{{"value":"old-session"}}}},{{"pane_id":"new","workspace_id":"ws","cwd":"{newcwd}","agent":"claude","agent_status":"{status}","agent_session":{{"value":"{session}"}}}}]}}}}'
+  else
+    printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"old","workspace_id":"ws","cwd":"{cwd}","agent":"claude","agent_status":"working","agent_session":{{"value":"old-session"}}}}]}}}}'
+  fi
+elif [ "$1 $2 $3" = 'agent prompt new' ]; then
+  [ '{mode}' = prompt_fail ] && exit 1
+  printf '%s\n' '{{"result":{{}}}}'
+else exit 9; fi
+"#,
+            dir = dir.display(),
+            cwd = root.join("alpha").display(),
+            newcwd = if mode == "wrong_cwd" {
+                "/".into()
+            } else {
+                root.join("alpha").to_string_lossy().into_owned()
+            },
+            session = if mode == "reused_session" {
+                "old-session"
+            } else {
+                "new-session"
+            },
+            status = if mode == "blocked" { "blocked" } else { "idle" }
+        );
+        let plugin_path = dir.join("hp-stub");
+        std::fs::write(&plugin_path, plugin).unwrap();
+        let path = dir.join("herdr-stub");
+        std::fs::write(&path, herdr).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::herdr_cli::HerdrCli::new(path.to_string_lossy())
+    }
+
     #[test]
-    fn list_and_prompt_go_through_the_stub() {
+    fn fresh_coordinator_uses_new_tab_and_targets_only_returned_pane() {
         with_stub_env(true, |dir| {
-            let items = list().unwrap();
-            assert_eq!(
-                items.iter().map(|i| i.slug.as_str()).collect::<Vec<_>>(),
-                ["alpha", "beta"]
-            );
-
-            coordinator_prompt("alpha", "hello coordinator").unwrap();
-
+            let herdr = fresh_stubs(dir.path(), "ok");
+            assert_eq!(list().unwrap()[0].slug, "alpha");
+            let text = "Task description\nOperator note: don't touch the old session";
+            assert_eq!(coordinator_new("alpha", text, &herdr).unwrap(), "new");
             let argv = std::fs::read_to_string(dir.path().join("log")).unwrap();
             assert!(
-                argv.contains("coordinator prompt alpha --text-file -"),
+                argv.contains("open alpha --new --tab --socket /test/project.sock"),
                 "{argv}"
             );
-            let stdin = std::fs::read_to_string(dir.path().join("log.in")).unwrap();
-            assert!(stdin.contains("hello coordinator"));
+            assert!(!argv.contains("coordinator prompt"), "{argv}");
+            let calls = std::fs::read_to_string(dir.path().join("herdr.log")).unwrap();
+            assert!(
+                calls.contains("socket=/test/project.sock args=agent prompt new Task description"),
+                "{calls}"
+            );
+            assert!(calls.contains(text));
+            assert!(!calls.contains("agent prompt old"));
         });
     }
 
     #[test]
-    fn prompt_failure_is_an_error() {
-        with_stub_env(false, |_| {
-            assert!(coordinator_prompt("alpha", "x").is_err());
-            assert!(coordinator_prompt("bad_slug", "x").is_err());
-        });
+    fn fresh_coordinator_fails_closed_without_fallback_to_old() {
+        for mode in [
+            "fail",
+            "old",
+            "wrong_cwd",
+            "blocked",
+            "reused_session",
+            "prompt_fail",
+        ] {
+            with_stub_env(true, |dir| {
+                let herdr = fresh_stubs(dir.path(), mode);
+                assert!(coordinator_new("alpha", "task", &herdr).is_err(), "{mode}");
+                assert!(coordinator_new("bad_slug", "task", &herdr).is_err());
+                let calls = std::fs::read_to_string(dir.path().join("herdr.log")).unwrap();
+                assert!(!calls.contains("agent prompt old"), "{mode}: {calls}");
+                if mode != "prompt_fail" {
+                    assert!(!calls.contains("agent prompt"), "{mode}: {calls}");
+                }
+            });
+        }
     }
 
     #[test]
     fn segment_glob_matching() {
         assert!(glob_seg_matches("herdr-projects", "herdr-projects"));
-        assert!(glob_seg_matches("herdr-projects-*", "herdr-projects-b1278ffb803c"));
+        assert!(glob_seg_matches(
+            "herdr-projects-*",
+            "herdr-projects-b1278ffb803c"
+        ));
         assert!(glob_seg_matches("herdr-projects-*", "herdr-projects-"));
         assert!(glob_seg_matches("*", "anything"));
         assert!(glob_seg_matches("h*0", "herdr-projects-b1278ffb803c-0"));
@@ -419,11 +562,13 @@ mod tests {
 
         // An unrelated plugin tree must not match.
         std::fs::create_dir_all(
-            cfg.path().join("plugins/github/herdr-portal-x/target/release"),
+            cfg.path()
+                .join("plugins/github/herdr-portal-x/target/release"),
         )
         .unwrap();
         std::fs::write(
-            cfg.path().join("plugins/github/herdr-portal-x/target/release/herdr-projects"),
+            cfg.path()
+                .join("plugins/github/herdr-portal-x/target/release/herdr-projects"),
             b"x",
         )
         .unwrap();
