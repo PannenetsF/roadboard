@@ -214,7 +214,10 @@ const SSH_OPTS: &[&str] = &[
 /// `%C` expands to a 40-hex-char hash, so length is judged on that expansion.
 fn control_path_for(control_dir: &Path, home: &str) -> String {
     let candidate = control_dir.join("cm-rb-%C");
-    if candidate.to_string_lossy().len().saturating_add(38) <= 100 {
+    // OpenSSH's Unix-domain socket limit is 104 bytes, but it may append
+    // implementation-specific suffix bytes while creating the master. Keep
+    // a generous margin rather than accepting paths near the limit.
+    if candidate.to_string_lossy().len().saturating_add(38) <= 72 {
         return candidate.to_string_lossy().into_owned();
     }
     PathBuf::from(home)
