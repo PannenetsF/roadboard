@@ -371,6 +371,8 @@ struct HandoffView {
     cursor: usize,
     /// Slug preselected from the node's resolved `project:` binding.
     bound_project: String,
+    /// Persisted description, kept current after editing in either gate view.
+    description: String,
     /// One-shot operator note for this handoff only.
     note: String,
     /// Non-empty when the plugin binary/list call failed (gate still opens so
@@ -1462,6 +1464,7 @@ fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     }) {
         Ok(v) => {
             ui.handoff.bound_project = v["project"].as_str().unwrap_or("").to_string();
+            ui.handoff.description = v["description"].as_str().unwrap_or("").to_string();
         }
         Err(e) => {
             ui.view = View::Tree;
@@ -1517,7 +1520,6 @@ fn handle_handoff_key(
             ui.handoff.cursor = ui.handoff.cursor.saturating_sub(1);
         }
         KeyCode::Char('r') => {
-            // Re-open to refresh the project list and bound project.
             let id = ui.handoff.id.clone();
             open_handoff_by_id(client, ui, &id)?;
         }
@@ -1557,8 +1559,24 @@ fn handle_handoff_key(
 fn open_handoff_by_id(client: &mut Client, ui: &mut Ui, id: &str) -> RoadResult<()> {
     // Drive open_handoff from the matching tree row.
     if let Some(idx) = ui.rows.iter().position(|r| r.id.as_deref() == Some(id)) {
+        let note = ui.handoff.note.clone();
+        let selected = ui
+            .handoff
+            .projects
+            .get(ui.handoff.cursor)
+            .map(|p| p.slug.clone());
         ui.cursor = idx;
         open_handoff(client, ui)?;
+        // Reload persisted data without discarding this send's draft/selection.
+        ui.handoff.note = note;
+        if let Some(pos) = ui
+            .handoff
+            .projects
+            .iter()
+            .position(|p| Some(&p.slug) == selected.as_ref())
+        {
+            ui.handoff.cursor = pos;
+        }
     }
     Ok(())
 }
@@ -1750,10 +1768,13 @@ fn apply_gate_text(
         }
         if let Err(e) = client.call(&Request::SetDescription {
             id: id.into(),
-            text,
+            text: text.clone(),
         }) {
             ui.status = format!("error: {e}");
             return Ok(());
+        }
+        if handoff {
+            ui.handoff.description = text.trim().to_string();
         }
     }
     if ui.view == View::Prompt {
@@ -1790,6 +1811,109 @@ fn mark_style(m: &Mark) -> Style {
             .add_modifier(Modifier::DIM),
         Mark::Unknown(_) => Style::default().fg(Color::White),
     }
+}
+
+/// Bound summaries by visual rows, not Markdown lines, to leave room for picking
+/// a project even when an editor saved a long paragraph or multiline note.
+fn handoff_excerpt(
+    label: &str,
+    text: &str,
+    empty: &str,
+    width: usize,
+    limit: usize,
+) -> Vec<Line<'static>> {
+    let value = if text.trim().is_empty() {
+        empty
+    } else {
+        text.trim()
+    };
+    let wrapped = wrap_visual(&format!("{label}: {value}"), width);
+    let truncated = wrapped.len() > limit;
+    wrapped
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(i, mut line)| {
+            if truncated && i + 1 == limit {
+                line = format!(
+                    "{}...",
+                    wrap_visual(&line, width.saturating_sub(3).max(1))[0]
+                );
+            }
+            Line::from(line)
+        })
+        .collect()
+}
+
+fn handoff_lines(h: &HandoffView, width: usize, height: usize) -> Vec<Line<'static>> {
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    let mut body = vec![Line::from(vec![
+        Span::styled("Project: ", bold),
+        Span::raw(if h.bound_project.is_empty() {
+            "(not bound; Enter selects below)".into()
+        } else {
+            h.bound_project.clone()
+        }),
+    ])];
+    let description_limit = (height.saturating_sub(7) / 2).clamp(1, 6);
+    body.extend(handoff_excerpt(
+        "Description [a]",
+        &h.description,
+        "(empty; press a to edit)",
+        width,
+        description_limit,
+    ));
+    let note_limit = height.saturating_sub(body.len() + 5).clamp(1, 3);
+    body.extend(handoff_excerpt(
+        "Note [i]",
+        &h.note,
+        "(none; one-shot instructions)",
+        width,
+        note_limit,
+    ));
+    body.push(Line::from(Span::styled(
+        "Enter/y reviews the full prompt before sending.",
+        dim,
+    )));
+    body.push(Line::from(""));
+    body.push(Line::from(Span::styled("Coordinator Project", bold)));
+    if !h.load_error.is_empty() {
+        body.extend(handoff_excerpt("List failed", &h.load_error, "", width, 1));
+        body.push(Line::from(
+            "Press r to retry; a bound project can still be previewed.",
+        ));
+    }
+    if h.projects.is_empty() {
+        if h.load_error.is_empty() {
+            body.push(Line::from(
+                "(no active projects; create one with P S-c, then r)",
+            ));
+        }
+    } else {
+        let count = height.saturating_sub(body.len()).max(1);
+        let start = h.cursor.saturating_sub(count.saturating_sub(1));
+        for (i, p) in h.projects.iter().enumerate().skip(start).take(count) {
+            let marker = if i == h.cursor {
+                ">"
+            } else if p.slug == h.bound_project {
+                "*"
+            } else {
+                " "
+            };
+            let row = format!(" {marker} {:<22}  {}", p.slug, p.summary);
+            let style = if i == h.cursor {
+                bold.add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            body.push(Line::from(Span::styled(
+                wrap_visual(&row, width)[0].clone(),
+                style,
+            )));
+        }
+    }
+    body
 }
 
 fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
@@ -1985,83 +2109,11 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
         View::Handoff => {
             let h = &ui.handoff;
             let title = format!(" handoff {} — choose coordinator project ", h.id);
-            let mut body: Vec<Line> = Vec::new();
-            if h.bound_project.is_empty() {
-                body.push(Line::from(Span::styled(
-                    "project: <not bound — Enter on a row binds it into the detail note>",
-                    Style::default().fg(Color::Yellow),
-                )));
-            } else {
-                body.push(Line::from(vec![
-                    Span::styled("project: ", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        h.bound_project.clone(),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        "  (from detail/ancestor frontmatter)",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]));
-            }
-            if h.note.is_empty() {
-                body.push(Line::from(Span::styled(
-                    "note: (none — press i for one-shot instructions)",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            } else {
-                body.push(Line::from(vec![
-                    Span::styled("note: ", Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(h.note.clone()),
-                    Span::styled("  (i to edit)", Style::default().fg(Color::DarkGray)),
-                ]));
-            }
-            body.push(Line::from(""));
-            if !h.load_error.is_empty() {
-                body.push(Line::from(Span::styled(
-                    format!("herdr-projects list failed: {}", h.load_error),
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )));
-                body.push(Line::from(Span::styled(
-                    "a bound project can still be used; fix the plugin and press r",
-                    Style::default().fg(Color::DarkGray),
-                )));
-                body.push(Line::from(""));
-            }
-            if h.projects.is_empty() && h.load_error.is_empty() {
-                body.push(Line::from(Span::styled(
-                    "(no active projects — create one in herdr with P S-c, then r)",
-                    Style::default().fg(Color::DarkGray),
-                )));
-            } else {
-                for (i, p) in h.projects.iter().enumerate() {
-                    let marker = if i == h.cursor {
-                        "▶"
-                    } else if p.slug == h.bound_project {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    let sty = if i == h.cursor {
-                        Style::default().bg(Color::DarkGray).fg(Color::Black)
-                    } else if p.slug == h.bound_project {
-                        Style::default().fg(Color::Cyan)
-                    } else {
-                        Style::default()
-                    };
-                    body.push(Line::from(Span::styled(
-                        format!(" {marker} {:<22} {}", p.slug, p.summary),
-                        sty,
-                    )));
-                }
-                body.push(Line::from(""));
-                body.push(Line::from(Span::styled(
-                    "j/k move · Enter/y review prompt (binds highlighted) · a description · i note · r reload · q cancel",
-                    Style::default().fg(Color::Green),
-                )));
-            }
+            let body = handoff_lines(
+                h,
+                chunks[0].width.saturating_sub(2) as usize,
+                chunks[0].height.saturating_sub(2) as usize,
+            );
             (title, body, (0, 0))
         }
         View::Confirm => {
@@ -2701,6 +2753,266 @@ fn textwrap_lines(s: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::model::{Chain, Node, NodeId};
+
+    fn handoff_ui() -> Ui {
+        Ui {
+            rows: flatten(&sample(), &HashSet::new(), Filter::All),
+            cursor: 2,
+            collapsed: HashSet::new(),
+            filter: Filter::All,
+            status: String::new(),
+            path: String::new(),
+            view: View::Tree,
+            scroll: 0,
+            tree_scroll: 0,
+            detail: DetailView::default(),
+            comments: Vec::new(),
+            composing: None,
+            adding: None,
+            adding_chain: None,
+            renaming: None,
+            delete_confirm: None,
+            id_prompt: None,
+            confirm: ConfirmView::default(),
+            handoff: HandoffView::default(),
+            preview_mode: PreviewMode::Dispatch,
+            preview: PreviewView::default(),
+        }
+    }
+
+    fn mock_client(
+        steps: Vec<(serde_json::Value, crate::protocol::Frame)>,
+    ) -> (Client, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("test.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client = Client::connect(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let _dir = dir;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (expected, reply) in steps {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                    expected
+                );
+                writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            }
+        });
+        (client, server)
+    }
+
+    fn rendered(ui: &mut Ui, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, ui)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn handoff_shows_saved_description_on_open() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        let (mut client, server) = mock_client(vec![
+            (
+                json!({"type": "resolve_binding", "id": "r1", "machine": null}),
+                Frame::ok(
+                    12,
+                    json!({"project": "learning", "description": "Saved task instructions"}),
+                ),
+            ),
+            (
+                json!({"type": "list_projects"}),
+                Frame::ok(
+                    26,
+                    json!({"projects": [{"slug": "learning", "summary": "active"}]}),
+                ),
+            ),
+        ]);
+        let mut ui = handoff_ui();
+        open_handoff(&mut client, &mut ui).unwrap();
+        server.join().unwrap();
+        let screen = rendered(&mut ui, 100, 24);
+        assert!(screen.contains("Saved task instructions"), "{screen}");
+    }
+
+    #[test]
+    fn handoff_description_edit_is_visible_immediately() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        let (mut client, server) = mock_client(vec![(
+            json!({"type": "set_description", "id": "r1", "text": "Updated instructions\nSecond paragraph"}),
+            Frame::ok(18, json!({"description_set": true})),
+        )]);
+        let mut ui = handoff_ui();
+        ui.view = View::Handoff;
+        ui.handoff.id = "r1".into();
+        ui.handoff.note = "Keep my staged note".into();
+        apply_gate_text(
+            &mut client,
+            &mut ui,
+            true,
+            false,
+            "r1",
+            "Updated instructions\nSecond paragraph".into(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        let screen = rendered(&mut ui, 100, 24);
+        assert!(screen.contains("Updated instructions"), "{screen}");
+        assert!(screen.contains("Second paragraph"), "{screen}");
+        assert!(screen.contains("Keep my staged note"), "{screen}");
+    }
+
+    #[test]
+    fn handoff_preview_edit_updates_return_gate_too() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        let (mut client, server) = mock_client(vec![
+            (
+                json!({"type": "set_description", "id": "r1", "text": "Edited in preview"}),
+                Frame::ok(18, json!({"description_set": true})),
+            ),
+            (
+                json!({"type": "preview_prompt", "id": "r1", "note": null, "coordinator": true}),
+                Frame::ok(19, json!({"prompt": "Prompt: Edited in preview"})),
+            ),
+        ]);
+        let mut ui = handoff_ui();
+        ui.view = View::Prompt;
+        ui.preview_mode = PreviewMode::Handoff;
+        ui.handoff.id = "r1".into();
+        apply_gate_text(
+            &mut client,
+            &mut ui,
+            true,
+            false,
+            "r1",
+            "Edited in preview".into(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(ui.preview.prompt.contains("Edited in preview"));
+        ui.view = View::Handoff;
+        assert!(rendered(&mut ui, 100, 24).contains("Edited in preview"));
+    }
+
+    #[test]
+    fn handoff_failed_description_save_keeps_old_text() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        let (mut client, server) = mock_client(vec![(
+            json!({"type": "set_description", "id": "r1", "text": "Rejected edit"}),
+            Frame::err(18, "failed", "write refused"),
+        )]);
+        let mut ui = handoff_ui();
+        ui.view = View::Handoff;
+        ui.handoff.description = "Previously saved".into();
+        apply_gate_text(
+            &mut client,
+            &mut ui,
+            true,
+            false,
+            "r1",
+            "Rejected edit".into(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(ui.handoff.description, "Previously saved");
+        assert!(ui.status.contains("write refused"));
+    }
+
+    #[test]
+    fn handoff_long_text_keeps_selected_project_visible() {
+        let mut ui = handoff_ui();
+        ui.view = View::Handoff;
+        ui.handoff.description = "Long description with 中文 wrapping. ".repeat(200);
+        ui.handoff.note = "First note line\nSecond note line\n".repeat(30);
+        ui.handoff.projects = (0..50)
+            .map(|i| ProjectItem {
+                slug: format!("project-{i}"),
+                summary: "active".into(),
+            })
+            .collect();
+        ui.handoff.cursor = 49;
+        for (width, height) in [(100, 24), (60, 16)] {
+            let screen = rendered(&mut ui, width, height);
+            assert!(screen.contains("Description [a]"), "{screen}");
+            assert!(screen.contains("Note [i]"), "{screen}");
+            assert!(screen.contains("..."), "{screen}");
+            assert!(screen.contains("> project-49"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn handoff_empty_description_shows_edit_hint() {
+        let mut ui = handoff_ui();
+        ui.view = View::Handoff;
+        let screen = rendered(&mut ui, 100, 24);
+        assert!(
+            screen.contains("Description [a]: (empty; press a to edit)"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn handoff_reload_refreshes_description_and_preserves_draft() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        let (mut client, server) = mock_client(vec![
+            (
+                json!({"type": "resolve_binding", "id": "r1", "machine": null}),
+                Frame::ok(
+                    12,
+                    json!({"project": "first", "description": "External update"}),
+                ),
+            ),
+            (
+                json!({"type": "list_projects"}),
+                Frame::ok(
+                    26,
+                    json!({"projects": [{"slug": "second"}, {"slug": "first"}]}),
+                ),
+            ),
+        ]);
+        let mut ui = handoff_ui();
+        ui.handoff.projects = vec![ProjectItem {
+            slug: "second".into(),
+            summary: String::new(),
+        }];
+        apply_gate_text(
+            &mut client,
+            &mut ui,
+            true,
+            true,
+            "r1",
+            "Staged note\nSecond line".into(),
+        )
+        .unwrap();
+        open_handoff_by_id(&mut client, &mut ui, "r1").unwrap();
+        server.join().unwrap();
+        assert_eq!(ui.handoff.description, "External update");
+        assert_eq!(ui.handoff.note, "Staged note\nSecond line");
+        assert_eq!(ui.handoff.projects[ui.handoff.cursor].slug, "second");
+        let screen = rendered(&mut ui, 100, 24);
+        assert!(screen.contains("External update"), "{screen}");
+        assert!(screen.contains("Second line"), "{screen}");
+    }
 
     fn task(id: Option<&str>, line: usize, text: &str, mark: Mark, children: Vec<Node>) -> Node {
         Node {
