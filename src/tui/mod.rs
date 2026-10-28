@@ -1794,10 +1794,11 @@ fn mark_style(m: &Mark) -> Style {
 
 fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
     let area = f.area();
-    // Body + persistent legend + one-line status (+ composition line).
+    let legend_lines = legend_lines(ui);
+    // Body + persistent key legend + one-line status (+ composition line).
     let mut constraints = vec![
         Constraint::Min(1),
-        Constraint::Length(1),
+        Constraint::Length(legend_lines.len() as u16),
         Constraint::Length(1),
     ];
     if ui.composing.is_some()
@@ -2457,36 +2458,119 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
     )));
     f.render_widget(status, chunks[status_idx]);
 
-    // Persistent key legend (dim), so users always see what state keys do.
-    let legend_text = if ui.composing.is_some() {
-        "Enter save comment · Esc cancel".to_string()
-    } else if ui.adding.is_some() {
-        "Enter add task · Esc cancel".to_string()
-    } else if ui.renaming.is_some() {
-        "Enter save rename · Esc cancel".to_string()
-    } else if ui.delete_confirm.is_some() {
-        "y confirm hard delete · any other key cancels".to_string()
-    } else {
-        match ui.view {
-            View::Tree => "state:Space > / ! v x - | f filter | a task A child T topic | C coordinator | E rename d cancel D delete | e detail c comments Enter/C project · R direct run ? help q".to_string(),
-            View::Detail => "j/k scroll · r reload · q back".to_string(),
-            View::Comments => "c add comment · j/k scroll · r reload · q back".to_string(),
-            View::Confirm => "y review prompt · a description · i note · j/k choose · w pin space · b bind cwd · m machine · e edit · r reload · q cancel".to_string(),
-            View::Handoff => "j/k choose project · Enter/y review prompt · a description · i note · r reload · q cancel".to_string(),
-            View::Prompt => "y/Enter SEND · i note · a description · j/k scroll · r reload · q/h back".to_string(),
-            View::Help => "any key closes help".to_string(),
-        }
-    };
-    let legend = Paragraph::new(Line::from(Span::styled(
-        legend_text,
-        Style::default().fg(Color::DarkGray),
-    )));
+    // Persistent key legend stays visible, but is grouped into short rows so
+    // the popup remains readable instead of becoming one dense status string.
+    let legend = Paragraph::new(legend_lines);
     f.render_widget(legend, chunks[1]);
 
     // Modal cold-start id prompt drawn over everything.
     if let Some(n) = ui.id_prompt {
         draw_id_prompt(f, area, n);
     }
+}
+
+fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
+    if ui.composing.is_some() {
+        return vec![hint_line(&[("Enter", "save comment"), ("Esc", "cancel")])];
+    }
+    if ui.adding.is_some() {
+        return vec![hint_line(&[("Enter", "add task"), ("Esc", "cancel")])];
+    }
+    if ui.renaming.is_some() {
+        return vec![hint_line(&[("Enter", "save rename"), ("Esc", "cancel")])];
+    }
+    if ui.delete_confirm.is_some() {
+        return vec![hint_line(&[
+            ("y", "confirm hard delete"),
+            ("other", "cancel"),
+        ])];
+    }
+
+    match ui.view {
+        View::Tree => vec![
+            hint_line(&[
+                ("j/k", "move"),
+                ("h/l", "fold"),
+                ("Space > / ! v x -", "state"),
+                ("f", "filter"),
+            ]),
+            hint_line(&[
+                ("Enter", "project"),
+                ("C", "coordinator"),
+                ("a/A/T", "task/child/topic"),
+                ("E", "rename"),
+                ("d/D", "cancel/delete"),
+            ]),
+            hint_line(&[
+                ("e", "detail"),
+                ("c", "comments"),
+                ("R", "direct run"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]),
+        ],
+        View::Detail => vec![hint_line(&[
+            ("j/k", "scroll"),
+            ("r", "reload"),
+            ("q", "back"),
+        ])],
+        View::Comments => vec![hint_line(&[
+            ("c", "add comment"),
+            ("j/k", "scroll"),
+            ("r", "reload"),
+            ("q", "back"),
+        ])],
+        View::Confirm => vec![
+            hint_line(&[
+                ("j/k", "choose"),
+                ("a", "description"),
+                ("i", "note"),
+                ("b", "bind cwd"),
+                ("w", "pin space"),
+                ("m", "machine"),
+            ]),
+            hint_line(&[
+                ("y/Enter", "review prompt"),
+                ("r", "reload"),
+                ("q", "cancel"),
+            ]),
+        ],
+        View::Handoff => vec![
+            hint_line(&[
+                ("j/k", "choose project"),
+                ("a", "description"),
+                ("i", "note"),
+            ]),
+            hint_line(&[
+                ("Enter/y", "review prompt"),
+                ("r", "reload"),
+                ("q", "cancel"),
+            ]),
+        ],
+        View::Prompt => vec![
+            hint_line(&[("j/k", "scroll"), ("a", "description"), ("i", "note")]),
+            hint_line(&[("y/Enter", "send"), ("r", "reload"), ("q/h", "back")]),
+        ],
+        View::Help => vec![hint_line(&[("any key", "close help")])],
+    }
+}
+
+fn hint_line(entries: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (key, label) in entries {
+        spans.push(Span::styled(
+            format!(" {key} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}  "),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize) {
