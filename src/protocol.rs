@@ -85,7 +85,10 @@ pub enum Request {
         machine: String,
     },
     /// Active herdr-projects projects (for the coordinator-handoff picker).
-    ListProjects,
+    ListProjects {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
     /// Bind a node to a herdr-projects slug (frontmatter `project:`); the node
     /// is then handed to a fresh coordinator in that project instead of
     /// spawning a road-rN agent. Empty string clears the binding.
@@ -103,6 +106,8 @@ pub enum Request {
         /// One-shot operator note (inlined as `## Operator note`).
         #[serde(default)]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
     },
     /// List saved herdr machines + reachability + cached remote base.
     RemoteStatus,

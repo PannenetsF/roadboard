@@ -28,7 +28,7 @@ use crate::store::Store;
 /// POSIX single-quote a word for one re-parse by the remote login shell:
 /// wrap in `'…'`, closing the quote around each embedded `'` as `'\''`.
 /// Byte-exact regardless of spaces, newlines or metacharacters.
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -225,6 +225,24 @@ fn control_path_for(control_dir: &Path, home: &str) -> String {
 }
 
 impl SshBridge {
+    pub fn projects_command(&self, m: &MachineRec, args: &[&str]) -> RoadResult<String> {
+        let path = "$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";
+        let mut script = format!("export PATH=\"{path}\"; exec herdr-projects");
+        for arg in args {
+            script.push(' ');
+            script.push_str(&crate::remote::sh_quote(arg));
+        }
+        self.sh(m, &script, &[], None)
+    }
+
+    pub fn projects_panes(
+        &self,
+        m: &MachineRec,
+        herdr: &HerdrCli,
+    ) -> RoadResult<Vec<crate::herdr_cli::Pane>> {
+        let hc = herdr.clone().with_machine(m.label.clone());
+        hc.panes(None)
+    }
     pub fn new(control_dir: PathBuf) -> Self {
         let wanted = {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());

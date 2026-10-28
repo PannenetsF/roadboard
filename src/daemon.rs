@@ -271,7 +271,7 @@ fn frame_id(req: &Request) -> u64 {
         Request::RemoteStatus => 23,
         Request::RemoteProvision { .. } => 24,
         Request::RemoteReap { .. } => 25,
-        Request::ListProjects => 26,
+        Request::ListProjects { .. } => 26,
         Request::BindProject { .. } => 27,
         Request::HandoffToCoordinator { .. } => 28,
         Request::AddChain { .. } => 29,
@@ -749,8 +749,9 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::json!({"id": id, "workspace": workspace.trim()}))
         }
 
-        Request::ListProjects => {
-            let items = crate::projects::list()?;
+        Request::ListProjects { machine } => {
+            let items =
+                crate::projects::list_for_machine(machine.as_deref(), &app.catalog, &app.ssh)?;
             Ok(serde_json::json!({
                 "projects": items.iter().map(|p| serde_json::json!({
                     "slug": p.slug, "summary": p.summary,
@@ -791,7 +792,12 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::json!({"id": id, "project": project}))
         }
 
-        Request::HandoffToCoordinator { id, project, note } => {
+        Request::HandoffToCoordinator {
+            id,
+            project,
+            note,
+            machine,
+        } => {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
             }
@@ -825,10 +831,11 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 herdr: &app.herdr,
                 gateway: &app.gateway,
                 store: &app.store,
-                catalog: None,
-                ssh: None,
+                catalog: Some(&app.catalog),
+                ssh: Some(&app.ssh),
             };
-            let pane = disp.handoff_to_coordinator(&loaded.tree, id, &project, note)?;
+            let pane =
+                disp.handoff_to_coordinator(&loaded.tree, id, &project, note, machine.as_deref())?;
             crate::events::run_update();
             Ok(
                 serde_json::json!({"id": id, "project": project, "handed_off": true, "pane_id": pane}),

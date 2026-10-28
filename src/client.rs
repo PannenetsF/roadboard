@@ -108,7 +108,7 @@ fn request_id(req: &Request) -> u64 {
         Request::RemoteStatus => 23,
         Request::RemoteProvision { .. } => 24,
         Request::RemoteReap { .. } => 25,
-        Request::ListProjects => 26,
+        Request::ListProjects { .. } => 26,
         Request::BindProject { .. } => 27,
         Request::HandoffToCoordinator { .. } => 28,
         Request::AddChain { .. } => 29,

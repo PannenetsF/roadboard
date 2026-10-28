@@ -196,6 +196,24 @@ pub fn list() -> RoadResult<Vec<ProjectItem>> {
     parse_list(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// List projects on a remote Herdr machine. The remote plugin owns the
+/// project root and coordinator registry; do not inspect the local root.
+pub fn list_for_machine(
+    machine: Option<&str>,
+    catalog: &crate::remote::MachineCatalog,
+    ssh: &crate::remote::SshBridge,
+) -> RoadResult<Vec<ProjectItem>> {
+    let Some(machine) = machine else {
+        return list();
+    };
+    let m = catalog.resolve(machine)?;
+    let out = ssh.projects_command(&m, &["list"])?;
+    if out.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    parse_list(&out)
+}
+
 pub(crate) fn parse_list(stdout: &str) -> RoadResult<Vec<ProjectItem>> {
     let mut items = Vec::new();
     for line in stdout.lines() {
@@ -228,10 +246,20 @@ pub(crate) fn parse_list(stdout: &str) -> RoadResult<Vec<ProjectItem>> {
 pub fn coordinator_new(
     slug: &str,
     text: &str,
+    machine: Option<&str>,
     herdr: &crate::herdr_cli::HerdrCli,
+    catalog: Option<&crate::remote::MachineCatalog>,
+    ssh: Option<&crate::remote::SshBridge>,
 ) -> RoadResult<String> {
     if !valid_slug(slug) {
         return Err(RoadError::Other(format!("invalid project slug {slug:?}")));
+    }
+    if let Some(machine) = machine {
+        let catalog =
+            catalog.ok_or_else(|| RoadError::Other("remote machine catalog unavailable".into()))?;
+        let ssh = ssh.ok_or_else(|| RoadError::Other("remote SSH bridge unavailable".into()))?;
+        let m = catalog.resolve(machine)?;
+        return coordinator_new_remote(slug, text, &m, herdr, ssh);
     }
     let b = bin().ok_or_else(|| RoadError::Other(
         "herdr-projects binary not found (set HERDR_PROJECTS_BIN or install it to ~/.local/bin)".into(),
@@ -322,6 +350,58 @@ pub fn coordinator_new(
             )));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn coordinator_new_remote(
+    slug: &str,
+    text: &str,
+    machine: &crate::herdr_cli::MachineRec,
+    herdr: &crate::herdr_cli::HerdrCli,
+    ssh: &crate::remote::SshBridge,
+) -> RoadResult<String> {
+    let remote_root = format!("$HOME/.herdr-projects/{slug}");
+    let before = ssh.projects_panes(machine, herdr)?;
+    let out = ssh.projects_command(machine, &["open", slug, "--new", "--tab"])?;
+    let prefix = format!("opened `{slug}` in workspace ");
+    let pane = out
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(&prefix)?
+                .split_once(" (pane ")?
+                .1
+                .strip_suffix(')')
+        })
+        .filter(|p| !before.iter().any(|x| x.pane_id == *p))
+        .ok_or_else(|| {
+            RoadError::Other("remote plugin did not report a fresh coordinator pane".into())
+        })?
+        .to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let panes = ssh.projects_panes(machine, herdr)?;
+        let p = panes.iter().find(|p| p.pane_id == pane).ok_or_else(|| {
+            RoadError::Other(format!("remote coordinator pane {pane} disappeared"))
+        })?;
+        if !p.cwd.starts_with("/")
+            || !p.cwd.ends_with(&format!("/.herdr-projects/{slug}")) && p.cwd != remote_root
+        {
+            return Err(RoadError::Other(format!(
+                "remote coordinator pane {pane} has unexpected cwd {}",
+                p.cwd
+            )));
+        }
+        if !p.agent.is_empty() && matches!(p.agent_status.as_str(), "idle" | "working" | "done") {
+            let hc = herdr.clone().with_machine(machine.label.clone());
+            hc.agent_prompt_nowait(&pane, text)?;
+            return Ok(pane);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(RoadError::Other(format!(
+                "remote coordinator pane {pane} is not ready"
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 
@@ -475,7 +555,10 @@ else exit 9; fi
             let herdr = fresh_stubs(dir.path(), "ok");
             assert_eq!(list().unwrap()[0].slug, "alpha");
             let text = "Task description\nOperator note: don't touch the old session";
-            assert_eq!(coordinator_new("alpha", text, &herdr).unwrap(), "new");
+            assert_eq!(
+                coordinator_new("alpha", text, None, &herdr, None, None).unwrap(),
+                "new"
+            );
             let argv = std::fs::read_to_string(dir.path().join("log")).unwrap();
             assert!(
                 argv.contains("open alpha --new --tab --socket /test/project.sock"),
@@ -504,8 +587,11 @@ else exit 9; fi
         ] {
             with_stub_env(true, |dir| {
                 let herdr = fresh_stubs(dir.path(), mode);
-                assert!(coordinator_new("alpha", "task", &herdr).is_err(), "{mode}");
-                assert!(coordinator_new("bad_slug", "task", &herdr).is_err());
+                assert!(
+                    coordinator_new("alpha", "task", None, &herdr, None, None).is_err(),
+                    "{mode}"
+                );
+                assert!(coordinator_new("bad_slug", "task", None, &herdr, None, None).is_err());
                 let calls = std::fs::read_to_string(dir.path().join("herdr.log")).unwrap();
                 assert!(!calls.contains("agent prompt old"), "{mode}: {calls}");
                 if mode != "prompt_fail" {

@@ -388,6 +388,7 @@ impl<'a> Dispatcher<'a> {
         id: &str,
         project: &str,
         operator_note: Option<&str>,
+        machine: Option<&str>,
     ) -> RoadResult<String> {
         let r = tree
             .find(id)
@@ -423,7 +424,14 @@ impl<'a> Dispatcher<'a> {
             comments: &comments,
         })
         .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
-        let pane = crate::projects::coordinator_new(project, &prompt, self.herdr)?;
+        let pane = crate::projects::coordinator_new(
+            project,
+            &prompt,
+            machine,
+            self.herdr,
+            self.catalog,
+            self.ssh,
+        )?;
 
         // Delivery succeeded: mark the node started (never resurrect a human
         // final verdict), and leave an audit comment in the sidecar.

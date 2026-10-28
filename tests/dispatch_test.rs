@@ -420,7 +420,7 @@ else exit 1; fi
     let tree = tree_of(&env);
     assert_eq!(
         dispatcher(&env, &herdr)
-            .handoff_to_coordinator(&tree, "r1", "alpha", Some("one-shot note"))
+            .handoff_to_coordinator(&tree, "r1", "alpha", Some("one-shot note"), None)
             .unwrap(),
         "new"
     );
@@ -445,7 +445,7 @@ else exit 1; fi
     let before = std::fs::read_to_string(&env.roadmap).unwrap();
     assert!(
         dispatcher(&env, &herdr)
-            .handoff_to_coordinator(&tree_of(&env), "r1", "alpha", None)
+            .handoff_to_coordinator(&tree_of(&env), "r1", "alpha", None, None)
             .is_err()
     );
     assert_eq!(std::fs::read_to_string(&env.roadmap).unwrap(), before);

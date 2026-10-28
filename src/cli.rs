@@ -337,12 +337,17 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             Ok(())
         }),
         Cmd::Handoff { id, project, note } => with_daemon(&paths, |c| {
-            let v = c.call(&Request::HandoffToCoordinator { id, project, note })?;
+            let v = c.call(&Request::HandoffToCoordinator {
+                id,
+                project,
+                note,
+                machine: None,
+            })?;
             println!("{v}");
             Ok(())
         }),
         Cmd::Projects => with_daemon(&paths, |c| {
-            let v = c.call(&Request::ListProjects)?;
+            let v = c.call(&Request::ListProjects { machine: None })?;
             println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(())
         }),

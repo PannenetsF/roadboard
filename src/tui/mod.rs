@@ -438,6 +438,7 @@ struct HandoffView {
     cursor: usize,
     /// Slug preselected from the node's resolved `project:` binding.
     bound_project: String,
+    machine: Option<String>,
     /// Persisted description, kept current after editing in either gate view.
     description: String,
     /// One-shot operator note for this handoff only.
@@ -1589,6 +1590,10 @@ fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         Ok(v) => {
             ui.handoff.bound_project = v["project"].as_str().unwrap_or("").to_string();
             ui.handoff.description = v["description"].as_str().unwrap_or("").to_string();
+            ui.handoff.machine = v["machine"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
         }
         Err(e) => {
             ui.view = View::Tree;
@@ -1597,7 +1602,9 @@ fn open_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         }
     }
     // Load active projects.
-    match client.call(&Request::ListProjects) {
+    match client.call(&Request::ListProjects {
+        machine: ui.handoff.machine.clone(),
+    }) {
         Ok(v) => {
             ui.handoff.projects = serde_json::from_value(v["projects"].clone()).unwrap_or_default();
             if let Some(pos) = ui
@@ -1747,6 +1754,7 @@ fn do_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
         id: id.clone(),
         project: Some(project.clone()),
         note: (!note.is_empty()).then(|| note.to_string()),
+        machine: ui.handoff.machine.clone(),
     });
     ui.view = View::Tree;
     ui.handoff.note.clear();
@@ -2507,7 +2515,7 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 ),
                 (
                     "Enter",
-                    "project picker — send to its registered coordinator",
+                    "project picker — send to a new coordinator session",
                     true,
                 ),
                 (
