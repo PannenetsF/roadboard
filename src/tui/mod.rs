@@ -2474,43 +2474,31 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
         return vec![section_line(
             "COMMENT",
             &[("Enter", "save"), ("Esc", "cancel")],
-            Color::Green,
         )];
     }
     if ui.adding.is_some() {
         return vec![section_line(
             "NEW TASK",
             &[("Enter", "add"), ("Esc", "cancel")],
-            Color::Yellow,
         )];
     }
     if ui.renaming.is_some() {
         return vec![section_line(
             "RENAME",
             &[("Enter", "save"), ("Esc", "cancel")],
-            Color::Magenta,
         )];
     }
     if ui.delete_confirm.is_some() {
         return vec![section_line(
             "DELETE",
             &[("y", "confirm hard delete"), ("other", "cancel")],
-            Color::Red,
         )];
     }
 
     match ui.view {
         View::Tree => vec![
-            section_line(
-                "NAV",
-                &[("j/k", "move"), ("h/l", "fold"), ("f", "filter")],
-                Color::Cyan,
-            ),
-            section_line(
-                "STATE",
-                &[("Space > / ! v x -", "mark"), ("f", "filter")],
-                Color::Yellow,
-            ),
+            section_line("NAV", &[("j/k", "move"), ("h/l", "fold"), ("f", "filter")]),
+            section_line("STATE", &[("Space > / ! v x -", "mark"), ("f", "filter")]),
             section_line(
                 "EDIT",
                 &[
@@ -2518,7 +2506,6 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                     ("E", "rename"),
                     ("d/D", "cancel/delete"),
                 ],
-                Color::Yellow,
             ),
             section_line(
                 "OPEN",
@@ -2531,13 +2518,11 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                     ("?", "help"),
                     ("q", "quit"),
                 ],
-                Color::Blue,
             ),
         ],
         View::Detail => vec![section_line(
             "DETAIL",
             &[("j/k", "scroll"), ("r", "reload"), ("q", "back")],
-            Color::Cyan,
         )],
         View::Comments => vec![section_line(
             "COMMENTS",
@@ -2547,7 +2532,6 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                 ("r", "reload"),
                 ("q", "back"),
             ],
-            Color::Green,
         )],
         View::Confirm => vec![
             section_line(
@@ -2560,7 +2544,6 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                     ("w", "pin space"),
                     ("m", "machine"),
                 ],
-                Color::Cyan,
             ),
             section_line(
                 "SEND",
@@ -2569,14 +2552,12 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                     ("r", "reload"),
                     ("q", "cancel"),
                 ],
-                Color::Blue,
             ),
         ],
         View::Handoff => vec![
             section_line(
                 "PROJECT",
                 &[("j/k", "choose"), ("a", "description"), ("i", "note")],
-                Color::Cyan,
             ),
             section_line(
                 "SEND",
@@ -2585,67 +2566,55 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                     ("r", "reload"),
                     ("q", "cancel"),
                 ],
-                Color::Blue,
             ),
         ],
         View::Prompt => vec![
             section_line(
                 "REVIEW",
                 &[("j/k", "scroll"), ("a", "description"), ("i", "note")],
-                Color::Cyan,
             ),
             section_line(
                 "SEND",
                 &[("y/Enter", "send"), ("r", "reload"), ("q/h", "back")],
-                Color::Blue,
             ),
         ],
-        View::Help => vec![section_line("HELP", &[("any key", "close")], Color::Cyan)],
+        View::Help => vec![section_line("HELP", &[("any key", "close")])],
     }
 }
 
-fn section_line(title: &str, entries: &[(&str, &str)], color: Color) -> Line<'static> {
-    let mut spans = Vec::new();
-    spans.push(Span::styled(
-        format!(" {title:<6} "),
+/// Use the terminal's own foreground/background rather than imposing a theme.
+/// Bold section labels and dim descriptions provide hierarchy on light and
+/// dark themes without relying on ANSI color names or RGB values.
+fn section_line(title: &str, entries: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!(" {title:<8} "),
         Style::default()
-            .fg(legend_accent(color))
+            .fg(Color::Reset)
             .add_modifier(Modifier::BOLD),
-    ));
+    )];
     for (index, (key, label)) in entries.iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled(
                 "  ·  ",
-                Style::default().fg(Color::Rgb(147, 161, 161)),
+                Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::DIM),
             ));
         }
         spans.push(Span::styled(
             (*key).to_string(),
             Style::default()
-                .fg(Color::Rgb(38, 70, 78))
+                .fg(Color::Reset)
                 .add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(
             format!(" {label}"),
-            Style::default().fg(Color::Rgb(88, 110, 117)),
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::DIM),
         ));
     }
     Line::from(spans)
-}
-
-/// ANSI bright colors are often low-contrast on light terminal themes. Keep
-/// the semantic category colors, but use a muted Solarized-compatible palette
-/// that remains legible on both light and dark backgrounds.
-fn legend_accent(color: Color) -> Color {
-    match color {
-        Color::Cyan => Color::Rgb(42, 110, 125),
-        Color::Yellow => Color::Rgb(164, 105, 18),
-        Color::Blue => Color::Rgb(35, 96, 145),
-        Color::Green => Color::Rgb(45, 112, 78),
-        Color::Magenta => Color::Rgb(125, 75, 125),
-        Color::Red => Color::Rgb(155, 60, 52),
-        _ => Color::Rgb(38, 70, 78),
-    }
 }
 
 fn draw_id_prompt(f: &mut ratatui::Frame, area: ratatui::layout::Rect, n: usize) {
