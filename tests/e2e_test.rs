@@ -194,6 +194,239 @@ fn ping_over_real_socket() {
 }
 
 #[test]
+fn coordinator_links_are_exposed_and_focus_only_the_saved_pane() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    assert_eq!(
+        client.call(&Request::GetTree).unwrap()["coordinator_handoffs"],
+        serde_json::json!([])
+    );
+    let error = client
+        .call(&Request::FocusCoordinator {
+            id: "r1".into(),
+            handoff_id: None,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("no saved coordinator"));
+    let store = roadboard::store::Store::open(&s.socket.with_file_name("roadboard.db")).unwrap();
+    store
+        .record_coordinator_handoff(
+            "r1",
+            "alpha",
+            &roadboard::projects::CoordinatorTarget {
+                pane_id: "w3:p1".into(),
+                machine: None,
+                socket: None,
+                session_id: Some("session-1".into()),
+            },
+        )
+        .unwrap();
+    let log = s._tmp.path().join("focus.log");
+    write_executable(
+        &s._tmp.path().join("bin/herdr"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$1 $2" in
+  'pane list') printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"w3:p1","workspace_id":"w3","agent":"claude","agent_session":{{"value":"session-1"}}}}]}}}}' ;;
+  'agent focus') printf '%s\n' '{{"result":{{}}}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log.display()
+        ),
+    );
+    // A new client also sees persisted metadata; changing status doesn't remove it.
+    let mut client = Client::connect(&s.socket).unwrap();
+    client
+        .call(&Request::SetMark {
+            target: NodeTarget::Id("r1".into()),
+            mark: "x".into(),
+            expected: None,
+            run_id: None,
+        })
+        .unwrap();
+    let snapshot = client.call(&Request::GetTree).unwrap();
+    assert_eq!(snapshot["coordinator_handoffs"][0]["pane_id"], "w3:p1");
+    let before = std::fs::read_to_string(s.vault.join("work/roadmap.md")).unwrap();
+    let focused = client
+        .call(&Request::FocusCoordinator {
+            id: "r1".into(),
+            handoff_id: None,
+        })
+        .unwrap();
+    assert_eq!(focused["project"], "alpha");
+    assert_eq!(focused["pane_id"], "w3:p1");
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("agent focus w3:p1"), "{calls}");
+    assert!(!calls.contains("prompt"));
+    assert!(!calls.contains("open"));
+    assert_eq!(
+        std::fs::read_to_string(s.vault.join("work/roadmap.md")).unwrap(),
+        before
+    );
+    assert!(store.list_runs("r1").unwrap().is_empty());
+}
+
+#[test]
+fn coordinator_history_is_newest_first_and_focus_is_exact_and_node_scoped() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let s = setup();
+    let mut client = Client::connect(&s.socket).unwrap();
+    // Reconcile the fixture first so its anchors exist in `nodes`; handoff rows
+    // reference them and recording would otherwise fail the comments FK.
+    let initial = client.call(&Request::GetTree).unwrap();
+    assert_eq!(
+        initial["coordinator_handoffs"],
+        serde_json::json!([]),
+        "fresh daemon has no saved deliveries"
+    );
+
+    let store = roadboard::store::Store::open(&s.socket.with_file_name("roadboard.db")).unwrap();
+    let target = |pane: &str, socket: &str, session: &str| roadboard::projects::CoordinatorTarget {
+        pane_id: pane.into(),
+        machine: None,
+        socket: Some(socket.into()),
+        session_id: Some(session.into()),
+    };
+    // r1 is delivered twice (old pane then new pane); r2 has its own delivery.
+    let old_id = store
+        .record_coordinator_handoff(
+            "r1",
+            "alpha",
+            &target("w3:p1", "/tmp/old.sock", "session-1"),
+        )
+        .unwrap();
+    let other_id = store
+        .record_coordinator_handoff(
+            "r2",
+            "alpha",
+            &target("w9:p9", "/tmp/other.sock", "session-9"),
+        )
+        .unwrap();
+    let new_id = store
+        .record_coordinator_handoff("r1", "beta", &target("w3:p2", "/tmp/new.sock", "session-2"))
+        .unwrap();
+
+    // Request 32: full per-node history, newest first, with no row collapsed.
+    let history = client
+        .call(&Request::ListCoordinatorHandoffs { id: "r1".into() })
+        .unwrap();
+    assert_eq!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![new_id, old_id]
+    );
+    assert_eq!(
+        client
+            .call(&Request::ListCoordinatorHandoffs { id: "r2".into() })
+            .unwrap()[0]["id"],
+        serde_json::json!(other_id)
+    );
+
+    // GetTree snapshots EVERY delivery across nodes, globally newest first.
+    let snapshot = client.call(&Request::GetTree).unwrap();
+    assert_eq!(
+        snapshot["coordinator_handoffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![new_id, other_id, old_id]
+    );
+
+    // Stub herdr knows both r1 panes and logs the pinned socket per call.
+    let log = s._tmp.path().join("focus.log");
+    write_executable(
+        &s._tmp.path().join("bin/herdr"),
+        &format!(
+            r#"#!/bin/sh
+printf 'socket=%s args=%s\n' "${{HERDR_SOCKET_PATH}}" "$*" >> '{}'
+case "$1 $2" in
+  'pane list') printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"w3:p1","workspace_id":"w3","agent":"claude","agent_session":{{"value":"session-1"}}}},{{"pane_id":"w3:p2","workspace_id":"w3","agent":"claude","agent_session":{{"value":"session-2"}}}}]}}}}' ;;
+  'agent focus') printf '%s\n' '{{"result":{{}}}}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            log.display()
+        ),
+    );
+    let roadmap = s.vault.join("work/roadmap.md");
+    let before = std::fs::read_to_string(&roadmap).unwrap();
+
+    // Selecting the OLDER handoff focuses its exact pane through ITS server,
+    // never the latest delivery's pane.
+    let focused = client
+        .call(&Request::FocusCoordinator {
+            id: "r1".into(),
+            handoff_id: Some(old_id),
+        })
+        .unwrap();
+    assert_eq!(focused["pane_id"], "w3:p1");
+    assert_eq!(focused["project"], "alpha");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("socket=/tmp/old.sock args=pane list"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("socket=/tmp/old.sock args=agent focus w3:p1"),
+        "{calls}"
+    );
+    assert!(!calls.contains("w3:p2"), "{calls}");
+    assert!(!calls.contains("prompt"), "{calls}");
+    assert!(!calls.contains("open "), "{calls}");
+
+    // handoff_id None still means the latest successful delivery.
+    let latest = client
+        .call(&Request::FocusCoordinator {
+            id: "r1".into(),
+            handoff_id: None,
+        })
+        .unwrap();
+    assert_eq!(latest["pane_id"], "w3:p2");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("socket=/tmp/new.sock args=agent focus w3:p2"),
+        "{calls}"
+    );
+
+    // Reusing another node's handoff id fails at the store boundary: the error
+    // names the requested node, no herdr focus call runs, and the file is untouched.
+    let error = client
+        .call(&Request::FocusCoordinator {
+            id: "r2".into(),
+            handoff_id: Some(old_id),
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no saved coordinator handoff for r2"),
+        "{error}"
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !calls.contains("w9:p9"),
+        "foreign handoff must not focus: {calls}"
+    );
+    let focus_calls = calls.matches("agent focus").count();
+    assert_eq!(
+        focus_calls, 2,
+        "cross-node failure adds no focus call: {calls}"
+    );
+    assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+}
+
+#[test]
 fn get_tree_returns_parsed_tree() {
     let _lock = lock_env();
     let _env = EnvGuard::new(BASE_VARS);

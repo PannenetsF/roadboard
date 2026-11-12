@@ -4,7 +4,7 @@
 //! [`clamp_cursor`]) so it is unit-testable without a terminal; only [`run`]
 //! touches crossterm/ratatui.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::{Constraint, Direction};
@@ -17,7 +17,7 @@ use crate::client::Client;
 use crate::error::RoadResult;
 use crate::model::{Mark, Node, NodeKind, Tree};
 use crate::paths::Paths;
-use crate::protocol::{DispatchReq, NodeTarget, Request, TreeSnapshot};
+use crate::protocol::{CoordinatorHandoffDto, DispatchReq, NodeTarget, Request, TreeSnapshot};
 
 /// A flat, selectable row: a chain header, a group, or a task.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,8 +229,9 @@ pub fn has_following_child(rows: &[Row], idx: usize) -> bool {
     idx + 1 < rows.len() && rows[idx + 1].depth > rows[idx].depth
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum View {
+    #[default]
     Tree,
     Detail,
     Comments,
@@ -238,6 +239,8 @@ enum View {
     Confirm,
     /// Coordinator-handoff gate: pick a herdr-projects project, then send.
     Handoff,
+    /// Picker for every coordinator that received one task.
+    Coordinators,
     /// Read-only preview of the exact prompt about to be sent.
     Prompt,
     /// Key/concept help.
@@ -250,6 +253,14 @@ enum View {
 enum PreviewMode {
     Dispatch,
     Handoff,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CoordinatorJumpView {
+    id: String,
+    handoffs: Vec<CoordinatorHandoffDto>,
+    cursor: usize,
+    previous: View,
 }
 
 struct Ui {
@@ -268,6 +279,10 @@ struct Ui {
     tree_scroll: u16,
     detail: DetailView,
     comments: Vec<CommentView>,
+    /// All successful coordinator handoffs per node, newest first.
+    coordinator_handoffs: HashMap<String, Vec<CoordinatorHandoffDto>>,
+    /// Open historical-coordinator picker for one task.
+    coordinator_jump: CoordinatorJumpView,
     /// When Some, the user is typing a comment; keystrokes append here.
     composing: Option<String>,
     /// When Some, the user is typing a new task title; the bool = as_child.
@@ -497,6 +512,8 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
         tree_scroll: 0,
         detail: DetailView::default(),
         comments: Vec::new(),
+        coordinator_handoffs: HashMap::new(),
+        coordinator_jump: CoordinatorJumpView::default(),
         composing: None,
         adding: None,
         adding_chain: None,
@@ -521,14 +538,14 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
     }
 
     // Background event reader: a second socket connection receives broadcast
-    // frames (file changes); forward just the event name to the UI loop.
+    // frames. Run updates also refresh handoffs saved independently of file edits.
     let (event_tx, event_rx) = std::sync::mpsc::channel::<String>();
     let sock = paths.socket();
     let _event_thread = std::thread::spawn(move || {
         if let Ok(mut ev_client) = Client::connect(&sock) {
             while let Ok(Some(line)) = ev_client.read_event() {
-                if line.contains("tree_changed")
-                    && event_tx.send("tree_changed".to_string()).is_err()
+                if let Some(name) = refresh_event(&line)
+                    && event_tx.send(name).is_err()
                 {
                     break;
                 }
@@ -545,6 +562,32 @@ pub fn run(paths: &Paths) -> RoadResult<()> {
     let result = loop_main(&mut terminal, &mut client, &mut ui, &event_rx);
     ratatui::restore();
     result
+}
+
+/// Only actual broadcast event names trigger a snapshot refresh.
+fn refresh_event(line: &str) -> Option<String> {
+    let frame: crate::protocol::Frame = serde_json::from_str(line).ok()?;
+    frame
+        .event
+        .filter(|name| matches!(name.as_str(), "tree_changed" | "run_update"))
+}
+
+fn refresh_pending(client: &mut Client, ui: &mut Ui, pending: &mut bool) {
+    if *pending
+        && ui.composing.is_none()
+        && ui.adding.is_none()
+        && ui.adding_chain.is_none()
+        && ui.renaming.is_none()
+        && ui.delete_confirm.is_none()
+        && ui.id_prompt.is_none()
+        && matches!(ui.view, View::Tree | View::Detail | View::Comments)
+    {
+        *pending = false;
+        if refresh(client, ui).is_ok() && ui.status.is_empty() {
+            // Keep explicit action feedback, especially partial handoff errors.
+            ui.status = "updated from daemon".into();
+        }
+    }
 }
 
 fn loop_main(
@@ -576,6 +619,7 @@ fn loop_main(
     if debug_keys {
         dlog("loop start".into());
     }
+    let mut pending_refresh = false;
     loop {
         terminal.draw(|f| draw(f, ui))?; // Block briefly for a key on the main thread; broadcast file events are
         // folded in between polls.
@@ -608,26 +652,13 @@ fn loop_main(
                 return Ok(());
             }
         }
-        let mut changed = false;
         while let Ok(fe) = file_events.try_recv() {
-            if fe == "tree_changed" {
-                changed = true;
+            if matches!(fe.as_str(), "tree_changed" | "run_update") {
+                pending_refresh = true;
             }
         }
-        if changed
-            && ui.composing.is_none()
-            && ui.adding.is_none()
-            && ui.adding_chain.is_none()
-            && ui.renaming.is_none()
-            && ui.delete_confirm.is_none()
-            && matches!(ui.view, View::Tree)
-        {
-            let saved_cursor = ui.cursor;
-            if refresh(client, ui).is_ok() {
-                ui.cursor = saved_cursor.min(ui.rows.len().saturating_sub(1));
-                ui.status = "updated from file".into();
-            }
-        }
+        // Retain events while editing/in a gate; refresh when it is safe.
+        refresh_pending(client, ui, &mut pending_refresh);
     }
 }
 
@@ -826,6 +857,11 @@ fn handle_key(
         return Ok(false);
     }
 
+    // Historical coordinator picker has its own keys.
+    if ui.view == View::Coordinators {
+        return handle_coordinator_jump_key(client, ui, key);
+    }
+
     // Coordinator-handoff gate has its own keys.
     if ui.view == View::Handoff {
         return handle_handoff_key(terminal, client, ui, key);
@@ -943,12 +979,21 @@ fn handle_key(
             }
             KeyCode::Char('j') | KeyCode::Down => ui.scroll = ui.scroll.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => ui.scroll = ui.scroll.saturating_sub(1),
-            KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => match ui.view {
-                View::Detail => load_detail(client, ui)?,
-                View::Comments => load_comments(client, ui)?,
-                // Handoff has its own key handler earlier; reaching here is impossible.
-                View::Confirm | View::Handoff | View::Help | View::Tree | View::Prompt => {}
-            },
+            KeyCode::Char('r') | KeyCode::Char('l') | KeyCode::Right => {
+                refresh(client, ui)?;
+                match ui.view {
+                    View::Detail => load_detail(client, ui)?,
+                    View::Comments => load_comments(client, ui)?,
+                    // Handoff has its own key handler earlier; reaching here is impossible.
+                    View::Confirm
+                    | View::Coordinators
+                    | View::Handoff
+                    | View::Help
+                    | View::Tree
+                    | View::Prompt => {}
+                }
+            }
+            KeyCode::Char('J') => focus_coordinator(client, ui)?,
             KeyCode::Char('c') if ui.view == View::Comments => begin_compose(ui),
             _ => {}
         }
@@ -997,6 +1042,7 @@ fn handle_key(
         KeyCode::Enter => activate(client, ui, false)?,
         KeyCode::Char('R') => activate(client, ui, true)?,
         KeyCode::Char('C') => open_handoff(client, ui)?,
+        KeyCode::Char('J') => focus_coordinator(client, ui)?,
         KeyCode::Char(ch) => {
             if let Some(mark) = Mark::from_key(ch) {
                 set_mark(client, ui, mark)?;
@@ -1265,11 +1311,158 @@ fn target_for(row: &Row) -> NodeTarget {
 }
 
 fn refresh(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
-    let snap: TreeSnapshot = serde_json::from_value(client.call(&Request::GetTree)?)?;
+    let value = client.call(&Request::GetTree)?;
+    // This additive metadata is separate from the frozen TreeSnapshot shape.
+    // An older daemon omitting it simply has no saved jump affordances.
+    let handoffs: Vec<CoordinatorHandoffDto> = match value.get("coordinator_handoffs") {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None => Vec::new(),
+    };
+    let snap: TreeSnapshot = serde_json::from_value(value)?;
     ui.path = snap.path;
     ui.rows = flatten(&snap.tree, &ui.collapsed, ui.filter);
     ui.cursor = clamp_cursor(ui.rows.len(), ui.cursor);
+    let mut groups: HashMap<String, Vec<CoordinatorHandoffDto>> = HashMap::new();
+    for handoff in handoffs {
+        groups
+            .entry(handoff.node_id.clone())
+            .or_default()
+            .push(handoff);
+    }
+    ui.coordinator_handoffs = groups;
     Ok(())
+}
+
+fn coordinator_label(h: &CoordinatorHandoffDto) -> String {
+    format!(
+        "{} {} @{}",
+        h.project,
+        h.pane_id,
+        h.machine.as_deref().unwrap_or("local")
+    )
+}
+
+fn latest_coordinator<'a>(
+    handoffs: &'a HashMap<String, Vec<CoordinatorHandoffDto>>,
+    id: &str,
+) -> Option<&'a CoordinatorHandoffDto> {
+    handoffs.get(id).and_then(|items| items.first())
+}
+
+fn coordinator_count_label(handoffs: &[CoordinatorHandoffDto], label: String) -> String {
+    if handoffs.len() > 1 {
+        format!("{label} · {} history", handoffs.len())
+    } else {
+        label
+    }
+}
+
+/// Jump only on an explicit keypress. The daemon resolves the stored handoff,
+/// not today's project/machine binding, and verifies that exact pane/session.
+fn focus_coordinator(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
+    let id = match ui.view {
+        View::Tree => selected_row(ui)
+            .filter(|r| !r.is_chain && r.kind == NodeKind::Task)
+            .and_then(|r| r.id.clone()),
+        View::Detail | View::Comments => (!ui.detail.id.is_empty()).then(|| ui.detail.id.clone()),
+        _ => return Ok(()),
+    };
+    let Some(id) = id else {
+        ui.status = "select a handed-off task to jump to its coordinator".into();
+        return Ok(());
+    };
+    let handoffs = client
+        .call(&Request::ListCoordinatorHandoffs { id: id.clone() })
+        .and_then(|v| serde_json::from_value::<Vec<CoordinatorHandoffDto>>(v).map_err(Into::into));
+    let handoffs = match handoffs {
+        Ok(handoffs) => handoffs,
+        Err(e) => {
+            ui.status = format!("error: {e}");
+            return Ok(());
+        }
+    };
+    ui.coordinator_handoffs.insert(id.clone(), handoffs.clone());
+    match handoffs.len() {
+        0 => ui.status = format!("no saved coordinator handoff for {id}"),
+        1 => focus_specific_coordinator(client, ui, &id, &handoffs[0])?,
+        _ => {
+            ui.coordinator_jump = CoordinatorJumpView {
+                id,
+                handoffs,
+                cursor: 0,
+                previous: ui.view,
+            };
+            ui.view = View::Coordinators;
+            ui.status.clear();
+        }
+    }
+    Ok(())
+}
+
+fn focus_specific_coordinator(
+    client: &mut Client,
+    ui: &mut Ui,
+    id: &str,
+    handoff: &CoordinatorHandoffDto,
+) -> RoadResult<()> {
+    let result = client
+        .call(&Request::FocusCoordinator {
+            id: id.to_string(),
+            handoff_id: Some(handoff.id),
+        })
+        .and_then(|v| serde_json::from_value::<CoordinatorHandoffDto>(v).map_err(Into::into));
+    match result {
+        Ok(h) => {
+            ui.status = format!("focused coordinator for {id}: {}", coordinator_label(&h));
+            if let Some(items) = ui.coordinator_handoffs.get_mut(id)
+                && let Some(slot) = items.iter_mut().find(|item| item.id == h.id)
+            {
+                *slot = h;
+            }
+        }
+        // Missing/stale/offline is feedback, never permission to create/resend.
+        Err(e) => ui.status = format!("error: {e}"),
+    }
+    Ok(())
+}
+
+fn handle_coordinator_jump_key(
+    client: &mut Client,
+    ui: &mut Ui,
+    key: KeyEvent,
+) -> RoadResult<bool> {
+    match key.code {
+        KeyCode::Char('q') | KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+            ui.view = ui.coordinator_jump.previous;
+            ui.coordinator_jump = CoordinatorJumpView::default();
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            ui.coordinator_jump.cursor = clamp_cursor(
+                ui.coordinator_jump.handoffs.len(),
+                ui.coordinator_jump.cursor + 1,
+            );
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            ui.coordinator_jump.cursor = ui.coordinator_jump.cursor.saturating_sub(1);
+        }
+        KeyCode::Enter | KeyCode::Char('y') => {
+            let Some(handoff) = ui
+                .coordinator_jump
+                .handoffs
+                .get(ui.coordinator_jump.cursor)
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            let id = ui.coordinator_jump.id.clone();
+            let previous = ui.coordinator_jump.previous;
+            focus_specific_coordinator(client, ui, &id, &handoff)?;
+            ui.view = previous;
+            ui.coordinator_jump = CoordinatorJumpView::default();
+        }
+        _ => {}
+    }
+    Ok(false)
 }
 
 fn state_name(m: &Mark) -> &'static str {
@@ -1823,11 +2016,17 @@ fn do_handoff(client: &mut Client, ui: &mut Ui) -> RoadResult<()> {
     match res {
         Ok(v) => {
             let pane = v["pane_id"].as_str().unwrap_or("?");
-            ui.status =
-                format!("handoff {id} → NEW coordinator `{project}` ({pane}); node marked [/]");
+            ui.status = format!(
+                "handoff {id} → NEW coordinator `{project}` ({pane}); node marked [/] · J jump"
+            );
             refresh(client, ui)?;
         }
-        Err(e) => ui.status = format!("error: {e}"),
+        Err(e) => {
+            ui.status = format!("error: {e}");
+            // Delivery can have succeeded even if the subsequent mark CAS
+            // failed. Re-read the ledger without retrying the handoff/focus.
+            let _ = refresh(client, ui);
+        }
     }
     Ok(())
 }
@@ -2198,7 +2397,22 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                     } else {
                         ""
                     };
-                    format!("{indent}{badge}{id}{}{fold}", r.text)
+                    let coordinator =
+                        r.id.as_ref()
+                            .and_then(|id| latest_coordinator(&ui.coordinator_handoffs, id))
+                            .map(|h| {
+                                let items = ui
+                                    .coordinator_handoffs
+                                    .get(&h.node_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or_default();
+                                format!(
+                                    "  [coord: {}]",
+                                    coordinator_count_label(items, coordinator_label(h))
+                                )
+                            })
+                            .unwrap_or_default();
+                    format!("{indent}{badge}{id}{}{fold}{coordinator}", r.text)
                 };
                 let row_style = if i == ui.cursor {
                     Style::default().bg(Color::DarkGray).fg(Color::Black)
@@ -2277,7 +2491,7 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
         }
         View::Detail => {
             let title = format!(" detail {} — {} ", ui.detail.id, ui.detail.path);
-            let body = if ui.detail.content.trim().is_empty() {
+            let mut body: Vec<Line> = if ui.detail.content.trim().is_empty() {
                 vec![Line::from(Span::styled(
                     "(empty — write notes in an external editor or Obsidian; roadboard never auto-writes this)",
                     Style::default().fg(Color::DarkGray),
@@ -2289,6 +2503,29 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                     .map(|l| Line::from(l.to_string()))
                     .collect()
             };
+            if let Some(h) = latest_coordinator(&ui.coordinator_handoffs, &ui.detail.id) {
+                let items = ui
+                    .coordinator_handoffs
+                    .get(&ui.detail.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                body.insert(0, Line::from(""));
+                body.insert(
+                    0,
+                    Line::from(Span::styled(
+                        format!(
+                            "Coordinator [J jump{}]: {}",
+                            if items.len() > 1 {
+                                "; choose history"
+                            } else {
+                                ""
+                            },
+                            coordinator_count_label(items, coordinator_label(h))
+                        ),
+                        Style::default().add_modifier(Modifier::DIM),
+                    )),
+                );
+            }
             (title, body, (ui.scroll, 0))
         }
         View::Comments => {
@@ -2324,6 +2561,46 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 }
                 (title, body, (ui.scroll, 0))
             }
+        }
+        View::Coordinators => {
+            let j = &ui.coordinator_jump;
+            let title = format!(" coordinators for {} — choose a delivery to focus ", j.id);
+            let inner_w = chunks[0].width.saturating_sub(2) as usize;
+            let inner_h = chunks[0].height.saturating_sub(2) as usize;
+            let mut body: Vec<Line> = wrap_visual(
+                "Newest delivery first; Enter focuses the exact pane and never resends.",
+                inner_w,
+            )
+            .into_iter()
+            .map(|s| Line::from(Span::styled(s, Style::default().fg(Color::DarkGray))))
+            .collect();
+            body.push(Line::from(""));
+            let mut tops = Vec::with_capacity(j.handoffs.len());
+            let mut heights = Vec::with_capacity(j.handoffs.len());
+            for (index, handoff) in j.handoffs.iter().enumerate() {
+                let marker = if index == j.cursor { "▶" } else { " " };
+                let text = format!(
+                    " {marker} #{} {} · {} @{} · {}",
+                    handoff.id,
+                    handoff.project,
+                    handoff.pane_id,
+                    handoff.machine.as_deref().unwrap_or("local"),
+                    handoff.created_at
+                );
+                let style = if index == j.cursor {
+                    Style::default().bg(Color::DarkGray).fg(Color::Black)
+                } else {
+                    Style::default()
+                };
+                let segments = wrap_visual(&text, inner_w);
+                tops.push(body.len());
+                heights.push(segments.len());
+                for segment in segments {
+                    body.push(Line::from(Span::styled(segment, style)));
+                }
+            }
+            let scroll = follow_scroll(&tops, &heights, body.len(), j.cursor, inner_h, 0);
+            (title, body, (scroll as u16, 0))
         }
         View::Handoff => {
             let h = &ui.handoff;
@@ -2595,6 +2872,11 @@ fn draw(f: &mut ratatui::Frame, ui: &mut Ui) {
                 ),
                 ("c", "comments view; press c there to add a comment", false),
                 (
+                    "J",
+                    "jump to saved coordinator (tree/detail/comments); never creates or resends",
+                    true,
+                ),
+                (
                     "C",
                     "start a fresh project coordinator in a new pane/session",
                     true,
@@ -2788,7 +3070,10 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
 
     match ui.view {
         View::Tree => vec![
-            section_line("NAV", &[("j/k", "move"), ("h/l", "fold"), ("f", "filter")]),
+            section_line(
+                "NAV",
+                &[("j/k", "move"), ("h/l", "fold"), ("J", "jump coordinator")],
+            ),
             section_line("STATE", &[("Space > / ! v x -", "mark"), ("f", "filter")]),
             section_line(
                 "EDIT",
@@ -2813,11 +3098,17 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
         ],
         View::Detail => vec![section_line(
             "DETAIL",
-            &[("j/k", "scroll"), ("r", "reload"), ("q", "back")],
+            &[
+                ("J", "jump coordinator"),
+                ("j/k", "scroll"),
+                ("r", "reload"),
+                ("q", "back"),
+            ],
         )],
         View::Comments => vec![section_line(
             "COMMENTS",
             &[
+                ("J", "jump coordinator"),
                 ("c", "add"),
                 ("j/k", "scroll"),
                 ("r", "reload"),
@@ -2844,6 +3135,13 @@ fn legend_lines(ui: &Ui) -> Vec<Line<'static>> {
                     ("q", "cancel"),
                 ],
             ),
+        ],
+        View::Coordinators => vec![
+            section_line(
+                "HISTORY",
+                &[("j/k", "choose delivery"), ("Enter", "focus exact pane")],
+            ),
+            section_line("EXIT", &[("q/Esc/h", "back"), ("", "never resends a task")]),
         ],
         View::Handoff => vec![
             section_line(
@@ -3069,6 +3367,8 @@ mod tests {
             tree_scroll: 0,
             detail: DetailView::default(),
             comments: Vec::new(),
+            coordinator_handoffs: HashMap::new(),
+            coordinator_jump: CoordinatorJumpView::default(),
             composing: None,
             adding: None,
             adding_chain: None,
@@ -3124,6 +3424,464 @@ mod tests {
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn saved_coordinator(node_id: &str, machine: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "id": 42, "node_id": node_id, "project": "learning",
+            "pane_id": "w7:p3", "machine": machine,
+            "created_at": "2026-11-12T12:00:00Z",
+            "socket": "/tmp/original-herdr.sock", "session_id": "original-session"
+        })
+    }
+
+    fn coordinator_snapshot(handoffs: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "path": "/scratch/roadmap.md", "mtime_ms": 0, "size": 0,
+            "tree": sample(), "coordinator_handoffs": handoffs
+        })
+    }
+
+    fn press_key(client: &mut Client, ui: &mut Ui, code: KeyCode) {
+        // Fixed viewport avoids querying a real tty; no draw or raw-mode init.
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 24)),
+            },
+        )
+        .unwrap();
+        let (_, events) = std::sync::mpsc::channel();
+        assert!(
+            !handle_key(
+                &mut terminal,
+                client,
+                ui,
+                &events,
+                KeyEvent::new(code, event::KeyModifiers::NONE),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn coordinator_metadata_rehydrates_on_reopen_in_tree_and_detail() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        for machine in [None, Some("remote-box")] {
+            let snapshot = coordinator_snapshot(json!([saved_coordinator("r1", machine)]));
+            let (mut client, server) = mock_client(vec![
+                (json!({"type": "get_tree"}), Frame::ok(2, snapshot.clone())),
+                (json!({"type": "get_tree"}), Frame::ok(2, snapshot)),
+                // Any implicit focus or dispatch would fail this next request.
+                (json!({"type": "ping"}), Frame::ok(1, json!({}))),
+            ]);
+            for _ in 0..2 {
+                let mut ui = handoff_ui();
+                refresh(&mut client, &mut ui).unwrap();
+                let label = format!("learning w7:p3 @{}", machine.unwrap_or("local"));
+                let screen = rendered(&mut ui, 100, 24);
+                assert!(screen.contains(&format!("[coord: {label}]")), "{screen}");
+                assert!(
+                    screen
+                        .lines()
+                        .any(|l| l.contains("r2 solo") && !l.contains("coord:"))
+                );
+                assert_eq!(
+                    ui.coordinator_handoffs["r1"][0].session_id.as_deref(),
+                    Some("original-session")
+                );
+                ui.view = View::Detail;
+                ui.detail.id = "r1".into();
+                ui.detail.content = "Existing task notes".into();
+                let screen = rendered(&mut ui, 100, 24);
+                assert!(
+                    screen.contains(&format!("Coordinator [J jump]: {label}")),
+                    "{screen}"
+                );
+                assert!(screen.contains("Existing task notes"), "{screen}");
+            }
+            client.call(&Request::Ping).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn coordinator_refresh_replaces_metadata_and_accepts_old_snapshots() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        let mut latest = saved_coordinator("r2", None);
+        latest["pane_id"] = json!("w8:p9");
+        latest.as_object_mut().unwrap().remove("socket");
+        latest.as_object_mut().unwrap().remove("session_id");
+        let mut legacy = coordinator_snapshot(json!([]));
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("coordinator_handoffs");
+        let (mut client, server) = mock_client(vec![
+            (
+                json!({"type": "get_tree"}),
+                Frame::ok(
+                    2,
+                    coordinator_snapshot(json!([saved_coordinator("r1", Some("remote-box"))])),
+                ),
+            ),
+            (
+                json!({"type": "get_tree"}),
+                Frame::ok(2, coordinator_snapshot(json!([latest]))),
+            ),
+            (json!({"type": "get_tree"}), Frame::ok(2, legacy)),
+        ]);
+        let mut ui = handoff_ui();
+        refresh(&mut client, &mut ui).unwrap();
+        assert!(ui.coordinator_handoffs.contains_key("r1"));
+        refresh(&mut client, &mut ui).unwrap();
+        assert!(!ui.coordinator_handoffs.contains_key("r1"));
+        assert_eq!(ui.coordinator_handoffs["r2"][0].pane_id, "w8:p9");
+        assert!(ui.coordinator_handoffs["r2"][0].session_id.is_none());
+        refresh(&mut client, &mut ui).unwrap();
+        assert!(ui.coordinator_handoffs.is_empty());
+        assert!(!rendered(&mut ui, 100, 24).contains("[coord:"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinator_jump_key_uses_the_current_views_task_id_only() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        for view in [View::Tree, View::Detail, View::Comments] {
+            let id = if view == View::Tree { "r1" } else { "r2" };
+            let (mut client, server) = mock_client(vec![
+                (
+                    json!({"type": "list_coordinator_handoffs", "id": id}),
+                    Frame::ok(32, json!([saved_coordinator(id, Some("remote-box"))])),
+                ),
+                (
+                    json!({"type": "focus_coordinator", "id": id, "handoff_id": 42}),
+                    Frame::ok(31, saved_coordinator(id, Some("remote-box"))),
+                ),
+                (json!({"type": "ping"}), Frame::ok(1, json!({}))),
+            ]);
+            let mut ui = handoff_ui();
+            ui.view = view;
+            ui.detail.id = "r2".into();
+            ui.handoff.id = "r3".into();
+            ui.handoff.bound_project = "not-the-saved-project".into();
+            ui.handoff.machine = Some("not-the-saved-machine".into());
+            let cursor = ui.cursor;
+            press_key(&mut client, &mut ui, KeyCode::Char('J'));
+            assert!(ui.view == view);
+            assert_eq!(ui.cursor, cursor);
+            assert!(ui.status.contains(&format!("focused coordinator for {id}")));
+            assert!(ui.status.contains("learning w7:p3 @remote-box"));
+            assert_eq!(
+                ui.coordinator_handoffs[id][0].socket.as_deref(),
+                Some("/tmp/original-herdr.sock")
+            );
+            client.call(&Request::Ping).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn coordinator_jump_errors_stay_in_view_without_resending() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        for view in [View::Tree, View::Detail, View::Comments] {
+            for error in [
+                "missing handoff",
+                "stale coordinator pane",
+                "machine offline",
+            ] {
+                let (mut client, server) = mock_client(vec![
+                    (
+                        json!({"type": "list_coordinator_handoffs", "id": "r1"}),
+                        Frame::ok(32, json!([saved_coordinator("r1", None)])),
+                    ),
+                    (
+                        json!({"type": "focus_coordinator", "id": "r1", "handoff_id": 42}),
+                        Frame::err(31, "failed", error),
+                    ),
+                    // A fallback create/send/refresh would be an unexpected request.
+                    (json!({"type": "ping"}), Frame::ok(1, json!({}))),
+                ]);
+                let mut ui = handoff_ui();
+                ui.view = view;
+                ui.detail.id = "r1".into();
+                ui.scroll = 3;
+                ui.handoff.note = "Unsent note".into();
+                let saved: CoordinatorHandoffDto =
+                    serde_json::from_value(saved_coordinator("r1", None)).unwrap();
+                ui.coordinator_handoffs.insert("r1".into(), vec![saved]);
+                let rows = ui.rows.clone();
+                press_key(&mut client, &mut ui, KeyCode::Char('J'));
+                assert!(ui.view == view);
+                assert_eq!(ui.rows, rows);
+                assert_eq!(ui.cursor, 2);
+                assert_eq!(ui.scroll, 3);
+                assert_eq!(ui.handoff.note, "Unsent note");
+                assert_eq!(ui.coordinator_handoffs["r1"][0].pane_id, "w7:p3");
+                assert!(ui.status.starts_with("error:"));
+                assert!(ui.status.contains(error));
+                client.call(&Request::Ping).unwrap();
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_history_reopens_and_selects_an_older_delivery() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        for previous in [View::Tree, View::Detail, View::Comments] {
+            for outcome in ["focus", "cancel", "stale"] {
+                let old = saved_coordinator("r1", Some("remote-box"));
+                let mut newest = saved_coordinator("r1", None);
+                newest["id"] = json!(43);
+                newest["pane_id"] = json!("w8:p4");
+                let history = json!([newest, old]);
+                let mut steps = vec![
+                    (
+                        json!({"type": "get_tree"}),
+                        Frame::ok(2, coordinator_snapshot(history.clone())),
+                    ),
+                    (
+                        json!({"type": "list_coordinator_handoffs", "id": "r1"}),
+                        Frame::ok(32, history),
+                    ),
+                ];
+                if outcome != "cancel" {
+                    steps.push((
+                        json!({"type": "focus_coordinator", "id": "r1", "handoff_id": 42}),
+                        if outcome == "stale" {
+                            Frame::err(
+                                31,
+                                "failed",
+                                "stale historical coordinator; task was not resent",
+                            )
+                        } else {
+                            Frame::ok(31, old)
+                        },
+                    ));
+                }
+                steps.push((json!({"type": "ping"}), Frame::ok(1, json!({}))));
+                let (mut client, server) = mock_client(steps);
+                let mut ui = handoff_ui();
+                refresh(&mut client, &mut ui).unwrap();
+                assert!(rendered(&mut ui, 120, 24).contains("w8:p4 @local · 2 history"));
+                ui.view = View::Detail;
+                ui.detail.id = "r1".into();
+                assert!(rendered(&mut ui, 120, 24).contains("J jump; choose history"));
+                ui.view = previous;
+                press_key(&mut client, &mut ui, KeyCode::Char('J'));
+                assert_eq!(ui.view, View::Coordinators);
+                assert_eq!(ui.coordinator_jump.cursor, 0);
+                let screen = rendered(&mut ui, 120, 24);
+                assert!(screen.contains("#43 learning · w8:p4 @local"), "{screen}");
+                assert!(
+                    screen.contains("#42 learning · w7:p3 @remote-box"),
+                    "{screen}"
+                );
+                press_key(&mut client, &mut ui, KeyCode::Char('j'));
+                press_key(&mut client, &mut ui, KeyCode::Down);
+                assert_eq!(ui.coordinator_jump.cursor, 1);
+                press_key(&mut client, &mut ui, KeyCode::Up);
+                assert_eq!(ui.coordinator_jump.cursor, 0);
+                press_key(&mut client, &mut ui, KeyCode::Char('j'));
+                press_key(
+                    &mut client,
+                    &mut ui,
+                    if outcome == "cancel" {
+                        KeyCode::Esc
+                    } else {
+                        KeyCode::Enter
+                    },
+                );
+                assert_eq!(ui.view, previous);
+                assert_eq!(ui.coordinator_handoffs["r1"].len(), 2);
+                // Focusing history must not turn it into the newest delivery.
+                assert_eq!(ui.coordinator_handoffs["r1"][0].pane_id, "w8:p4");
+                if outcome == "focus" {
+                    assert!(ui.status.contains("learning w7:p3 @remote-box"));
+                } else if outcome == "stale" {
+                    assert!(ui.status.contains("task was not resent"));
+                }
+                // No implicit refresh, new coordinator, or prompt on cancel/error.
+                client.call(&Request::Ping).unwrap();
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_history_empty_or_unavailable_does_not_focus() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        for unavailable in [false, true] {
+            let (mut client, server) = mock_client(vec![
+                (
+                    json!({"type": "list_coordinator_handoffs", "id": "r1"}),
+                    if unavailable {
+                        Frame::err(32, "failed", "history unavailable")
+                    } else {
+                        Frame::ok(32, json!([]))
+                    },
+                ),
+                (json!({"type": "ping"}), Frame::ok(1, json!({}))),
+            ]);
+            let mut ui = handoff_ui();
+            press_key(&mut client, &mut ui, KeyCode::Char('J'));
+            assert_eq!(ui.view, View::Tree);
+            assert!(ui.status.contains(if unavailable {
+                "history unavailable"
+            } else {
+                "no saved coordinator"
+            }));
+            client.call(&Request::Ping).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn coordinator_history_wrapped_selection_stays_visible() {
+        let mut ui = handoff_ui();
+        ui.view = View::Coordinators;
+        ui.coordinator_jump.id = "r1".into();
+        ui.coordinator_jump.handoffs = (0..30)
+            .map(|i| {
+                let mut h: CoordinatorHandoffDto =
+                    serde_json::from_value(saved_coordinator("r1", None)).unwrap();
+                h.id = 100 - i;
+                h.project = format!("coordinator-project-with-long-name-{i}");
+                h
+            })
+            .collect();
+        for cursor in [0, 10, 29, 5] {
+            ui.coordinator_jump.cursor = cursor;
+            let screen = rendered(&mut ui, 40, 12);
+            assert!(screen.contains(&format!("▶ #{}", 100 - cursor)), "{screen}");
+        }
+    }
+
+    #[test]
+    fn coordinator_jump_without_task_id_is_inert_and_g_navigation_is_unchanged() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        let (mut client, server) =
+            mock_client(vec![(json!({"type": "ping"}), Frame::ok(1, json!({})))]);
+        let mut ui = handoff_ui();
+        press_key(&mut client, &mut ui, KeyCode::Char('g'));
+        assert_eq!(ui.cursor, 0);
+        press_key(&mut client, &mut ui, KeyCode::Char('J')); // chain
+        ui.cursor = 1;
+        press_key(&mut client, &mut ui, KeyCode::Char('J')); // group
+        ui.cursor = 2;
+        ui.rows[2].id = None;
+        press_key(&mut client, &mut ui, KeyCode::Char('J')); // unnumbered task
+        for view in [View::Detail, View::Comments] {
+            ui.view = view;
+            press_key(&mut client, &mut ui, KeyCode::Char('J')); // no detail id
+        }
+        assert!(ui.status.contains("select a handed-off task"));
+        ui.view = View::Tree;
+        press_key(&mut client, &mut ui, KeyCode::Char('G'));
+        assert_eq!(ui.cursor, ui.rows.len() - 1);
+        client.call(&Request::Ping).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn coordinator_handoff_refreshes_saved_link_without_automatic_focus() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        for mark_failed in [false, true] {
+            let saved = saved_coordinator("r1", Some("remote-box"));
+            let reply = if mark_failed {
+                Frame::err(28, "failed", "delivered but mark CAS failed")
+            } else {
+                Frame::ok(28, saved.clone())
+            };
+            let (mut client, server) = mock_client(vec![
+                (
+                    json!({"type": "handoff_to_coordinator", "id": "r1", "project": "learning", "note": "Staged note", "machine": "remote-box"}),
+                    reply,
+                ),
+                (
+                    json!({"type": "get_tree"}),
+                    Frame::ok(2, coordinator_snapshot(json!([saved]))),
+                ),
+                (json!({"type": "ping"}), Frame::ok(1, json!({}))),
+            ]);
+            let mut ui = handoff_ui();
+            ui.view = View::Prompt;
+            ui.preview_mode = PreviewMode::Handoff;
+            ui.handoff.id = "r1".into();
+            ui.handoff.bound_project = "learning".into();
+            ui.handoff.machine = Some("remote-box".into());
+            ui.handoff.note = "Staged note".into();
+            press_key(&mut client, &mut ui, KeyCode::Enter);
+            assert!(ui.view == View::Tree);
+            assert!(ui.handoff.note.is_empty());
+            assert_eq!(ui.coordinator_handoffs["r1"][0].pane_id, "w7:p3");
+            assert!(ui.status.contains(if mark_failed {
+                "mark CAS failed"
+            } else {
+                "J jump"
+            }));
+            assert!(rendered(&mut ui, 100, 24).contains("[coord: learning w7:p3 @remote-box]"));
+            client.call(&Request::Ping).unwrap();
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn coordinator_run_update_refreshes_after_editing_without_losing_feedback() {
+        use crate::protocol::Frame;
+        use serde_json::json;
+        assert_eq!(
+            refresh_event(r#"{"event":"run_update"}"#).as_deref(),
+            Some("run_update")
+        );
+        assert_eq!(
+            refresh_event(r#"{"event":"tree_changed"}"#).as_deref(),
+            Some("tree_changed")
+        );
+        assert!(refresh_event(r#"{"id":2,"ok":true,"result":{"text":"run_update"}}"#).is_none());
+        assert!(refresh_event("not JSON").is_none());
+        for view in [View::Tree, View::Detail, View::Comments] {
+            let (mut client, server) = mock_client(vec![
+                (
+                    json!({"type": "get_tree"}),
+                    Frame::ok(
+                        2,
+                        coordinator_snapshot(json!([saved_coordinator("r1", None)])),
+                    ),
+                ),
+                (json!({"type": "ping"}), Frame::ok(1, json!({}))),
+            ]);
+            let mut ui = handoff_ui();
+            ui.view = view;
+            ui.detail.id = "r1".into();
+            ui.detail.content = "Keep the loaded detail".into();
+            ui.status = "error: delivered but mark CAS failed".into();
+            ui.composing = Some("Unsaved comment".into());
+            let mut pending = true;
+            refresh_pending(&mut client, &mut ui, &mut pending);
+            assert!(pending);
+            assert!(ui.coordinator_handoffs.is_empty());
+            assert_eq!(ui.composing.as_deref(), Some("Unsaved comment"));
+            ui.composing = None;
+            refresh_pending(&mut client, &mut ui, &mut pending);
+            assert!(!pending);
+            assert!(ui.view == view);
+            assert_eq!(ui.detail.id, "r1");
+            assert_eq!(ui.detail.content, "Keep the loaded detail");
+            assert!(ui.status.contains("mark CAS failed"));
+            assert_eq!(ui.coordinator_handoffs["r1"][0].pane_id, "w7:p3");
+            client.call(&Request::Ping).unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[test]

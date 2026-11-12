@@ -245,12 +245,31 @@ normal threads/worktrees/PR flow.
   protocol — a coordinator must not call `roadboard done`; there is no run).
 - After successful delivery the node flips to `[/]` started and a sidecar
   comment records the handoff. The later `?`/`x` transition stays the human's.
+- The task keeps a durable link to the **actual coordinator pane** that received
+  it (including its machine/server and session identity when available). Use
+  `J` on the task, detail, or comments view, or `roadboard focus r12`
+  (`--handoff <id>` for a specific delivery), to jump back without sending
+  another message. The tree shows the saved coordinator target and an
+  `N history` count once a task has been handed off more than once; reopening
+  roadboard or completing the task does not remove it. A repeat handoff appends
+  a delivery and keeps the full history, newest first.
+- With exactly one saved delivery `J` focuses it directly. With several, `J`
+  opens a newest-first chooser: `j`/`k` move, `Enter` (or `y`) focuses the
+  selected row, `Esc` (or `q`/`h`/`Left`) cancels. Cancelling sends nothing and
+  leaves the task and its history untouched.
+- A closed/offline coordinator reports an error; jump never starts a replacement
+  or falls back to another coordinator. Links are saved before the started-mark
+  update, so even a mark conflict after delivery keeps the jump target.
+  Historical text-only handoff comments from older versions are not converted
+  into links because they lack reliable machine/server identity.
 - Delivery is fail-closed: launch failure, an unready/incorrect new pane, a dead
   plugin or a bad slug errors out before any roadmap mark changes; it never
   falls back to an existing coordinator. A new pane may remain open on error
   for inspection. Preview alone creates nothing.
 - CLI: `roadboard projects`, `roadboard bind-project r12 lagrange-system`,
   `roadboard handoff r12 [--project slug] [--note '…']`,
+  `roadboard handoffs r12` (every saved delivery, newest first),
+  `roadboard focus r12 [--handoff <id>]`,
   `roadboard preview r12 --coordinator`.
 - The herdr-projects binary is found at `$HERDR_PROJECTS_BIN`,
   `~/.local/bin/herdr-projects`, or PATH; the projects root is

@@ -320,6 +320,7 @@ fn setup() -> Env {
     std::fs::create_dir_all(&bin_dir).unwrap();
     write_exec(&bin_dir.join("herdr"), STUB_HERDR);
     write_exec(&bin_dir.join("obsidian"), STUB_OBSIDIAN);
+    write_exec(&bin_dir.join("pgrep"), "#!/bin/sh\nexit 1\n");
 
     // Runtime paths under the tempdir.
     let paths = Paths {
@@ -440,6 +441,43 @@ else exit 1; fi
             .any(|c| c.body.contains("new") && c.body.contains("alpha"))
     );
 
+    let handoff = env
+        .store
+        .lock()
+        .unwrap()
+        .latest_coordinator_handoff("r1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(handoff.project, "alpha");
+    assert_eq!(handoff.pane_id, "new");
+    assert!(handoff.machine.is_none());
+    assert!(
+        env.store
+            .lock()
+            .unwrap()
+            .list_runs("r1")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Delivery still has a durable jump target when the mark CAS subsequently fails.
+    std::fs::remove_file(&opened).unwrap();
+    let before_cas = std::fs::read_to_string(&env.roadmap).unwrap();
+    let error = dispatcher(&env, &herdr)
+        .handoff_to_coordinator(&tree, "r1", "alpha", None, None)
+        .unwrap_err();
+    assert!(error.to_string().contains("link saved"), "{error}");
+    assert_eq!(std::fs::read_to_string(&env.roadmap).unwrap(), before_cas);
+    let after_cas = env
+        .store
+        .lock()
+        .unwrap()
+        .latest_coordinator_handoff("r1")
+        .unwrap()
+        .unwrap();
+    assert!(after_cas.id > handoff.id);
+    let comments = env.store.lock().unwrap().list_comments("r1").unwrap();
+
     // A failed fresh launch must leave the task and its audit log untouched.
     write_exec(&hp, "#!/bin/sh\nexit 1\n");
     let before = std::fs::read_to_string(&env.roadmap).unwrap();
@@ -449,6 +487,16 @@ else exit 1; fi
             .is_err()
     );
     assert_eq!(std::fs::read_to_string(&env.roadmap).unwrap(), before);
+    assert_eq!(
+        env.store
+            .lock()
+            .unwrap()
+            .latest_coordinator_handoff("r1")
+            .unwrap()
+            .unwrap()
+            .id,
+        after_cas.id
+    );
     assert_eq!(
         env.store.lock().unwrap().list_comments("r1").unwrap().len(),
         comments.len()

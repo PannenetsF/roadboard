@@ -40,7 +40,28 @@ planning. Read this alongside the README.
   inherited scalar key `project` (same own→ancestor resolution as cwd);
   `prompt::build_coordinator` reuses assembly without the run-protocol
   trailer; `Dispatcher::handoff_to_coordinator` delivers BEFORE any mark
-  change, then sets `/` and writes a sidecar comment (no run row).
+  change, persists the delivery + sidecar comment, then sets `/` (no run row).
+- Coordinator jump (additive, 2026-11): DB v3 adds `coordinator_handoffs`
+  (delivery history with node/project/pane/machine/socket/session identity).
+  Successful prompt delivery commits its link + audit comment before mark CAS;
+  failures before delivery leave the previous link unchanged. Every successful
+  delivery appends a row; nothing is grouped or overwritten, so a task can keep
+  its whole coordinator history. `GetTree` gains `coordinator_handoffs`: ALL
+  saved rows across nodes, globally newest-first (`ORDER BY id DESC`), not one
+  row per node. This lets the TUI show a durable `N history` count after a
+  reopen; `TreeSnapshot` and the on-disk tree stay unchanged. Request
+  `ListCoordinatorHandoffs {id}` (id 32) returns one node's full history,
+  newest first. `FocusCoordinator {id, handoff_id?}` (id 31) focuses the stored
+  exact pane through its recorded server/machine: an omitted `handoff_id`
+  selects the latest delivery, an explicit id selects that historical delivery,
+  and the lookup is node-scoped (`WHERE node_id=? AND id=?`) so a handoff id
+  belonging to another task is rejected as `NotFound` before any herdr call.
+  Gone/reused sessions are errors; focus never starts, prompts, or resends to an
+  agent. TUI `J` embeds this: one saved delivery focuses directly, several open
+  a newest-first chooser (`j`/`k`, `Enter`/`y`, `Esc`/`q`/`h`/`Left` cancels);
+  CLI `roadboard handoffs <id>` and
+  `roadboard focus <id> [--handoff <id>]` expose the same. Text-only historical
+  comments are not backfilled because their server/machine is ambiguous.
 - New topic/chain (additive, 2026-10): request `AddChain {title, first_task:
   Option<String>}` (id 29; `first_task` serde-default) →
   `reconcile::create_chain` appends `## title` (plus an optional first open

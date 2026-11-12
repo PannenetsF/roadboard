@@ -83,6 +83,15 @@ pub enum Cmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// Jump to one of this task's delivered coordinators without resending it.
+    Focus {
+        id: String,
+        /// A specific handoff row id; omit for the most recent delivery.
+        #[arg(long)]
+        handoff: Option<i64>,
+    },
+    /// List every coordinator this task was delivered to (newest first).
+    Handoffs { id: String },
     /// List active herdr-projects projects (for coordinator handoff).
     Projects,
     /// Bind a node to a herdr-projects slug (detail frontmatter `project:`).
@@ -344,6 +353,19 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
                 machine: None,
             })?;
             println!("{v}");
+            Ok(())
+        }),
+        Cmd::Focus { id, handoff } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::FocusCoordinator {
+                id,
+                handoff_id: handoff,
+            })?;
+            println!("{v}");
+            Ok(())
+        }),
+        Cmd::Handoffs { id } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::ListCoordinatorHandoffs { id })?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(())
         }),
         Cmd::Projects => with_daemon(&paths, |c| {

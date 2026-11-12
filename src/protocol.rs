@@ -109,6 +109,18 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
     },
+    /// List every delivered coordinator handoff for one node, newest first.
+    ListCoordinatorHandoffs {
+        id: String,
+    },
+    /// Focus the exact coordinator from a successful handoff for this node.
+    /// Never launches a session or sends a task.
+    FocusCoordinator {
+        id: String,
+        /// Select a specific historical delivery; None means the latest one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff_id: Option<i64>,
+    },
     /// List saved herdr machines + reachability + cached remote base.
     RemoteStatus,
     /// Install the shim + agent skill on a remote machine now (lazy otherwise).
@@ -285,6 +297,21 @@ pub struct RunDto {
     /// herdr machine label the run executed on; None = the local server.
     #[serde(default)]
     pub machine: Option<String>,
+}
+
+/// A delivered coordinator handoff, independent of the agent-run lifecycle.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordinatorHandoffDto {
+    pub id: i64,
+    pub node_id: String,
+    pub project: String,
+    pub pane_id: String,
+    pub machine: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub socket: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

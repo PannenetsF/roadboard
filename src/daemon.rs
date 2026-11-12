@@ -274,6 +274,8 @@ fn frame_id(req: &Request) -> u64 {
         Request::ListProjects { .. } => 26,
         Request::BindProject { .. } => 27,
         Request::HandoffToCoordinator { .. } => 28,
+        Request::FocusCoordinator { .. } => 31,
+        Request::ListCoordinatorHandoffs { .. } => 32,
         Request::AddChain { .. } => 29,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,
@@ -323,7 +325,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 size: loaded.size,
                 tree: loaded.tree,
             };
-            Ok(serde_json::to_value(snap)?)
+            let mut value = serde_json::to_value(snap)?;
+            value["coordinator_handoffs"] =
+                serde_json::to_value(app.store.lock().unwrap().all_coordinator_handoffs()?)?;
+            Ok(value)
         }
 
         Request::SetMark {
@@ -840,6 +845,32 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(
                 serde_json::json!({"id": id, "project": project, "handed_off": true, "pane_id": pane}),
             )
+        }
+
+        Request::ListCoordinatorHandoffs { id } => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            Ok(serde_json::to_value(
+                app.store.lock().unwrap().list_coordinator_handoffs(id)?,
+            )?)
+        }
+
+        Request::FocusCoordinator { id, handoff_id } => {
+            if !crate::parser::is_valid_id(id) {
+                return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+            }
+            let store = app.store.lock().unwrap();
+            let handoff = match handoff_id {
+                Some(handoff_id) => store.coordinator_handoff_by_id(id, *handoff_id)?,
+                None => store.latest_coordinator_handoff(id)?,
+            }
+            .ok_or_else(|| {
+                crate::RoadError::NotFound(format!("no saved coordinator handoff for {id}"))
+            })?;
+            drop(store);
+            crate::projects::focus_coordinator(&app.herdr, &handoff)?;
+            Ok(serde_json::to_value(handoff)?)
         }
 
         Request::RemoteStatus => {

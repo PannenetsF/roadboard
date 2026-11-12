@@ -240,6 +240,15 @@ pub(crate) fn parse_list(stdout: &str) -> RoadResult<Vec<ProjectItem>> {
     Ok(items)
 }
 
+/// Exact destination that accepted a coordinator handoff.
+#[derive(Clone, Debug)]
+pub struct CoordinatorTarget {
+    pub pane_id: String,
+    pub machine: Option<String>,
+    pub socket: Option<String>,
+    pub session_id: Option<String>,
+}
+
 /// Create a fresh coordinator and address only the pane returned by that open.
 /// Never use `coordinator prompt`: its most-recently-active selection can send
 /// this task into an unrelated, already-running coordinator conversation.
@@ -250,7 +259,7 @@ pub fn coordinator_new(
     herdr: &crate::herdr_cli::HerdrCli,
     catalog: Option<&crate::remote::MachineCatalog>,
     ssh: Option<&crate::remote::SshBridge>,
-) -> RoadResult<String> {
+) -> RoadResult<CoordinatorTarget> {
     if !valid_slug(slug) {
         return Err(RoadError::Other(format!("invalid project slug {slug:?}")));
     }
@@ -341,7 +350,15 @@ pub fn coordinator_new(
         if !new.agent.is_empty() && matches!(new.agent_status.as_str(), "idle" | "done" | "working")
         {
             target.agent_prompt_nowait(&pane, text)?;
-            return Ok(pane);
+            return Ok(CoordinatorTarget {
+                pane_id: pane,
+                machine: None,
+                socket: target
+                    .socket
+                    .as_ref()
+                    .map(|s| s.to_string_lossy().into_owned()),
+                session_id: new.session_id().map(str::to_owned),
+            });
         }
         if std::time::Instant::now() >= deadline {
             return Err(RoadError::Other(format!(
@@ -359,7 +376,7 @@ fn coordinator_new_remote(
     machine: &crate::herdr_cli::MachineRec,
     herdr: &crate::herdr_cli::HerdrCli,
     ssh: &crate::remote::SshBridge,
-) -> RoadResult<String> {
+) -> RoadResult<CoordinatorTarget> {
     let remote_root = format!("$HOME/.herdr-projects/{slug}");
     let before = ssh.projects_panes(machine, herdr)?;
     let out = ssh.projects_command(machine, &["open", slug, "--new", "--tab"])?;
@@ -394,7 +411,12 @@ fn coordinator_new_remote(
         if !p.agent.is_empty() && matches!(p.agent_status.as_str(), "idle" | "working" | "done") {
             let hc = herdr.clone().with_machine(machine.label.clone());
             hc.agent_prompt_nowait(&pane, text)?;
-            return Ok(pane);
+            return Ok(CoordinatorTarget {
+                pane_id: pane,
+                machine: Some(machine.label.clone()),
+                socket: None,
+                session_id: p.session_id().map(str::to_owned),
+            });
         }
         if std::time::Instant::now() >= deadline {
             return Err(RoadError::Other(format!(
@@ -403,6 +425,44 @@ fn coordinator_new_remote(
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
+}
+
+/// Jump to a recorded destination, never to the project's current coordinator.
+/// A dead/reused pane is an error, not a reason to launch or resend anything.
+pub fn focus_coordinator(
+    herdr: &crate::herdr_cli::HerdrCli,
+    handoff: &crate::protocol::CoordinatorHandoffDto,
+) -> RoadResult<()> {
+    let mut target = herdr.clone();
+    target.machine = handoff.machine.clone();
+    target.socket = handoff.socket.as_ref().map(PathBuf::from);
+    let panes = target.panes(None)?;
+    let pane = panes
+        .iter()
+        .find(|p| p.pane_id == handoff.pane_id)
+        .ok_or_else(|| {
+            RoadError::Other(format!(
+                "coordinator pane {} @{} is no longer open; task was not resent",
+                handoff.pane_id,
+                handoff.machine.as_deref().unwrap_or("local")
+            ))
+        })?;
+    if pane.agent.is_empty()
+        || handoff
+            .session_id
+            .as_deref()
+            .is_some_and(|s| pane.session_id() != Some(s))
+    {
+        return Err(RoadError::Other(format!(
+            "pane {} no longer contains the original coordinator session; task was not resent",
+            handoff.pane_id
+        )));
+    }
+    target.call(
+        &["agent", "focus", &handoff.pane_id],
+        crate::herdr_cli::CALL_TIMEOUT,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -555,10 +615,10 @@ else exit 9; fi
             let herdr = fresh_stubs(dir.path(), "ok");
             assert_eq!(list().unwrap()[0].slug, "alpha");
             let text = "Task description\nOperator note: don't touch the old session";
-            assert_eq!(
-                coordinator_new("alpha", text, None, &herdr, None, None).unwrap(),
-                "new"
-            );
+            let target = coordinator_new("alpha", text, None, &herdr, None, None).unwrap();
+            assert_eq!(target.pane_id, "new");
+            assert_eq!(target.socket.as_deref(), Some("/test/project.sock"));
+            assert!(target.machine.is_none());
             let argv = std::fs::read_to_string(dir.path().join("log")).unwrap();
             assert!(
                 argv.contains("open alpha --new --tab --socket /test/project.sock"),

@@ -111,6 +111,8 @@ fn request_id(req: &Request) -> u64 {
         Request::ListProjects { .. } => 26,
         Request::BindProject { .. } => 27,
         Request::HandoffToCoordinator { .. } => 28,
+        Request::FocusCoordinator { .. } => 31,
+        Request::ListCoordinatorHandoffs { .. } => 32,
         Request::AddChain { .. } => 29,
         Request::Dispatch(_) => 5,
         Request::Comment(_) => 6,

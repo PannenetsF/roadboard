@@ -105,7 +105,7 @@ fn schema_initializes_once_and_is_idempotent_on_reopen() {
     // First open: schema created, version recorded, core objects present.
     {
         let _store = Store::open(&path).expect("first open");
-        assert_eq!(schema_version(&path).as_deref(), Some("2"));
+        assert_eq!(schema_version(&path).as_deref(), Some("3"));
         for tbl in ["meta", "nodes", "runs", "comments", "file_revs"] {
             assert!(table_exists(&path, tbl), "table {tbl} missing after init");
         }
@@ -119,7 +119,7 @@ fn schema_initializes_once_and_is_idempotent_on_reopen() {
     // Reopen: no error, version unchanged, objects not duplicated.
     {
         let _store = Store::open(&path).expect("reopen");
-        assert_eq!(schema_version(&path).as_deref(), Some("2"));
+        assert_eq!(schema_version(&path).as_deref(), Some("3"));
         for tbl in ["meta", "nodes", "runs", "comments", "file_revs"] {
             assert!(table_exists(&path, tbl), "table {tbl} missing after reopen");
         }
@@ -133,7 +133,7 @@ fn migration_path_future_version_is_rejected() {
     // Establish a v1 DB.
     {
         let _store = Store::open(&path).expect("init v1");
-        assert_eq!(schema_version(&path).as_deref(), Some("2"));
+        assert_eq!(schema_version(&path).as_deref(), Some("3"));
     }
 
     // Simulate a newer binary having stamped a future schema version.
@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS file_revs (
 "#;
 
 #[test]
-fn migration_v1_to_v2_preserves_rows_and_adds_remote_objects() {
+fn migration_v1_to_latest_preserves_rows_and_adds_remote_objects() {
     let (_dir, path) = temp_db();
 
     // Build a genuine v1 database: DDL + stamp + one open local run.
@@ -251,7 +251,7 @@ fn migration_v1_to_v2_preserves_rows_and_adds_remote_objects() {
     // Opening migrates once…
     {
         let store = Store::open(&path).expect("migrating open");
-        assert_eq!(schema_version(&path).as_deref(), Some("2"));
+        assert_eq!(schema_version(&path).as_deref(), Some("3"));
         // …and the historical local run survives, machine-scoped NULL.
         let run = store
             .get_run(1)
@@ -288,9 +288,176 @@ fn migration_v1_to_v2_preserves_rows_and_adds_remote_objects() {
         assert!(table_exists(&path, "machines"));
         assert!(!store.report_seen(1, "abc123").expect("first nonce unseen"));
         assert!(store.report_seen(1, "abc123").expect("second nonce dup"));
-        // Reopen stays v2 (idempotent, no error).
+        assert!(table_exists(&path, "coordinator_handoffs"));
+        // Reopen stays at the latest version (idempotent, no error).
     }
-    assert_eq!(schema_version(&path).as_deref(), Some("2"));
+    assert_eq!(schema_version(&path).as_deref(), Some("3"));
+}
+
+#[test]
+fn migration_v2_adds_handoffs_without_changing_existing_history() {
+    let (_dir, path) = temp_db();
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .upsert_node("r1", "task", "C", None, 0, 0, "", '/', "task")
+            .unwrap();
+        store
+            .add_comment("r1", None, "human", "old handoff without machine metadata")
+            .unwrap();
+    }
+    probe(&path).execute_batch(
+        "DROP TABLE coordinator_handoffs; UPDATE meta SET value='2' WHERE key='schema_version';"
+    ).unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(schema_version(&path).as_deref(), Some("3"));
+    assert!(table_exists(&path, "coordinator_handoffs"));
+    assert_eq!(store.list_comments("r1").unwrap().len(), 1);
+    // Old unstructured comments cannot safely infer which machine owned a pane.
+    assert!(store.latest_coordinator_handoff("r1").unwrap().is_none());
+}
+
+#[test]
+fn coordinator_handoffs_survive_reopen_and_reconcile_and_keep_latest_delivery() {
+    use roadboard::projects::CoordinatorTarget;
+    let (_dir, path) = temp_db();
+    let tree = parser::parse("## C\n- [/] one\n  ^r1\n- [ ] two\n  ^r2\n");
+    let local = CoordinatorTarget {
+        pane_id: "w3:p1".into(),
+        machine: None,
+        socket: Some("/tmp/original.sock".into()),
+        session_id: Some("original".into()),
+    };
+    let remote = CoordinatorTarget {
+        pane_id: "w3:p1".into(),
+        machine: Some("remote".into()),
+        socket: None,
+        session_id: Some("remote-session".into()),
+    };
+    {
+        let store = Store::open(&path).unwrap();
+        store.reconcile_tree(&tree).unwrap();
+        store
+            .record_coordinator_handoff("r1", "alpha", &local)
+            .unwrap();
+        store
+            .record_coordinator_handoff("r2", "alpha", &local)
+            .unwrap();
+        store
+            .record_coordinator_handoff("r1", "beta", &remote)
+            .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    store.reconcile_tree(&tree).unwrap();
+    let latest = store.latest_coordinator_handoff("r1").unwrap().unwrap();
+    assert_eq!(latest.project, "beta");
+    assert_eq!(latest.pane_id, "w3:p1");
+    assert_eq!(latest.machine.as_deref(), Some("remote"));
+    assert_eq!(latest.session_id.as_deref(), Some("remote-session"));
+    assert!(latest.socket.is_none());
+    let other = store.latest_coordinator_handoff("r2").unwrap().unwrap();
+    assert_eq!(other.socket.as_deref(), Some("/tmp/original.sock"));
+    assert!(other.machine.is_none());
+    // The tree snapshot exports EVERY delivery (no per-node collapse), globally
+    // newest first so the TUI history count survives a reopen.
+    let all = store.all_coordinator_handoffs().unwrap();
+    assert_eq!(all.len(), 3, "snapshot keeps the full history");
+    assert!(
+        all.windows(2).all(|w| w[0].id > w[1].id),
+        "snapshot must be newest first: {all:?}"
+    );
+    assert_eq!(all.iter().filter(|h| h.node_id == "r1").count(), 2);
+    assert_eq!(store.list_comments("r1").unwrap().len(), 2);
+    assert!(store.list_runs("r1").unwrap().is_empty());
+    let count: i64 = probe(&path)
+        .query_row("SELECT count(*) FROM coordinator_handoffs", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 3, "repeat handoff retains earlier deliveries");
+}
+
+#[test]
+fn coordinator_handoff_history_is_newest_first_and_by_id_is_node_scoped() {
+    use roadboard::projects::CoordinatorTarget;
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).unwrap();
+    // Handoff audit comments reference `nodes`, so register the anchors first.
+    store
+        .reconcile_tree(&parser::parse("## C\n- [/] one\n  ^r1\n- [ ] two\n  ^r2\n"))
+        .unwrap();
+    let old = CoordinatorTarget {
+        pane_id: "w1:p1".into(),
+        machine: None,
+        socket: Some("/tmp/old.sock".into()),
+        session_id: Some("session-old".into()),
+    };
+    let new = CoordinatorTarget {
+        pane_id: "w1:p2".into(),
+        machine: Some("remote".into()),
+        socket: None,
+        session_id: Some("session-new".into()),
+    };
+    let id_old = store
+        .record_coordinator_handoff("r1", "alpha", &old)
+        .unwrap();
+    let id_other = store
+        .record_coordinator_handoff("r2", "alpha", &old)
+        .unwrap();
+    let id_new = store
+        .record_coordinator_handoff("r1", "beta", &new)
+        .unwrap();
+
+    // Full per-node history: nothing is collapsed, order is newest first.
+    let history = store.list_coordinator_handoffs("r1").unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history.iter().map(|h| h.id).collect::<Vec<_>>(),
+        vec![id_new, id_old]
+    );
+    assert_eq!(history[0].pane_id, "w1:p2");
+    assert_eq!(history[1].pane_id, "w1:p1");
+    assert_eq!(history[1].socket.as_deref(), Some("/tmp/old.sock"));
+    assert_eq!(
+        store.list_coordinator_handoffs("r2").unwrap()[0].id,
+        id_other
+    );
+
+    // Snapshot listing spans nodes and stays globally newest first.
+    let all = store.all_coordinator_handoffs().unwrap();
+    assert_eq!(
+        all.iter().map(|h| h.id).collect::<Vec<_>>(),
+        vec![id_new, id_other, id_old]
+    );
+
+    // An older delivery is still selectable by id with its exact pane/session,
+    // which is what focusing an old coordinator must jump to.
+    let fetched = store
+        .coordinator_handoff_by_id("r1", id_old)
+        .unwrap()
+        .expect("old handoff still present");
+    assert_eq!(fetched.pane_id, "w1:p1");
+    assert_eq!(fetched.session_id.as_deref(), Some("session-old"));
+    assert_eq!(fetched.socket.as_deref(), Some("/tmp/old.sock"));
+    // A handoff id owned by another node cannot be reused: no row is returned,
+    // so the daemon never hands focus_coordinator a foreign destination.
+    assert!(
+        store
+            .coordinator_handoff_by_id("r2", id_old)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .coordinator_handoff_by_id("r1", 9999)
+            .unwrap()
+            .is_none()
+    );
+    // The single-row helper still resolves only the newest delivery.
+    assert_eq!(
+        store.latest_coordinator_handoff("r1").unwrap().unwrap().id,
+        id_new
+    );
 }
 
 #[test]

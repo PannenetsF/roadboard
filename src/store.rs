@@ -9,12 +9,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{RoadError, RoadResult};
 use crate::model::Tree;
-use crate::protocol::{CommentDto, RunDto};
+use crate::protocol::{CommentDto, CoordinatorHandoffDto, RunDto};
 
 /// Schema version stored in meta; bump and add a migration step when changing.
 /// v2: runs gain herdr_machine/report_token/remote_base; adds remote_endpoints,
 /// remote_reports (nonce dedup), machines catalog cache.
-const SCHEMA_VERSION: u64 = 2;
+/// v3: durable coordinator handoffs (separate from agent runs).
+const SCHEMA_VERSION: u64 = 3;
 
 pub struct Store {
     conn: Connection,
@@ -47,7 +48,7 @@ impl Store {
             )
             .optional()?
             .is_some();
-        let have: u64 = if meta_exists {
+        let mut have: u64 = if meta_exists {
             self.conn
                 .query_row(
                     "SELECT value FROM meta WHERE key='schema_version'",
@@ -61,12 +62,17 @@ impl Store {
             0
         };
         if have == 0 {
-            self.conn.execute_batch(SCHEMA)?;
-            self.conn.execute(
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(COORDINATOR_SCHEMA)?;
+            tx.execute(
                 "INSERT INTO meta(key,value) VALUES('schema_version', ?1)",
                 params![SCHEMA_VERSION.to_string()],
             )?;
-        } else if have == 1 && SCHEMA_VERSION == 2 {
+            tx.commit()?;
+            return Ok(());
+        }
+        if have == 1 {
             // First-ever migration. All DDL in one transaction (SQLite supports
             // ALTER TABLE within a transaction); existing runs are local (NULL
             // machine/token/base) and keep byte-identical behavior.
@@ -100,6 +106,13 @@ impl Store {
                    seen_at     TEXT NOT NULL DEFAULT (datetime('now'))\n\
                  );\n",
             )?;
+            tx.execute("UPDATE meta SET value='2' WHERE key='schema_version'", [])?;
+            tx.commit()?;
+            have = 2;
+        }
+        if have == 2 {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(COORDINATOR_SCHEMA)?;
             tx.execute(
                 "UPDATE meta SET value=?1 WHERE key='schema_version'",
                 params![SCHEMA_VERSION.to_string()],
@@ -771,6 +784,97 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    // ---- coordinator handoffs ---------------------------------------------
+
+    /// Persist delivery before changing the roadmap mark, so a failed CAS
+    /// cannot lose the already-running coordinator. This is not an agent run.
+    pub fn record_coordinator_handoff(
+        &self,
+        node_id: &str,
+        project: &str,
+        target: &crate::projects::CoordinatorTarget,
+    ) -> RoadResult<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO coordinator_handoffs(node_id,project,pane_id,machine,socket,session_id)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                node_id,
+                project,
+                target.pane_id,
+                target.machine,
+                target.socket,
+                target.session_id
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        let location = target.machine.as_deref().unwrap_or("local");
+        tx.execute(
+            "INSERT INTO comments(node_id,author,body) VALUES(?1,'human',?2)",
+            params![node_id, format!(
+                "handed off to new herdr-projects coordinator `{project}` in pane {} @{location}",
+                target.pane_id
+            )],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn latest_coordinator_handoff(
+        &self,
+        node_id: &str,
+    ) -> RoadResult<Option<CoordinatorHandoffDto>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,node_id,project,pane_id,machine,created_at,socket,session_id
+             FROM coordinator_handoffs WHERE node_id=?1 ORDER BY id DESC LIMIT 1",
+                params![node_id],
+                coordinator_handoff_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_coordinator_handoffs(
+        &self,
+        node_id: &str,
+    ) -> RoadResult<Vec<CoordinatorHandoffDto>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,node_id,project,pane_id,machine,created_at,socket,session_id
+             FROM coordinator_handoffs WHERE node_id=?1 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![node_id], coordinator_handoff_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Fetch a specific historical delivery while ensuring it belongs to the
+    /// requested node; a handoff id from another task cannot be reused here.
+    pub fn coordinator_handoff_by_id(
+        &self,
+        node_id: &str,
+        handoff_id: i64,
+    ) -> RoadResult<Option<CoordinatorHandoffDto>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id,node_id,project,pane_id,machine,created_at,socket,session_id
+                 FROM coordinator_handoffs WHERE node_id=?1 AND id=?2",
+                params![node_id, handoff_id],
+                coordinator_handoff_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Saved deliveries for the tree, newest first, without a request per row.
+    pub fn all_coordinator_handoffs(&self) -> RoadResult<Vec<CoordinatorHandoffDto>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,node_id,project,pane_id,machine,created_at,socket,session_id
+             FROM coordinator_handoffs ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], coordinator_handoff_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ---- comments ----------------------------------------------------------
 
     pub fn add_comment(
@@ -885,6 +989,33 @@ pub struct MachineCacheRow {
     pub remote_base: Option<String>,
     pub login_path: Option<String>,
 }
+
+fn coordinator_handoff_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CoordinatorHandoffDto> {
+    Ok(CoordinatorHandoffDto {
+        id: r.get(0)?,
+        node_id: r.get(1)?,
+        project: r.get(2)?,
+        pane_id: r.get(3)?,
+        machine: r.get(4)?,
+        created_at: r.get(5)?,
+        socket: r.get(6)?,
+        session_id: r.get(7)?,
+    })
+}
+
+const COORDINATOR_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS coordinator_handoffs (
+  id         INTEGER PRIMARY KEY,
+  node_id    TEXT NOT NULL,
+  project    TEXT NOT NULL,
+  pane_id    TEXT NOT NULL,
+  machine    TEXT,
+  socket     TEXT,
+  session_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_coordinator_handoffs_node ON coordinator_handoffs(node_id, id);
+"#;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (

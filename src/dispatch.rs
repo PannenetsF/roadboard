@@ -424,7 +424,7 @@ impl<'a> Dispatcher<'a> {
             comments: &comments,
         })
         .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
-        let pane = crate::projects::coordinator_new(
+        let target = crate::projects::coordinator_new(
             project,
             &prompt,
             machine,
@@ -433,8 +433,15 @@ impl<'a> Dispatcher<'a> {
             self.ssh,
         )?;
 
-        // Delivery succeeded: mark the node started (never resurrect a human
-        // final verdict), and leave an audit comment in the sidecar.
+        let pane = target.pane_id.clone();
+        self.store.lock().unwrap()
+            .record_coordinator_handoff(id, project, &target)
+            .map_err(|e| RoadError::Other(format!(
+                "task delivered to coordinator {project} in pane {pane}, but saving its link failed: {e}; do not resend"
+            )))?;
+        crate::events::run_update();
+        // The link and audit comment survive even if the mark CAS fails.
+        // Never resurrect a human final verdict.
         if !matches!(
             r.node.mark,
             Some(crate::model::Mark::Done) | Some(crate::model::Mark::Cancelled)
@@ -444,15 +451,9 @@ impl<'a> Dispatcher<'a> {
                 anchor: id.into(),
                 expected: cur,
                 mark: '/',
-            }])?;
-        }
-        if let Ok(store) = self.store.lock() {
-            let _ = store.add_comment(
-                id,
-                None,
-                "human",
-                &format!("handed off to new herdr-projects coordinator `{project}` in pane {pane}"),
-            );
+            }]).map_err(|e| RoadError::Other(format!(
+                "task delivered to coordinator {project} in pane {pane} and link saved, but marking started failed: {e}; do not resend"
+            )))?;
         }
         Ok(pane)
     }
