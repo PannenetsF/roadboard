@@ -215,7 +215,21 @@ fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
         }
         let req = match serde_json::from_str::<Request>(line.trim()) {
             Ok(req) => req,
-            Err(_) => continue,
+            Err(_) => {
+                if send_frame(
+                    &mut *writer.lock().unwrap(),
+                    &Frame::err(
+                        0,
+                        "unsupported_request",
+                        "unsupported or malformed request; query hello for daemon capabilities",
+                    ),
+                )
+                .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
         };
         if matches!(req, Request::Shutdown) {
             let _ = send_frame(
@@ -305,6 +319,7 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             "server": "roadboard",
             "version": env!("CARGO_PKG_VERSION"),
             "protocol": crate::protocol::PROTOCOL_VERSION,
+            "capabilities": [crate::protocol::COORDINATOR_CAPABILITY],
             "socket": app.paths.socket().to_string_lossy(),
             "client": client,
             "client_version": client_version,

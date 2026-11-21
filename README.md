@@ -76,6 +76,21 @@ herdr plugin link .          # register the local plugin
 herdr server reload-config
 ```
 
+Updating the binary does not replace an already-running roadboard daemon.
+After active runs have finished, restart the matching daemon with the same
+`XDG_DATA_HOME` and Herdr session environment:
+
+```sh
+roadboard daemon stop
+roadboard daemon kick
+```
+
+Coordinator actions negotiate the daemon's `coordinator_sessions_v2`
+capability before sending any task or focus request. An older daemon produces
+an actionable upgrade error instead of silently ignoring new commands for
+30 seconds. Ordinary reporting remains compatible; no daemon or agent is
+automatically stopped during this check.
+
 Bind a key in `~/.config/herdr/config.toml`. A `plugin_action` spawns the binary
 non-interactively, so use `type = "popup"` (a real TTY, like lazygit):
 
@@ -262,10 +277,21 @@ normal threads/worktrees/PR flow.
   update, so even a mark conflict after delivery keeps the jump target.
   Historical text-only handoff comments from older versions are not converted
   into links because they lack reliable machine/server identity.
+- A saved link without a native agent session ID cannot safely distinguish the
+  original coordinator from a replacement in the same pane. Jump refuses that
+  link and asks for manual inspection; it never guesses or resends the task.
+- A project's recorded Herdr socket takes precedence. For a project's first
+  handoff, roadboard preserves its daemon's bound socket or named session rather
+  than silently opening the project in the default session. Remote coordinator
+  launches use the saved machine's session, validate the resolved project
+  directory, and reject reused native sessions before delivery.
 - Delivery is fail-closed: launch failure, an unready/incorrect new pane, a dead
   plugin or a bad slug errors out before any roadmap mark changes; it never
   falls back to an existing coordinator. A new pane may remain open on error
   for inspection. Preview alone creates nothing.
+- Delivery waits for a nonblank native agent session ID, not just an idle
+  screen. Missing identity or an invalid Herdr pane snapshot prevents delivery;
+  enable the agent's Herdr integration and inspect the new pane before retrying.
 - CLI: `roadboard projects`, `roadboard bind-project r12 lagrange-system`,
   `roadboard handoff r12 [--project slug] [--note '…']`,
   `roadboard handoffs r12` (every saved delivery, newest first),
@@ -281,5 +307,18 @@ normal threads/worktrees/PR flow.
 - See [docs/INTEGRATION.md](docs/INTEGRATION.md): frozen interfaces, build
   facts, and safety red lines.
 - `cargo build` / `cargo test` / `cargo clippy --all-targets`.
+- `scripts/acceptance.sh --help`: isolated real-Herdr/Projects acceptance with
+  a deterministic no-model agent.
+  Requires Python 3.11+, Herdr and the coordinator-based Projects plugin;
+  `--dry-run` checks arguments without starting anything. The optional legacy
+  binary exercises safe mixed-version rejection. Never point its fixtures at
+  a real roadmap; the harness creates and cleans its own named sessions and data.
 - On macOS the `cc` on PATH is Homebrew GCC (cannot link libiconv);
   `.cargo/config.toml` pins `/usr/bin/clang`.
+
+```sh
+scripts/acceptance.sh \
+  --roadboard /absolute/path/to/roadboard \
+  --legacy-roadboard /absolute/path/to/previous/roadboard \
+  --evidence-dir /var/tmp/rb-acceptance
+```

@@ -230,12 +230,91 @@ fn control_path_for(control_dir: &Path, home: &str) -> String {
 impl SshBridge {
     pub fn projects_command(&self, m: &MachineRec, args: &[&str]) -> RoadResult<String> {
         let path = "$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH";
-        let mut script = format!("export PATH=\"{path}\"; exec herdr-projects");
+        let session = sh_quote(&m.session);
+        let mut script = format!(
+            "export PATH=\"{path}\"; unset HERDR_SOCKET_PATH; export HERDR_SESSION={session}; exec herdr-projects"
+        );
         for arg in args {
             script.push(' ');
             script.push_str(&crate::remote::sh_quote(arg));
         }
         self.sh(m, &script, &[], None)
+    }
+
+    pub(crate) fn projects_directory(
+        &self,
+        machine: &MachineRec,
+        slug: &str,
+    ) -> RoadResult<(String, String)> {
+        #[derive(serde::Deserialize)]
+        struct ProjectsConfig {
+            root: Option<String>,
+        }
+
+        let discovery = self.sh(
+            machine,
+            r#"
+printf '%s\000%s\000%s\000' "$HOME" "${HERDR_PROJECTS_ROOT:-}" "$PWD"
+if [ -z "${HERDR_PROJECTS_ROOT:-}" ] && [ -f "$HOME/.config/herdr-projects/config.toml" ]; then
+    cat "$HOME/.config/herdr-projects/config.toml" || exit 1
+fi
+"#,
+            &[],
+            None,
+        )?;
+        let mut fields = discovery.splitn(4, '\0');
+        let home = fields.next().unwrap_or("");
+        let environment_root = fields.next().unwrap_or("");
+        let working_directory = fields.next().unwrap_or("");
+        let config = fields.next().ok_or_else(|| {
+            RoadError::Other(
+                "remote projects discovery returned incomplete root information".into(),
+            )
+        })?;
+        if !Path::new(home).is_absolute() || !Path::new(working_directory).is_absolute() {
+            return Err(RoadError::Other(
+                "remote projects discovery returned invalid HOME/working directory".into(),
+            ));
+        }
+        let configured_root = if environment_root.is_empty() {
+            toml::from_str::<ProjectsConfig>(config)
+                .map_err(|error| {
+                    RoadError::Other(format!("invalid remote herdr-projects config: {error}"))
+                })?
+                .root
+                .filter(|root| !root.is_empty())
+        } else {
+            Some(environment_root.to_string())
+        };
+        let root = match configured_root.as_deref() {
+            None => Path::new(home).join(".herdr-projects"),
+            Some("~") => PathBuf::from(home),
+            Some(root) => match root.strip_prefix("~/") {
+                Some(relative) => Path::new(home).join(relative),
+                None => Path::new(working_directory).join(root),
+            },
+        };
+        let canonical = self.sh(
+            machine,
+            r#"
+root=$(cd "$1" && pwd -P) || exit 1
+project_dir=$(cd "$1/$2" && pwd -P) || exit 1
+printf '%s\000%s' "$root" "$project_dir"
+"#,
+            &[&root.to_string_lossy(), slug],
+            None,
+        )?;
+        let (root, project_dir) = canonical.split_once('\0').ok_or_else(|| {
+            RoadError::Other(
+                "remote projects discovery returned no canonical project directory".into(),
+            )
+        })?;
+        if !Path::new(root).is_absolute() || !Path::new(project_dir).is_absolute() {
+            return Err(RoadError::Other(
+                "remote projects discovery returned non-absolute directories".into(),
+            ));
+        }
+        Ok((root.to_string(), project_dir.to_string()))
     }
 
     pub fn projects_panes(

@@ -32,6 +32,13 @@ planning. Read this alongside the README.
   written back to the file.
 - `client.rs::Client::connect/call`; `daemon.rs::{run,kick,App}`;
   `dispatch.rs::Dispatcher`.
+- `Hello` additively advertises `capabilities`. `coordinator_sessions_v2`
+  covers safe coordinator handoff/history/focus; the client requires it before
+  sending those actions and reports an upgrade/restart error when absent.
+  Protocol generation remains 1, and legacy reporting/stop requests remain
+  available without negotiation. Unknown or malformed requests receive an
+  `unsupported_request` error with reserved correlation id 0 instead of being
+  silently dropped. No capability check restarts a daemon or launches an agent.
 - Coordinator handoff (additive, 2026-10): new module `projects.rs`
   (`{bin,root,list,coordinator_prompt,valid_slug}` — CLI bridge to
   herdr-projects); new requests `ListProjects` / `BindProject {id,project}` /
@@ -41,6 +48,11 @@ planning. Read this alongside the README.
   `prompt::build_coordinator` reuses assembly without the run-protocol
   trailer; `Dispatcher::handoff_to_coordinator` delivers BEFORE any mark
   change, persists the delivery + sidecar comment, then sets `/` (no run row).
+  Both local and remote delivery wait for a nonblank native session identity
+  and reject reuse against the pre-launch snapshot. Invalid pane snapshots
+  are errors, never an empty set of existing panes. First local handoffs keep
+  the daemon's server target; remote opens use the saved machine's session
+  and compare against the remotely resolved canonical project directory.
 - Coordinator jump (additive, 2026-11): DB v3 adds `coordinator_handoffs`
   (delivery history with node/project/pane/machine/socket/session identity).
   Successful prompt delivery commits its link + audit comment before mark CAS;
@@ -56,7 +68,8 @@ planning. Read this alongside the README.
   selects the latest delivery, an explicit id selects that historical delivery,
   and the lookup is node-scoped (`WHERE node_id=? AND id=?`) so a handoff id
   belonging to another task is rejected as `NotFound` before any herdr call.
-  Gone/reused sessions are errors; focus never starts, prompts, or resends to an
+  Gone/reused sessions and links without native session identity are errors;
+  focus never starts, prompts, or resends to an
   agent. TUI `J` embeds this: one saved delivery focuses directly, several open
   a newest-first chooser (`j`/`k`, `Enter`/`y`, `Esc`/`q`/`h`/`Left` cancels);
   CLI `roadboard handoffs <id>` and

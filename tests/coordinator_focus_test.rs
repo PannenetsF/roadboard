@@ -8,20 +8,32 @@ use roadboard::protocol::CoordinatorHandoffDto;
 #[test]
 fn focus_uses_recorded_server_and_exact_pane_without_dispatch() {
     for remote in [false, true] {
-        for state in ["live", "gone", "reused", "offline"] {
+        for state in [
+            "live",
+            "gone",
+            "reused",
+            "missing_identity",
+            "empty_identity",
+            "no_agent",
+            "offline",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("calls");
             let bin = dir.path().join("herdr");
             let panes = match state {
                 "gone" => "[]".to_string(),
-                _ => format!(
-                    r#"[{{"pane_id":"w3:p1","workspace_id":"w3","agent":"claude","agent_session":{{"value":"{}"}}}}]"#,
-                    if state == "reused" {
-                        "different"
-                    } else {
-                        "original"
+                _ => serde_json::json!([{
+                    "pane_id": "w3:p1",
+                    "workspace_id": "w3",
+                    "agent": if state == "no_agent" { "" } else { "claude" },
+                    "agent_session": match state {
+                        "missing_identity" => serde_json::Value::Null,
+                        "empty_identity" => serde_json::json!({"value": ""}),
+                        "reused" => serde_json::json!({"value": "different"}),
+                        _ => serde_json::json!({"value": "original"}),
                     }
-                ),
+                }])
+                .to_string(),
             };
             std::fs::write(
                 &bin,
@@ -76,6 +88,46 @@ else exit 1; fi
             }
             assert!(!calls.contains("agent prompt"));
             assert!(!calls.contains("open "));
+        }
+    }
+}
+
+#[test]
+fn focus_rejects_missing_or_empty_identity_without_any_herdr_call() {
+    for remote in [false, true] {
+        for session_id in [None, Some(""), Some(" \t\n")] {
+            let directory = tempfile::tempdir().unwrap();
+            let log = directory.path().join("calls");
+            let binary = directory.path().join("herdr");
+            std::fs::write(
+                &binary,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\necho '{{\"result\":{{}}}}'\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let handoff = CoordinatorHandoffDto {
+                id: 42,
+                node_id: "r1".into(),
+                project: "alpha".into(),
+                pane_id: "w3:p1".into(),
+                machine: remote.then(|| "remote-host".into()),
+                socket: (!remote).then(|| "/tmp/original-server.sock".into()),
+                session_id: session_id.map(str::to_owned),
+                created_at: "now".into(),
+            };
+            let error = focus_coordinator(&HerdrCli::new(binary.to_string_lossy()), &handoff)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("handoff 42 has no saved session identity"),
+                "{error}"
+            );
+            assert!(error.contains("inspect it manually in Herdr"), "{error}");
+            assert!(error.contains("task was not resent"), "{error}");
+            assert!(!log.exists());
         }
     }
 }

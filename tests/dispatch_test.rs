@@ -403,8 +403,8 @@ echo 'opened `alpha` in workspace ws (pane new)'
             r#"#!/bin/sh
 if [ "$1 $2" = 'pane list' ]; then
   if [ -f '{opened}' ]; then
-    printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"new","workspace_id":"ws","cwd":"{cwd}","agent":"claude","agent_status":"idle"}}]}}}}'
-  else printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"old","workspace_id":"ws","agent":"claude","agent_status":"working"}}]}}}}'; fi
+    printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"new","workspace_id":"ws","cwd":"{cwd}","agent":"claude","agent_status":"idle","agent_session":{{"value":"new-session"}}}}]}}}}'
+  else printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"old","workspace_id":"ws","agent":"claude","agent_status":"working","agent_session":{{"value":"old-session"}}}}]}}}}'; fi
 elif [ "$1 $2 $3" = 'agent prompt new' ]; then
   printf '%s\n' "$4" > '{log}'
   printf '%s\n' '{{"result":{{}}}}'
@@ -450,6 +450,7 @@ else exit 1; fi
         .unwrap();
     assert_eq!(handoff.project, "alpha");
     assert_eq!(handoff.pane_id, "new");
+    assert_eq!(handoff.session_id.as_deref(), Some("new-session"));
     assert!(handoff.machine.is_none());
     assert!(
         env.store

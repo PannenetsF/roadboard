@@ -3400,8 +3400,23 @@ mod tests {
                 .unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             for (expected, reply) in steps {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                let line = loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if request["type"] != "hello" {
+                        break line;
+                    }
+                    let hello = crate::protocol::Frame::ok(
+                        21,
+                        serde_json::json!({
+                            "server": "roadboard",
+                            "protocol": crate::protocol::PROTOCOL_VERSION,
+                            "capabilities": [crate::protocol::COORDINATOR_CAPABILITY],
+                        }),
+                    );
+                    writeln!(stream, "{}", serde_json::to_string(&hello).unwrap()).unwrap();
+                };
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&line).unwrap(),
                     expected

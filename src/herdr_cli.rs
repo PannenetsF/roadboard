@@ -123,8 +123,24 @@ impl HerdrCli {
             args.push("--workspace");
             args.push(&ws);
         }
-        let r = self.call(&args, CALL_TIMEOUT)?;
-        Ok(serde_json::from_value(r["panes"].clone()).unwrap_or_default())
+        let snapshot = self.call(&args, CALL_TIMEOUT)?;
+        let panes = snapshot
+            .get("panes")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                RoadError::Herdr(
+                    "invalid `herdr pane list` snapshot: expected result.panes to be an array"
+                        .into(),
+                )
+            })?;
+        if let Some(index) = panes.iter().position(|pane| !pane.is_object()) {
+            return Err(RoadError::Herdr(format!(
+                "invalid `herdr pane list` snapshot: pane at index {index} is not an object"
+            )));
+        }
+        serde_json::from_value(serde_json::Value::Array(panes.clone())).map_err(|error| {
+            RoadError::Herdr(format!("invalid `herdr pane list` snapshot: {error}"))
+        })
     }
 
     /// The currently focused workspace id, if any.

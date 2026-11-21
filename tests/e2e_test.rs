@@ -194,6 +194,60 @@ fn ping_over_real_socket() {
 }
 
 #[test]
+fn hello_advertises_safe_coordinator_capability() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let scratch = setup();
+    let mut client = Client::connect(&scratch.socket).unwrap();
+    let hello = client
+        .call(&Request::Hello {
+            client: None,
+            client_version: None,
+        })
+        .unwrap();
+    assert_eq!(hello["protocol"], roadboard::protocol::PROTOCOL_VERSION);
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == roadboard::protocol::COORDINATOR_CAPABILITY)
+    );
+}
+
+#[test]
+fn malformed_and_unknown_requests_receive_errors_without_closing_connection() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let scratch = setup();
+    let mut stream = retry_connect(&scratch.socket);
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    for request in ["not json", r#"{"type":"future_unsupported_command"}"#] {
+        writeln!(stream, "{request}").unwrap();
+        let frame = loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let frame: Frame = serde_json::from_str(&line).unwrap();
+            if !frame.is_event() {
+                break frame;
+            }
+        };
+        assert_eq!(frame.id, Some(0));
+        assert!(!frame.ok);
+        assert_eq!(frame.error.unwrap().code, "unsupported_request");
+    }
+    writeln!(stream, r#"{{"type":"ping"}}"#).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let frame: Frame = serde_json::from_str(&line).unwrap();
+    assert!(frame.ok);
+    assert_eq!(frame.id, Some(1));
+}
+
+#[test]
 fn coordinator_links_are_exposed_and_focus_only_the_saved_pane() {
     let _lock = lock_env();
     let _env = EnvGuard::new(BASE_VARS);

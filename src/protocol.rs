@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 /// Bumped on any wire-incompatible change. External clients (e.g. the Obsidian
 /// plugin) check this against their own number after `hello`.
 pub const PROTOCOL_VERSION: u64 = 1;
+pub const COORDINATOR_CAPABILITY: &str = "coordinator_sessions_v2";
 
 /// Address a node either by stable id or by its current (chain, 0-based line).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -249,6 +249,49 @@ pub struct CoordinatorTarget {
     pub session_id: Option<String>,
 }
 
+fn inherited_session_socket(herdr: &crate::herdr_cli::HerdrCli) -> RoadResult<Option<PathBuf>> {
+    let Some(session) = std::env::var("HERDR_SESSION")
+        .ok()
+        .filter(|session| !session.is_empty())
+    else {
+        return Ok(None);
+    };
+    let output = crate::herdr_cli::wait_output(
+        Command::new(&herdr.bin)
+            .env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_SESSION")
+            .args(["session", "list", "--json"]),
+        crate::herdr_cli::CALL_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(RoadError::Other(format!(
+            "cannot resolve Herdr session {session:?}; no coordinator opened: {}",
+            output.stderr.trim()
+        )));
+    }
+    let catalog: serde_json::Value = serde_json::from_str(&output.stdout)?;
+    let socket = catalog["sessions"]
+        .as_array()
+        .and_then(|sessions| {
+            sessions
+                .iter()
+                .find(|candidate| candidate["name"].as_str() == Some(&session))
+        })
+        .and_then(|entry| entry["socket_path"].as_str())
+        .filter(|socket| Path::new(socket).is_absolute())
+        .ok_or_else(|| {
+            RoadError::Other(format!(
+                "Herdr session {session:?} has no known socket; no coordinator opened"
+            ))
+        })?;
+    Ok(Some(PathBuf::from(socket)))
+}
+
+fn coordinator_session_id(pane: &crate::herdr_cli::Pane) -> Option<&str> {
+    pane.session_id()
+        .filter(|session| !session.trim().is_empty())
+}
+
 /// Create a fresh coordinator and address only the pane returned by that open.
 /// Never use `coordinator prompt`: its most-recently-active selection can send
 /// this task into an unrelated, already-running coordinator conversation.
@@ -290,16 +333,18 @@ pub fn coordinator_new(
     };
     let mut target = herdr.clone();
     target.machine = None;
-    target.socket = socket;
+    target.socket = socket.or_else(|| herdr.socket.clone());
+    if target.socket.is_none() {
+        target.socket = inherited_session_socket(&target)?;
+    }
     let before = target.panes(None)?;
     let mut cmd = Command::new(b);
     cmd.env_remove("HERDR_SOCKET_PATH")
-        .env_remove("HERDR_SESSION")
         .args(["--root"])
         .arg(&root)
         .args(["open", slug, "--new", "--tab"]);
     if let Some(socket) = &target.socket {
-        cmd.arg("--socket").arg(socket);
+        cmd.env_remove("HERDR_SESSION").arg("--socket").arg(socket);
     }
     let out = crate::herdr_cli::wait_output(&mut cmd, std::time::Duration::from_secs(18))?;
     if !out.status.success() {
@@ -339,15 +384,31 @@ pub fn coordinator_new(
                 "new coordinator pane {pane} has unexpected cwd; no prompt sent"
             )));
         }
-        if new
-            .session_id()
-            .is_some_and(|session| before.iter().any(|p| p.session_id() == Some(session)))
-        {
+        let session_id = coordinator_session_id(new);
+        if session_id.is_some_and(|session| {
+            before
+                .iter()
+                .filter_map(coordinator_session_id)
+                .any(|existing| existing == session)
+        }) {
             return Err(RoadError::Other(format!(
                 "new pane {pane} reused an existing agent session; no prompt sent"
             )));
         }
-        if !new.agent.is_empty() && matches!(new.agent_status.as_str(), "idle" | "done" | "working")
+        if std::time::Instant::now() >= deadline {
+            if session_id.is_none() {
+                return Err(RoadError::Other(format!(
+                    "new coordinator pane {pane} did not report a nonblank native session identity before readiness timeout; inspect it manually in Herdr; no prompt sent"
+                )));
+            }
+            return Err(RoadError::Other(format!(
+                "new coordinator pane {pane} did not become ready before timeout ({}); no prompt sent, existing coordinators untouched",
+                new.agent_status
+            )));
+        }
+        if let Some(session_id) = session_id
+            && !new.agent.is_empty()
+            && matches!(new.agent_status.as_str(), "idle" | "done" | "working")
         {
             target.agent_prompt_nowait(&pane, text)?;
             return Ok(CoordinatorTarget {
@@ -357,14 +418,8 @@ pub fn coordinator_new(
                     .socket
                     .as_ref()
                     .map(|s| s.to_string_lossy().into_owned()),
-                session_id: new.session_id().map(str::to_owned),
+                session_id: Some(session_id.to_owned()),
             });
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(RoadError::Other(format!(
-                "new coordinator pane {pane} is not ready ({}); task not sent, existing coordinators untouched",
-                new.agent_status
-            )));
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
@@ -377,9 +432,12 @@ fn coordinator_new_remote(
     herdr: &crate::herdr_cli::HerdrCli,
     ssh: &crate::remote::SshBridge,
 ) -> RoadResult<CoordinatorTarget> {
-    let remote_root = format!("$HOME/.herdr-projects/{slug}");
+    let (remote_root, project_dir) = ssh.projects_directory(machine, slug)?;
     let before = ssh.projects_panes(machine, herdr)?;
-    let out = ssh.projects_command(machine, &["open", slug, "--new", "--tab"])?;
+    let out = ssh.projects_command(
+        machine,
+        &["--root", &remote_root, "open", slug, "--new", "--tab"],
+    )?;
     let prefix = format!("opened `{slug}` in workspace ");
     let pane = out
         .lines()
@@ -389,7 +447,7 @@ fn coordinator_new_remote(
                 .1
                 .strip_suffix(')')
         })
-        .filter(|p| !before.iter().any(|x| x.pane_id == *p))
+        .filter(|pane| !pane.is_empty() && !before.iter().any(|existing| existing.pane_id == *pane))
         .ok_or_else(|| {
             RoadError::Other("remote plugin did not report a fresh coordinator pane".into())
         })?
@@ -397,31 +455,52 @@ fn coordinator_new_remote(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let panes = ssh.projects_panes(machine, herdr)?;
-        let p = panes.iter().find(|p| p.pane_id == pane).ok_or_else(|| {
-            RoadError::Other(format!("remote coordinator pane {pane} disappeared"))
-        })?;
-        if !p.cwd.starts_with("/")
-            || !p.cwd.ends_with(&format!("/.herdr-projects/{slug}")) && p.cwd != remote_root
-        {
+        let new = panes
+            .iter()
+            .find(|candidate| candidate.pane_id == pane)
+            .ok_or_else(|| {
+                RoadError::Other(format!("remote coordinator pane {pane} disappeared"))
+            })?;
+        if new.cwd != project_dir {
             return Err(RoadError::Other(format!(
-                "remote coordinator pane {pane} has unexpected cwd {}",
-                p.cwd
+                "remote coordinator pane {pane} has unexpected cwd {}; expected {project_dir}; no prompt sent",
+                new.cwd
             )));
         }
-        if !p.agent.is_empty() && matches!(p.agent_status.as_str(), "idle" | "working" | "done") {
-            let hc = herdr.clone().with_machine(machine.label.clone());
-            hc.agent_prompt_nowait(&pane, text)?;
+        let session_id = coordinator_session_id(new);
+        if session_id.is_some_and(|session| {
+            before
+                .iter()
+                .filter_map(coordinator_session_id)
+                .any(|existing| existing == session)
+        }) {
+            return Err(RoadError::Other(format!(
+                "remote pane {pane} reused an existing agent session; no prompt sent"
+            )));
+        }
+        if std::time::Instant::now() >= deadline {
+            if session_id.is_none() {
+                return Err(RoadError::Other(format!(
+                    "remote coordinator pane {pane} did not report a nonblank native session identity before readiness timeout; inspect it manually in Herdr; no prompt sent"
+                )));
+            }
+            return Err(RoadError::Other(format!(
+                "remote coordinator pane {pane} did not become ready before timeout ({}); no prompt sent",
+                new.agent_status
+            )));
+        }
+        if let Some(session_id) = session_id
+            && !new.agent.is_empty()
+            && matches!(new.agent_status.as_str(), "idle" | "working" | "done")
+        {
+            let target = herdr.clone().with_machine(machine.label.clone());
+            target.agent_prompt_nowait(&pane, text)?;
             return Ok(CoordinatorTarget {
                 pane_id: pane,
                 machine: Some(machine.label.clone()),
                 socket: None,
-                session_id: p.session_id().map(str::to_owned),
+                session_id: Some(session_id.to_owned()),
             });
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(RoadError::Other(format!(
-                "remote coordinator pane {pane} is not ready"
-            )));
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -433,6 +512,16 @@ pub fn focus_coordinator(
     herdr: &crate::herdr_cli::HerdrCli,
     handoff: &crate::protocol::CoordinatorHandoffDto,
 ) -> RoadResult<()> {
+    let session_id = handoff
+        .session_id
+        .as_deref()
+        .filter(|session| !session.trim().is_empty())
+        .ok_or_else(|| {
+            RoadError::Other(format!(
+                "coordinator handoff {} has no saved session identity; cannot safely focus pane {}; inspect it manually in Herdr; task was not resent",
+                handoff.id, handoff.pane_id
+            ))
+        })?;
     let mut target = herdr.clone();
     target.machine = handoff.machine.clone();
     target.socket = handoff.socket.as_ref().map(PathBuf::from);
@@ -447,12 +536,7 @@ pub fn focus_coordinator(
                 handoff.machine.as_deref().unwrap_or("local")
             ))
         })?;
-    if pane.agent.is_empty()
-        || handoff
-            .session_id
-            .as_deref()
-            .is_some_and(|s| pane.session_id() != Some(s))
-    {
+    if pane.agent.is_empty() || pane.session_id() != Some(session_id) {
         return Err(RoadError::Other(format!(
             "pane {} no longer contains the original coordinator session; task was not resent",
             handoff.pane_id
