@@ -188,6 +188,13 @@ pub enum Cmd {
     Doctor,
     /// Print the unix-socket path clients should dial (ROADBOARD_SOCKET-aware).
     SocketPath,
+    /// Print (creating if absent) or rotate the loopback WebSocket bearer token.
+    #[command(name = "web-token")]
+    WebToken {
+        /// Generate and atomically replace the token on disk.
+        #[arg(long)]
+        rotate: bool,
+    },
 }
 
 #[derive(Clone, clap::ValueEnum)]
@@ -541,6 +548,15 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
         Cmd::Doctor => doctor(&paths),
         Cmd::SocketPath => {
             println!("{}", paths.client_socket().display());
+            Ok(())
+        }
+        Cmd::WebToken { rotate } => {
+            let token = if rotate {
+                crate::web_ws::rotate_web_token(&paths)?
+            } else {
+                crate::web_ws::ensure_web_token(&paths)?
+            };
+            println!("{token}");
             Ok(())
         }
     }

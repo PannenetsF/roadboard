@@ -226,6 +226,8 @@ fn request_id(req: &Request) -> u64 {
     match req {
         Request::Ping => 1,
         Request::GetTree => 2,
+        Request::GetBoardSnapshot => 33,
+        Request::GetNodeBundle { .. } => 34,
         Request::SetMark { .. } => 3,
         Request::OpenDetail { .. } => 4,
         Request::GetDetail { .. } => 11,

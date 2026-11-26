@@ -374,6 +374,7 @@ mod tests {
             },
             stages: vec![],
             chains: chain.into_iter().collect(),
+            web: crate::config::WebConfig::default(),
         }
     }
 

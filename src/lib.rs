@@ -28,5 +28,6 @@ pub mod skill;
 pub mod store;
 pub mod tui;
 pub mod watcher;
+pub mod web_ws;
 
 pub use error::{RoadError, RoadResult};

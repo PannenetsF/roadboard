@@ -251,6 +251,59 @@ pub fn set_bindings(
     Ok(())
 }
 
+/// Remove a scalar binding key from a detail note's leading YAML frontmatter.
+/// If the detail note does not exist yet, this is a no-op (no empty file is created).
+pub fn clear_binding(
+    gateway: &Gateway,
+    roadmap_abs: &Path,
+    id: &str,
+    key: &str,
+) -> RoadResult<()> {
+    if !matches!(
+        key,
+        "cwd" | "harness" | "timeout_minutes" | "workspace" | "machine" | "project"
+    ) {
+        return Err(RoadError::Other(format!("unknown binding key {key}")));
+    }
+    let rel = rel_path(roadmap_abs, id)?;
+    let abs = gateway.vault_root.join(&rel);
+    if !abs.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&abs)?;
+    let updated = remove_frontmatter_key(&text, key);
+    if updated != text {
+        gateway.write_detail(&rel, &updated)?;
+    }
+    Ok(())
+}
+
+/// Remove a scalar `key: ...` line from the leading YAML frontmatter block, if
+/// present. Preserves all other frontmatter entries and body content.
+fn remove_frontmatter_key(text: &str, key: &str) -> String {
+    if let Some(rest) = text.strip_prefix("---")
+        && let Some(rel_end) = rest.find("\n---")
+    {
+        let inner = if rel_end == 0 {
+            ""
+        } else {
+            rest[1..rel_end].trim_start_matches('\n')
+        };
+        let body = &rest[rel_end + 4..]; // skip the closing "\n---"
+        let body = body.strip_prefix('\n').unwrap_or(body);
+
+        let lines: Vec<&str> = inner
+            .lines()
+            .filter(|l| !l.split_once(':').is_some_and(|(k, _)| k.trim() == key))
+            .collect();
+        if lines.is_empty() {
+            return body.to_string();
+        }
+        return format!("---\n{}\n---\n{}", lines.join("\n"), body);
+    }
+    text.to_string()
+}
+
 /// Insert/replace `key: value` in the leading frontmatter block. Creates the
 /// block at the very top when missing.
 fn upsert_frontmatter(text: &str, key: &str, value: &str) -> String {
@@ -285,7 +338,9 @@ fn upsert_frontmatter(text: &str, key: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_description, upsert_description_section, upsert_frontmatter};
+    use super::{
+        extract_description, remove_frontmatter_key, upsert_description_section, upsert_frontmatter,
+    };
     use crate::binding::parse_frontmatter;
 
     #[test]
@@ -376,5 +431,19 @@ mod tests {
         assert_eq!(once, "## Description\nfresh\n\n## Keep\nme\n");
         let twice = upsert_description_section(&once, "fresh");
         assert_eq!(twice, once, "second upsert must be stable");
+    }
+
+    #[test]
+    fn removes_frontmatter_key_preserving_other_keys_and_body() {
+        let text = "---\nid: r1\ntags:\n  - roadboard-detail\nproject: \"nix-hm\"\nmachine: \"devbox\"\n---\n# Title\n\nbody\n";
+        let out = remove_frontmatter_key(text, "project");
+        let fm = parse_frontmatter(&out);
+        assert!(fm.get("project").is_none(), "project should be removed: {out}");
+        assert_eq!(fm.get("machine").map(String::as_str), Some("devbox"));
+        assert!(out.contains("id: r1"));
+        assert!(out.contains("- roadboard-detail"));
+        assert!(out.contains("# Title\n\nbody\n"));
+        // Removing a missing key is a no-op.
+        assert_eq!(remove_frontmatter_key(&out, "project"), out);
     }
 }

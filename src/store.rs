@@ -784,6 +784,57 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Most recent run (highest id) per node_id, in a single query.
+    pub fn latest_runs_by_node(&self) -> RoadResult<std::collections::HashMap<String, RunDto>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.node_id, r.stage, r.harness, r.status, r.outcome,
+                    r.pane_id, r.pane_label, r.result_summary, r.started_at, r.ended_at,
+                    r.herdr_machine
+             FROM runs r
+             INNER JOIN (
+               SELECT node_id, MAX(id) AS max_id FROM runs GROUP BY node_id
+             ) latest ON r.id = latest.max_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(RunDto {
+                id: r.get(0)?,
+                node_id: r.get(1)?,
+                stage: r.get(2)?,
+                harness: r.get(3)?,
+                status: r.get(4)?,
+                outcome: r.get(5)?,
+                pane_id: r.get(6)?,
+                pane_label: r.get(7)?,
+                result_summary: r.get(8)?,
+                started_at: r.get(9)?,
+                ended_at: r.get(10)?,
+                machine: r.get(11)?,
+            })
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let dto = row?;
+            out.insert(dto.node_id.clone(), dto);
+        }
+        Ok(out)
+    }
+
+    /// Total run counts per node_id, in a single query.
+    pub fn run_counts(&self) -> RoadResult<std::collections::HashMap<String, usize>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT node_id, COUNT(*) FROM runs GROUP BY node_id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (node_id, count) = row?;
+            out.insert(node_id, count.max(0) as usize);
+        }
+        Ok(out)
+    }
+
     // ---- coordinator handoffs ---------------------------------------------
 
     /// Persist delivery before changing the roadmap mark, so a failed CAS
@@ -907,6 +958,24 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Non-deleted comment counts per node_id, in a single query.
+    pub fn comment_counts(&self) -> RoadResult<std::collections::HashMap<String, usize>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, COUNT(*) FROM comments
+             WHERE deleted_at IS NULL
+             GROUP BY node_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (node_id, count) = row?;
+            out.insert(node_id, count.max(0) as usize);
+        }
+        Ok(out)
     }
 
     pub fn record_file_rev(

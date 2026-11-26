@@ -12,10 +12,18 @@
 
 use serde::{Deserialize, Serialize};
 
+fn deserialize_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Bumped on any wire-incompatible change. External clients (e.g. the Obsidian
 /// plugin) check this against their own number after `hello`.
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const COORDINATOR_CAPABILITY: &str = "coordinator_sessions_v2";
+pub const WEB_SNAPSHOT_CAPABILITY: &str = "web_snapshot_v1";
 
 /// Address a node either by stable id or by its current (chain, 0-based line).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -39,6 +47,15 @@ pub enum Request {
     Ping,
     /// Return the full parsed tree + file metadata.
     GetTree,
+    /// Aggregate board snapshot for web clients: meta, defaults, machines,
+    /// projects, full tree, and per-node summaries in one RPC.
+    GetBoardSnapshot,
+    /// Aggregate detail/comments/runs/handoffs/binding bundle for a single node.
+    GetNodeBundle {
+        id: String,
+        #[serde(default)]
+        probe_binding: bool,
+    },
     /// Set a node's bracket mark via the Obsidian gateway (CAS when `expected`).
     /// When `run_id` is present the request is AGENT-scoped: it may only touch
     /// the node bound to that open run and may only set review (`?`) / blocked
@@ -73,16 +90,19 @@ pub enum Request {
     /// Bind a node's dispatch cwd by writing it into its detail frontmatter.
     /// With `machine`, cwd+machine are written in one edit and the cwd is
     /// validated on that remote machine when reachable (warn-and-persist when
-    /// the machine is offline).
+    /// the machine is offline). Empty string or null clears the `cwd:` binding.
     BindCwd {
         id: String,
+        #[serde(default, deserialize_with = "deserialize_string_or_null")]
         cwd: String,
         #[serde(default)]
         machine: Option<String>,
     },
     /// Bind a node to a remote herdr machine label (frontmatter `machine:`).
+    /// Empty string or null clears the binding.
     BindMachine {
         id: String,
+        #[serde(default, deserialize_with = "deserialize_string_or_null")]
         machine: String,
     },
     /// Active herdr-projects projects (for the coordinator-handoff picker).
@@ -92,9 +112,10 @@ pub enum Request {
     },
     /// Bind a node to a herdr-projects slug (frontmatter `project:`); the node
     /// is then handed to a fresh coordinator in that project instead of
-    /// spawning a road-rN agent. Empty string clears the binding.
+    /// spawning a road-rN agent. Empty string or null clears the binding.
     BindProject {
         id: String,
+        #[serde(default, deserialize_with = "deserialize_string_or_null")]
         project: String,
     },
     /// Hand a node off to a herdr-projects coordinator: build the same prompt a
@@ -187,6 +208,7 @@ pub enum Request {
     /// delete of a node.
     DeleteTask {
         id: String,
+        #[serde(default)]
         hard: bool,
     },
     /// Phase B: dispatch a node into a real herdr agent pane.

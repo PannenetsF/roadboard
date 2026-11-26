@@ -125,10 +125,20 @@ pub fn run() -> RoadResult<()> {
         }
     });
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let web_ws_handle = if app.cfg.web.enabled {
+        Some(crate::web_ws::spawn(app.clone(), shutdown_rx))
+    } else {
+        None
+    };
+    let shutdown_tx = Arc::new(shutdown_tx);
+
     for stream in listener.incoming().flatten() {
         let app = app.clone();
+        let shutdown_tx = shutdown_tx.clone();
+        let web_ws_handle = web_ws_handle.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection(app, stream);
+            let _ = handle_connection(app, stream, shutdown_tx, web_ws_handle);
         });
     }
     Ok(())
@@ -179,7 +189,12 @@ fn spawn_detached() -> RoadResult<()> {
     Ok(())
 }
 
-fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
+fn handle_connection(
+    app: App,
+    stream: UnixStream,
+    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    web_ws_handle: Option<crate::web_ws::WebWsHandle>,
+) -> RoadResult<()> {
     use std::sync::mpsc;
     // One shared writer: request/response loop and the event-forwarder thread
     // both send frames down the same socket.
@@ -236,6 +251,11 @@ fn handle_connection(app: App, stream: UnixStream) -> RoadResult<()> {
                 &mut *writer.lock().unwrap(),
                 &Frame::ok(frame_id(&req), serde_json::json!({"shutting_down": true})),
             );
+            let _ = shutdown_tx.send(true);
+            if let Some(handle) = &web_ws_handle {
+                let _ = handle.wait_timeout(std::time::Duration::from_millis(500));
+            }
+            let _ = std::fs::remove_file(app.paths.socket());
             std::process::exit(0);
         }
         let id = frame_id(&req);
@@ -267,6 +287,8 @@ fn frame_id(req: &Request) -> u64 {
     match req {
         Request::Ping => 1,
         Request::GetTree => 2,
+        Request::GetBoardSnapshot => 33,
+        Request::GetNodeBundle { .. } => 34,
         Request::SetMark { .. } => 3,
         Request::OpenDetail { .. } => 4,
         Request::GetDetail { .. } => 11,
@@ -308,7 +330,7 @@ fn send_frame(out: &mut impl Write, frame: &Frame) -> RoadResult<()> {
 }
 
 /// Handle one request against shared services.
-fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
+pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
     match req {
         Request::Ping => Ok(serde_json::json!({"ok":true})),
 
@@ -319,7 +341,10 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             "server": "roadboard",
             "version": env!("CARGO_PKG_VERSION"),
             "protocol": crate::protocol::PROTOCOL_VERSION,
-            "capabilities": [crate::protocol::COORDINATOR_CAPABILITY],
+            "capabilities": [
+                crate::protocol::COORDINATOR_CAPABILITY,
+                crate::protocol::WEB_SNAPSHOT_CAPABILITY,
+            ],
             "socket": app.paths.socket().to_string_lossy(),
             "client": client,
             "client_version": client_version,
@@ -344,6 +369,12 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             value["coordinator_handoffs"] =
                 serde_json::to_value(app.store.lock().unwrap().all_coordinator_handoffs()?)?;
             Ok(value)
+        }
+
+        Request::GetBoardSnapshot => handle_get_board_snapshot(app),
+
+        Request::GetNodeBundle { id, probe_binding } => {
+            handle_get_node_bundle(app, id, *probe_binding)
         }
 
         Request::SetMark {
@@ -651,6 +682,17 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
             }
+            let cwd_trimmed = cwd.trim();
+            if cwd_trimmed.is_empty() {
+                crate::details::clear_binding(&app.gateway, &app.cfg.path, id.as_str(), "cwd")?;
+                return Ok(serde_json::json!({
+                    "id": id,
+                    "cwd": serde_json::Value::Null,
+                    "machine": serde_json::Value::Null,
+                    "validated": true,
+                    "warning": serde_json::Value::Null,
+                }));
+            }
             let machine = machine
                 .as_deref()
                 .filter(|s| !s.is_empty())
@@ -659,9 +701,9 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             let mut warning: Option<String> = None;
             match machine.as_deref() {
                 None => {
-                    if !std::path::Path::new(cwd).is_dir() {
+                    if !std::path::Path::new(cwd_trimmed).is_dir() {
                         return Err(crate::RoadError::Other(format!(
-                            "cwd does not exist: {cwd} — open that workspace first"
+                            "cwd does not exist: {cwd_trimmed} — open that workspace first"
                         )));
                     }
                 }
@@ -671,11 +713,11 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                         crate::herdr_cli::HerdrCli::machine_status(&app.cfg.herdr_bin, &m.label)
                             .unwrap_or(false);
                     if reachable {
-                        match app.ssh.cwd_exists(&m, cwd) {
+                        match app.ssh.cwd_exists(&m, cwd_trimmed) {
                             Ok(true) => {}
                             Ok(false) => {
                                 return Err(crate::RoadError::Other(format!(
-                                    "remote cwd does not exist on {}: {cwd}",
+                                    "remote cwd does not exist on {}: {cwd_trimmed}",
                                     m.label
                                 )));
                             }
@@ -702,12 +744,12 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
                 .map(|r| r.node.text.clone())
                 .unwrap_or_else(|| id.clone());
             let pairs: Vec<(&str, &str)> = match &machine {
-                Some(m) => vec![("machine", m.as_str()), ("cwd", cwd.as_str())],
-                None => vec![("cwd", cwd.as_str())],
+                Some(m) => vec![("machine", m.as_str()), ("cwd", cwd_trimmed)],
+                None => vec![("cwd", cwd_trimmed)],
             };
             crate::details::set_bindings(&app.gateway, &app.cfg.path, id.as_str(), &title, &pairs)?;
             Ok(serde_json::json!({
-                "id": id, "cwd": cwd, "machine": machine,
+                "id": id, "cwd": cwd_trimmed, "machine": machine,
                 "validated": validated, "warning": warning,
             }))
         }
@@ -716,7 +758,17 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
             }
-            let m = app.catalog.resolve(machine.trim())?;
+            let machine = machine.trim();
+            if machine.is_empty() {
+                crate::details::clear_binding(
+                    &app.gateway,
+                    &app.cfg.path,
+                    id.as_str(),
+                    "machine",
+                )?;
+                return Ok(serde_json::json!({"id": id, "machine": serde_json::Value::Null}));
+            }
+            let m = app.catalog.resolve(machine)?;
             let loaded = crate::reconcile::load(&app.cfg.path)?;
             let title = loaded
                 .tree
@@ -786,9 +838,13 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             }
             let project = project.trim();
             if project.is_empty() {
-                return Err(crate::RoadError::Other(
-                    "clearing project: is done by hand in the detail note".into(),
-                ));
+                crate::details::clear_binding(
+                    &app.gateway,
+                    &app.cfg.path,
+                    id.as_str(),
+                    "project",
+                )?;
+                return Ok(serde_json::json!({"id": id, "project": serde_json::Value::Null}));
             }
             if !crate::projects::valid_slug(project) {
                 return Err(crate::RoadError::Other(format!(
@@ -1397,6 +1453,338 @@ fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value> {
             Ok(serde_json::to_value(comments)?)
         }
     }
+}
+
+/// Aggregate board snapshot for web clients: meta, defaults, machines,
+/// projects, full tree, and per-node summaries in one RPC.
+fn handle_get_board_snapshot(app: &App) -> RoadResult<serde_json::Value> {
+    let loaded = crate::reconcile::load(&app.cfg.path)?;
+
+    // Gather subprocess-backed lists outside the store mutex.
+    let machine_rows = app.catalog.list().unwrap_or_default();
+    let project_items =
+        crate::projects::list_for_machine(None, &app.catalog, &app.ssh).unwrap_or_default();
+    let projects_root = crate::projects::root().to_string_lossy().into_owned();
+
+    // Bulk SQLite reads under a single lock acquisition.
+    let (comment_counts, run_counts, latest_runs, all_handoffs, cached_machines) = {
+        let store = app.store.lock().unwrap();
+        store.reconcile_tree(&loaded.tree)?;
+        let comment_counts = store.comment_counts()?;
+        let run_counts = store.run_counts()?;
+        let latest_runs = store.latest_runs_by_node()?;
+        let all_handoffs = store.all_coordinator_handoffs()?;
+        let cached: Vec<Option<String>> = machine_rows
+            .iter()
+            .map(|m| {
+                store
+                    .get_machine(&m.label)
+                    .ok()
+                    .flatten()
+                    .and_then(|c| c.remote_base)
+            })
+            .collect();
+        (
+            comment_counts,
+            run_counts,
+            latest_runs,
+            all_handoffs,
+            cached,
+        )
+    };
+
+    // all_coordinator_handoffs() is ordered by id DESC, so the first entry per
+    // node_id is the latest handoff.
+    let mut latest_handoffs: std::collections::HashMap<
+        String,
+        crate::protocol::CoordinatorHandoffDto,
+    > = std::collections::HashMap::new();
+    for h in all_handoffs {
+        latest_handoffs.entry(h.node_id.clone()).or_insert(h);
+    }
+
+    let machines: Vec<serde_json::Value> = machine_rows
+        .iter()
+        .zip(cached_machines)
+        .map(|(m, remote_base)| {
+            serde_json::json!({
+                "id": m.id,
+                "label": m.label,
+                "target": m.target,
+                "session": m.session,
+                "enabled": m.enabled,
+                "reachable": serde_json::Value::Null,
+                "remote_base": remote_base,
+            })
+        })
+        .collect();
+
+    let projects: Vec<serde_json::Value> = project_items
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "slug": p.slug,
+                "summary": p.summary,
+            })
+        })
+        .collect();
+
+    let mut node_summaries = serde_json::Map::new();
+    for r in loaded.tree.walk() {
+        let Some(nid) = &r.node.id else {
+            continue;
+        };
+        let id = nid.as_str();
+        let (has_detail, own_project, own_machine, own_cwd, has_description) =
+            if crate::parser::is_valid_id(id) {
+                let abs = crate::paths::detail_path(&app.cfg.path, id);
+                match std::fs::read_to_string(&abs) {
+                    Ok(text) => {
+                        let fm = crate::binding::parse_frontmatter(&text);
+                        let non_empty = |k: &str| {
+                            fm.get(k)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        };
+                        (
+                            true,
+                            non_empty("project"),
+                            non_empty("machine"),
+                            non_empty("cwd"),
+                            crate::details::extract_description(&text).is_some(),
+                        )
+                    }
+                    Err(_) => (false, None, None, None, false),
+                }
+            } else {
+                (false, None, None, None, false)
+            };
+
+        let summary = serde_json::json!({
+            "own_project": own_project,
+            "own_machine": own_machine,
+            "own_cwd": own_cwd,
+            "comment_count": comment_counts.get(id).copied().unwrap_or(0),
+            "run_count": run_counts.get(id).copied().unwrap_or(0),
+            "latest_run": latest_runs.get(id),
+            "latest_handoff": latest_handoffs.get(id),
+            "has_detail": has_detail,
+            "has_description": has_description,
+        });
+        node_summaries.insert(id.to_string(), summary);
+    }
+
+    let details_dir = crate::paths::details_dir(&app.cfg.path)
+        .to_string_lossy()
+        .into_owned();
+    let title = loaded
+        .tree
+        .title
+        .clone()
+        .unwrap_or_else(|| app.cfg.vault_name.clone());
+    let file = app.cfg.path.to_string_lossy();
+
+    Ok(serde_json::json!({
+        "meta": {
+            "path": file,
+            "file": file,
+            "title": title,
+            "mtime_ms": loaded.mtime_ms,
+            "size": loaded.size,
+            "vault_name": app.cfg.vault_name,
+            "details_dir": details_dir,
+        },
+        "defaults": {
+            "harness": app.cfg.dispatch.harness,
+            "cwd": app.cfg.dispatch.cwd.to_string_lossy(),
+            "default_timeout_minutes": app.cfg.dispatch.default_timeout_minutes,
+            "chains": app.cfg.chains,
+        },
+        "machines": machines,
+        "projects": projects,
+        "projects_root": projects_root,
+        "tree": loaded.tree,
+        "node_summaries": node_summaries,
+    }))
+}
+
+/// Aggregate detail, comments, runs, handoffs, and binding bundle for one node.
+fn handle_get_node_bundle(
+    app: &App,
+    id: &str,
+    probe_binding: bool,
+) -> RoadResult<serde_json::Value> {
+    if !crate::parser::is_valid_id(id) {
+        return Err(crate::RoadError::Other(format!("invalid node id {id}")));
+    }
+    let loaded = crate::reconcile::load(&app.cfg.path)?;
+    if loaded.tree.find(id).is_none() {
+        return Err(crate::RoadError::NotFound(format!("node {id}")));
+    }
+
+    let (stored_rel, comments, runs, handoffs) = {
+        let store = app.store.lock().unwrap();
+        (
+            store.detail_path(id)?,
+            store.list_comments(id)?,
+            store.list_runs(id)?,
+            store.list_coordinator_handoffs(id)?,
+        )
+    };
+
+    let rel = stored_rel
+        .unwrap_or_else(|| crate::details::rel_path(&app.cfg.path, id).unwrap_or_default());
+    let abs = if rel.is_empty() {
+        crate::paths::detail_path(&app.cfg.path, id)
+    } else {
+        app.vault_path_of(&rel)
+    };
+    let exists = abs.exists();
+    let content = if exists {
+        std::fs::read_to_string(&abs)?
+    } else {
+        String::new()
+    };
+    let frontmatter = crate::binding::parse_frontmatter(&content);
+    let description = crate::details::extract_description(&content);
+    let has_description = description.is_some();
+
+    let roadmap = app.cfg.path.clone();
+    let resolved = crate::binding::resolve(&loaded.tree, &app.cfg, id, &|node| {
+        crate::paths::detail_path(&roadmap, node)
+    });
+
+    let mut sources = serde_json::Map::new();
+    for (k, v) in [
+        ("cwd", &resolved.sources.cwd),
+        ("harness", &resolved.sources.harness),
+        ("timeout_minutes", &resolved.sources.timeout_minutes),
+        ("workspace", &resolved.sources.workspace),
+        ("machine", &resolved.sources.machine),
+        ("project", &resolved.sources.project),
+    ] {
+        if let Some(src) = v {
+            sources.insert(
+                k.to_string(),
+                serde_json::Value::String(srclabel(src.clone())),
+            );
+        }
+    }
+
+    let cwd_str = resolved
+        .cwd
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut binding = serde_json::Map::new();
+    binding.insert("cwd".into(), serde_json::Value::String(cwd_str.clone()));
+    binding.insert(
+        "harness".into(),
+        serde_json::Value::String(resolved.harness.clone().unwrap_or_default()),
+    );
+    binding.insert(
+        "timeout_minutes".into(),
+        serde_json::json!(
+            resolved
+                .timeout_minutes
+                .unwrap_or(app.cfg.dispatch.default_timeout_minutes)
+        ),
+    );
+    binding.insert("machine".into(), serde_json::json!(resolved.machine));
+    binding.insert(
+        "bound_workspace".into(),
+        serde_json::json!(resolved.workspace),
+    );
+    binding.insert("project".into(), serde_json::json!(resolved.project));
+    binding.insert("sources".into(), serde_json::Value::Object(sources));
+    binding.insert("has_description".into(), serde_json::json!(has_description));
+
+    let cwd_exists: Option<bool> = if !probe_binding {
+        match &resolved.machine {
+            None => Some(resolved.cwd.as_ref().is_some_and(|c| c.is_dir())),
+            Some(_) => None,
+        }
+    } else {
+        match &resolved.machine {
+            None => {
+                let disp = crate::dispatch::Dispatcher {
+                    cfg: &app.cfg,
+                    paths: &app.paths,
+                    herdr: &app.herdr,
+                    gateway: &app.gateway,
+                    store: &app.store,
+                    catalog: Some(&app.catalog),
+                    ssh: Some(&app.ssh),
+                };
+                let open = disp.open_workspaces();
+                let focused = open
+                    .iter()
+                    .find(|w| w.focused)
+                    .map(|w| w.workspace_id.clone());
+                let open_ids: Vec<String> =
+                    open.iter().map(|w| w.workspace_id.clone()).collect();
+                binding.insert("open_workspaces".into(), serde_json::json!(open_ids));
+                binding.insert("focused_workspace".into(), serde_json::json!(focused));
+                binding.insert("machine_reachable".into(), serde_json::json!(true));
+                Some(resolved.cwd.as_ref().is_some_and(|c| c.is_dir()))
+            }
+            Some(label) => match app.catalog.resolve(label) {
+                Ok(mrec) => {
+                    let reachable =
+                        crate::herdr_cli::HerdrCli::machine_status(&app.cfg.herdr_bin, &mrec.label)
+                            .unwrap_or(false);
+                    let hc = HerdrCli::clone(&app.herdr).with_machine(mrec.label.clone());
+                    let open = crate::dispatch::open_workspaces_on(&hc);
+                    let focused = open
+                        .iter()
+                        .find(|w| w.focused)
+                        .map(|w| w.workspace_id.clone());
+                    let open_ids: Vec<String> =
+                        open.iter().map(|w| w.workspace_id.clone()).collect();
+                    binding.insert("open_workspaces".into(), serde_json::json!(open_ids));
+                    binding.insert("focused_workspace".into(), serde_json::json!(focused));
+                    binding.insert("machine_reachable".into(), serde_json::json!(reachable));
+                    if reachable && !cwd_str.is_empty() {
+                        app.ssh.cwd_exists(&mrec, &cwd_str).ok()
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => {
+                    binding.insert("open_workspaces".into(), serde_json::json!([]));
+                    binding.insert("focused_workspace".into(), serde_json::Value::Null);
+                    binding.insert("machine_reachable".into(), serde_json::json!(false));
+                    None
+                }
+            },
+        }
+    };
+
+    let needs_binding = match (&resolved.machine, cwd_exists) {
+        (None, _) => resolved.cwd.as_ref().map(|c| !c.is_dir()).unwrap_or(true),
+        (Some(_), Some(exists)) => !exists,
+        (Some(_), None) => false,
+    };
+    binding.insert("cwd_exists".into(), serde_json::json!(cwd_exists));
+    binding.insert("needs_binding".into(), serde_json::json!(needs_binding));
+
+    Ok(serde_json::json!({
+        "id": id,
+        "detail": {
+            "path": rel,
+            "abs_path": abs.to_string_lossy(),
+            "exists": exists,
+            "content": content,
+            "frontmatter": frontmatter,
+            "description": description,
+        },
+        "comments": comments,
+        "runs": runs,
+        "handoffs": handoffs,
+        "binding": serde_json::Value::Object(binding),
+    }))
 }
 
 /// Stable string label for a binding source (dry-run output).

@@ -72,6 +72,10 @@ impl Paths {
     pub fn ssh_dir(&self) -> PathBuf {
         self.data_dir.join("ssh")
     }
+    /// Bearer token for authenticating loopback WebSocket clients (0600).
+    pub fn web_token(&self) -> PathBuf {
+        self.data_dir.join("web.token")
+    }
 
     /// Create the data/config/prompt/log dirs (idempotent).
     pub fn ensure(&self) -> std::io::Result<()> {

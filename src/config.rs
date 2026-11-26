@@ -27,6 +27,34 @@ pub struct Config {
     /// detail-note frontmatter or an ancestor's.
     #[serde(default)]
     pub chains: Vec<ChainBinding>,
+    /// Loopback WebSocket bridge for web front-ends.
+    #[serde(default)]
+    pub web: WebConfig,
+}
+
+/// Loopback WebSocket server configuration (`[web]` in config.toml).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        WebConfig {
+            enabled: true,
+            bind: "127.0.0.1:7319".into(),
+            allowed_origins: vec![
+                "https://herdr-mldev.byted.org".into(),
+                "http://127.0.0.1:7317".into(),
+                "http://localhost:7317".into(),
+                "http://localhost:5173".into(),
+                "http://127.0.0.1:5173".into(),
+            ],
+        }
+    }
 }
 
 /// Execution defaults for every task under one `## chain` heading.
@@ -60,6 +88,7 @@ impl Default for Config {
             dispatch: DispatchConfig::default(),
             stages: Vec::new(),
             chains: Vec::new(),
+            web: WebConfig::default(),
         }
     }
 }
