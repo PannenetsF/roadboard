@@ -1499,7 +1499,10 @@ fn handle_get_board_snapshot(app: &App) -> RoadResult<serde_json::Value> {
         String,
         crate::protocol::CoordinatorHandoffDto,
     > = std::collections::HashMap::new();
+    let mut handoff_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for h in all_handoffs {
+        *handoff_counts.entry(h.node_id.clone()).or_insert(0) += 1;
         latest_handoffs.entry(h.node_id.clone()).or_insert(h);
     }
 
@@ -1567,6 +1570,7 @@ fn handle_get_board_snapshot(app: &App) -> RoadResult<serde_json::Value> {
             "own_cwd": own_cwd,
             "comment_count": comment_counts.get(id).copied().unwrap_or(0),
             "run_count": run_counts.get(id).copied().unwrap_or(0),
+            "handoff_count": handoff_counts.get(id).copied().unwrap_or(0),
             "latest_run": latest_runs.get(id),
             "latest_handoff": latest_handoffs.get(id),
             "has_detail": has_detail,

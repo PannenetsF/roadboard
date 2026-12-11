@@ -17,8 +17,8 @@ command = ["target/release/roadboard", "daemon", "kick"]
 id = "board"
 title = "roadboard"
 placement = "popup"
-width = "72%"
-height = "85%"
+width = "88%"
+height = "88%"
 command = ["target/release/roadboard", "pane"]
 
 [[actions]]
