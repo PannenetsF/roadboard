@@ -196,13 +196,89 @@ pub fn list() -> RoadResult<Vec<ProjectItem>> {
     parse_list(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// List projects on a remote Herdr machine. The remote plugin owns the
-/// project root and coordinator registry; do not inspect the local root.
+/// List local Herdr 2 projects directly from `$HERDR_PROJECTS_ROOT/*/PROJECT.md`
+/// without requiring the legacy `herdr-projects` binary.
+pub fn list_hc() -> RoadResult<Vec<ProjectItem>> {
+    #[derive(serde::Deserialize, Default)]
+    struct ProjectMeta {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        goal: String,
+        #[serde(default)]
+        archived: bool,
+    }
+
+    let root_dir = root();
+    if !root_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    for entry in std::fs::read_dir(&root_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || path.is_symlink() {
+            continue;
+        }
+        let slug = entry.file_name().to_string_lossy().into_owned();
+        if slug.starts_with('.')
+            || slug.starts_with('_')
+            || slug == "legacy"
+            || slug.contains(".skeleton")
+            || !valid_slug(&slug)
+        {
+            continue;
+        }
+        let project_md = path.join("PROJECT.md");
+        if !project_md.is_file() {
+            continue;
+        }
+        let meta = std::fs::read_to_string(&project_md)
+            .ok()
+            .and_then(|text| {
+                let rest = text
+                    .strip_prefix("+++\n")
+                    .or_else(|| text.strip_prefix("+++\r\n"))?;
+                let end = rest.find("\n+++")?;
+                toml::from_str::<ProjectMeta>(&rest[..end]).ok()
+            })
+            .unwrap_or_default();
+        if meta.archived {
+            continue;
+        }
+        let detail = if !meta.goal.trim().is_empty() {
+            meta.goal.trim().to_string()
+        } else {
+            meta.name.trim().to_string()
+        };
+        let summary = if detail.is_empty() {
+            "active".to_string()
+        } else {
+            format!("active\t{detail}")
+        };
+        items.push(ProjectItem { slug, summary });
+    }
+    items.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(items)
+}
+
+/// List projects on a local or remote Herdr machine. In Herdr 2 (`hc`) mode,
+/// scans `PROJECT.md` directly without needing the legacy `herdr-projects` CLI.
 pub fn list_for_machine(
     machine: Option<&str>,
     catalog: &crate::remote::MachineCatalog,
     ssh: &crate::remote::SshBridge,
 ) -> RoadResult<Vec<ProjectItem>> {
+    if crate::herdr_cli::is_hc_bin(catalog.bin()) {
+        let Some(machine) = machine else {
+            return list_hc();
+        };
+        let m = catalog.resolve(machine)?;
+        let out = ssh.projects_list_hc(&m)?;
+        if out.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return parse_list(&out);
+    }
     let Some(machine) = machine else {
         return list();
     };
@@ -305,6 +381,9 @@ pub fn coordinator_new(
 ) -> RoadResult<CoordinatorTarget> {
     if !valid_slug(slug) {
         return Err(RoadError::Other(format!("invalid project slug {slug:?}")));
+    }
+    if herdr.is_hc() {
+        return coordinator_new_hc(slug, text, machine, herdr, catalog, ssh);
     }
     if let Some(machine) = machine {
         let catalog =
@@ -506,6 +585,90 @@ fn coordinator_new_remote(
     }
 }
 
+fn coordinator_new_hc(
+    slug: &str,
+    text: &str,
+    machine: Option<&str>,
+    herdr: &crate::herdr_cli::HerdrCli,
+    catalog: Option<&crate::remote::MachineCatalog>,
+    ssh: Option<&crate::remote::SshBridge>,
+) -> RoadResult<CoordinatorTarget> {
+    let (machine_label, project_dir_str, canonical_local) = if let Some(machine_arg) = machine {
+        let catalog =
+            catalog.ok_or_else(|| RoadError::Other("remote machine catalog unavailable".into()))?;
+        let ssh = ssh.ok_or_else(|| RoadError::Other("remote SSH bridge unavailable".into()))?;
+        let m = catalog.resolve(machine_arg)?;
+        let (_, project_dir) = ssh.projects_directory(&m, slug)?;
+        (Some(m.label), project_dir, None)
+    } else {
+        let canonical = root().join(slug).canonicalize()?;
+        let dir_str = canonical.to_string_lossy().into_owned();
+        (None, dir_str, Some(canonical))
+    };
+
+    let mut target = herdr.clone();
+    target.machine = machine_label.clone();
+    target.socket = None;
+
+    let tab_id = crate::herdr_cli::hc_new_tab_id();
+    let space_id = target.hc_find_space_for_cwd(&project_dir_str, true);
+    let mut labels: Vec<(&str, &str)> = vec![
+        ("hp_project", slug),
+        ("hp_role", "coordinator"),
+        ("herdr.tab", &tab_id),
+    ];
+    if let Some(sp) = space_id.as_deref() {
+        labels.push(("herdr.space", sp));
+    }
+
+    let pane_id = target.hc_spawn_agent(
+        &project_dir_str,
+        "claude",
+        &[],
+        &std::collections::HashMap::new(),
+        &labels,
+        None,
+    )?;
+
+    let ready_timeout = std::time::Duration::from_secs(
+        std::env::var("ROADBOARD_HC_READY_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(30),
+    );
+    let info = target.hc_wait_ready(&pane_id, ready_timeout).map_err(|e| {
+        RoadError::Other(format!(
+            "new coordinator pane {pane_id} did not become ready ({e}); no prompt sent"
+        ))
+    })?;
+
+    let reported_cwd = info["cwd"].as_str().unwrap_or("");
+    let cwd_ok = match &canonical_local {
+        Some(local_canon) => {
+            std::fs::canonicalize(reported_cwd).ok().as_ref() == Some(local_canon)
+                || reported_cwd.trim_end_matches('/') == project_dir_str.trim_end_matches('/')
+        }
+        None => reported_cwd.trim_end_matches('/') == project_dir_str.trim_end_matches('/'),
+    };
+    if !cwd_ok {
+        return Err(RoadError::Other(format!(
+            "new coordinator pane {pane_id} has unexpected cwd {reported_cwd:?}; expected {project_dir_str:?}; no prompt sent"
+        )));
+    }
+
+    let created_ms = info["created_ms"].as_i64().unwrap_or(0);
+    let session_id = format!("hc:{}:{created_ms}", target.hc_addr(&pane_id));
+    target.agent_prompt_nowait(&pane_id, text)?;
+
+    Ok(CoordinatorTarget {
+        pane_id,
+        machine: machine_label,
+        socket: None,
+        session_id: Some(session_id),
+    })
+}
+
 /// Jump to a recorded destination, never to the project's current coordinator.
 /// A dead/reused pane is an error, not a reason to launch or resend anything.
 pub fn focus_coordinator(
@@ -522,6 +685,40 @@ pub fn focus_coordinator(
                 handoff.id, handoff.pane_id
             ))
         })?;
+    if herdr.is_hc() {
+        let mut target = herdr.clone();
+        target.machine = handoff.machine.clone();
+        target.socket = None;
+        let info = target.hc_get(&handoff.pane_id).map_err(|_| {
+            RoadError::Other(format!(
+                "coordinator pane {} @{} is no longer open; task was not resent",
+                handoff.pane_id,
+                handoff.machine.as_deref().unwrap_or("local")
+            ))
+        })?;
+        if info["state"].as_str().unwrap_or("") != "live" {
+            return Err(RoadError::Other(format!(
+                "coordinator pane {} @{} is no longer open; task was not resent",
+                handoff.pane_id,
+                handoff.machine.as_deref().unwrap_or("local")
+            )));
+        }
+        if let Some(expected_hc) = session_id.strip_prefix("hc:") {
+            let actual_hc = format!(
+                "{}:{}",
+                target.hc_addr(&handoff.pane_id),
+                info["created_ms"].as_i64().unwrap_or(0)
+            );
+            if expected_hc != actual_hc {
+                return Err(RoadError::Other(format!(
+                    "pane {} no longer contains the original coordinator session; task was not resent",
+                    handoff.pane_id
+                )));
+            }
+        }
+        target.hc_focus(&handoff.pane_id)?;
+        return Ok(());
+    }
     let mut target = herdr.clone();
     target.machine = handoff.machine.clone();
     target.socket = handoff.socket.as_ref().map(PathBuf::from);

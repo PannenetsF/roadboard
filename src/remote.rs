@@ -241,6 +241,50 @@ impl SshBridge {
         self.sh(m, &script, &[], None)
     }
 
+    /// List Herdr 2 projects on a remote host by scanning `$root/*/PROJECT.md`
+    /// directly without requiring the legacy `herdr-projects` binary.
+    pub fn projects_list_hc(&self, m: &MachineRec) -> RoadResult<String> {
+        let script = r#"
+root="${HERDR_PROJECTS_ROOT:-$HOME/.herdr-projects}"
+if [ -z "${HERDR_PROJECTS_ROOT:-}" ] && [ -f "$HOME/.config/herdr-projects/config.toml" ]; then
+  cfg_root=$(sed -n 's/^[[:space:]]*root[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$HOME/.config/herdr-projects/config.toml" | head -n 1)
+  if [ -n "$cfg_root" ]; then
+    case "$cfg_root" in
+      "~") root="$HOME" ;;
+      "~/"*) root="$HOME/${cfg_root#~/}" ;;
+      *) root="$cfg_root" ;;
+    esac
+  fi
+fi
+[ -d "$root" ] || exit 0
+for dir in "$root"/*; do
+  [ -d "$dir" ] || continue
+  [ -L "$dir" ] && continue
+  slug=$(basename "$dir")
+  case "$slug" in
+    .*|_*|legacy|*.skeleton*) continue ;;
+  esac
+  [ -f "$dir/PROJECT.md" ] || continue
+  summary=$(awk '
+    NR == 1 && $0 == "+++" { in_fm = 1; next }
+    in_fm && $0 == "+++" { exit }
+    in_fm && /^[[:space:]]*name[[:space:]]*=/ {
+      sub(/^[^"]*"/, ""); sub(/"[^"]*$/, ""); name = $0
+    }
+    in_fm && /^[[:space:]]*goal[[:space:]]*=/ {
+      sub(/^[^"]*"/, ""); sub(/"[^"]*$/, ""); goal = $0
+    }
+    END {
+      if (goal != "") printf "%s", goal
+      else if (name != "") printf "%s", name
+    }
+  ' "$dir/PROJECT.md" | tr '\t\r\n' '   ')
+  printf '%s\tactive\t%s\n' "$slug" "$summary"
+done
+"#;
+        self.sh(m, script, &[], None)
+    }
+
     pub(crate) fn projects_directory(
         &self,
         machine: &MachineRec,

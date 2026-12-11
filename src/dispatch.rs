@@ -173,6 +173,77 @@ impl<'a> Dispatcher<'a> {
         // agent_start — notably agent_name_taken) cancels the run instead of
         // leaking an open row that would wedge the node against future dispatch.
         let launch: RoadResult<(String, String, Option<String>)> = (|| {
+            if self.herdr.is_hc() {
+                let label = format!("{PANE_PREFIX}{}", id.trim_start_matches('r'));
+                let prior_pane = self.store.lock().unwrap().last_pane_id(id, None)?;
+                if let Some(pid) = prior_pane
+                    && let Ok(info) = self.herdr.hc_get(&pid)
+                    && info["state"].as_str() == Some("live")
+                    && !crate::herdr_cli::hc_agent_name(&info).is_empty()
+                {
+                    return Ok((pid, label, None));
+                }
+
+                let mut envs = HashMap::new();
+                envs.insert("ROADBOARD_NODE_ID".into(), id.to_string());
+                envs.insert("ROADBOARD_RUN_ID".into(), run_id.to_string());
+                envs.insert("ROADBOARD_SOCKET".into(), self.paths.socket_string());
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(dir) = exe.parent()
+                {
+                    let cur = std::env::var("PATH").unwrap_or_default();
+                    let path = if cur.is_empty() {
+                        dir.to_string_lossy().into_owned()
+                    } else {
+                        format!("{}:{}", dir.display(), cur)
+                    };
+                    envs.insert("PATH".into(), path);
+                }
+
+                let mut agent_args = self.cfg.dispatch.extra_agent_args.clone();
+                if built.system.is_some() {
+                    agent_args.push("--append-system-prompt-file".into());
+                    agent_args.push(sys_file.to_string_lossy().into_owned());
+                }
+                if resume
+                    && let Some(sid) = self.store.lock().unwrap().last_session_id(id, None)?
+                    && !sid.starts_with("hc:")
+                {
+                    agent_args.push("--resume".into());
+                    agent_args.push(sid);
+                }
+
+                let cwd_str = cwd.to_string_lossy().into_owned();
+                let tab_id = crate::herdr_cli::hc_new_tab_id();
+                let space_id = self.herdr.hc_find_space_for_cwd(&cwd_str, true);
+                let mut labels: Vec<(&str, &str)> = vec![
+                    ("hp_role", "roadboard"),
+                    ("roadboard.node", id),
+                    ("herdr.tab", &tab_id),
+                ];
+                if let Some(sp) = space_id.as_deref() {
+                    labels.push(("herdr.space", sp));
+                }
+
+                let pane_id = self.herdr.hc_spawn_agent(
+                    &cwd_str,
+                    harness,
+                    &agent_args,
+                    &envs,
+                    &labels,
+                    None,
+                )?;
+                let ready_timeout = std::time::Duration::from_secs(
+                    std::env::var("ROADBOARD_HC_READY_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(30),
+                );
+                self.herdr.hc_wait_ready(&pane_id, ready_timeout)?;
+                return Ok((pane_id, label, None));
+            }
+
             // Resolve workspace, highest precedence first:
             //   1. a workspace PINNED on the node/ancestor/chain binding
             //      (detail frontmatter `workspace:` or [[chains]] config) —
@@ -701,9 +772,14 @@ impl<'a> Dispatcher<'a> {
         // Hard-resolve the machine BEFORE creating a run row.
         let m = catalog.resolve(label)?;
         if !HerdrCli::machine_status(&self.cfg.herdr_bin, &m.label).unwrap_or(false) {
+            let reconnect = if crate::herdr_cli::is_hc_bin(&self.cfg.herdr_bin) {
+                format!("hc machine reconnect {}", m.label)
+            } else {
+                format!("herdr machine reconnect {}", m.label)
+            };
             return Err(RoadError::Herdr(format!(
-                "machine {} unreachable; reconnect with `herdr machine reconnect {}`",
-                m.label, m.label
+                "machine {} unreachable; reconnect with `{reconnect}`",
+                m.label
             )));
         }
         let rb = ssh.discover(&m)?;
@@ -769,6 +845,94 @@ impl<'a> Dispatcher<'a> {
 
             // Fail-closed bring-up (G4): shim + a no-op remote call succeed.
             ssh.bringup_probe(&m, &rb)?;
+
+            if hc.is_hc() {
+                let label2 = format!("{PANE_PREFIX}{}", id.trim_start_matches('r'));
+                let prior_pane = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .last_pane_id(id, Some(&m.label))?;
+                if let Some(pid) = prior_pane
+                    && let Ok(info) = hc.hc_get(&pid)
+                    && info["state"].as_str() == Some("live")
+                    && !crate::herdr_cli::hc_agent_name(&info).is_empty()
+                {
+                    launched_pane = Some(pid.clone());
+                    return Ok((pid, label2, None));
+                }
+
+                let mut envs = HashMap::new();
+                envs.insert("ROADBOARD_NODE_ID".into(), id.to_string());
+                envs.insert("ROADBOARD_RUN_ID".into(), run_id.to_string());
+                envs.insert("ROADBOARD_TOKEN".into(), token.clone());
+                envs.insert("ROADBOARD_SPOOL".into(), prepared.spool.clone());
+                let path = format!("{}/bin:{}", rb.base, rb.login_path);
+                envs.insert("PATH".into(), path);
+
+                let mut agent_args = self.cfg.dispatch.extra_agent_args.clone();
+                if let Some(staged) = &prepared.staged {
+                    if let Some(sys) = built.system.as_deref()
+                        && ssh.ensure_staged_file(&m, staged, sys).is_err()
+                    {
+                        return Err(RoadError::Herdr(
+                            "system prompt snapshot missing on the remote host and could not be staged"
+                                .into(),
+                        ));
+                    }
+                    agent_args.push("--append-system-prompt-file".into());
+                    agent_args.push(staged.clone());
+                }
+                if resume
+                    && let Some(sid) = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .last_session_id(id, Some(&m.label))?
+                    && !sid.starts_with("hc:")
+                {
+                    agent_args.push("--resume".into());
+                    agent_args.push(sid);
+                }
+
+                let tab_id = crate::herdr_cli::hc_new_tab_id();
+                let space_id = hc.hc_find_space_for_cwd(&cwd_str, true);
+                let mut labels: Vec<(&str, &str)> = vec![
+                    ("hp_role", "roadboard"),
+                    ("roadboard.node", id),
+                    ("herdr.tab", &tab_id),
+                ];
+                if let Some(sp) = space_id.as_deref() {
+                    labels.push(("herdr.space", sp));
+                }
+
+                let newpane = hc.hc_spawn_agent(
+                    &cwd_str,
+                    harness,
+                    &agent_args,
+                    &envs,
+                    &labels,
+                    None,
+                )?;
+                launched_pane = Some(newpane.clone());
+
+                let ready_timeout = std::time::Duration::from_secs(
+                    std::env::var("ROADBOARD_HC_READY_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&s| s > 0)
+                        .unwrap_or(30),
+                );
+                let info = hc.hc_wait_ready(&newpane, ready_timeout)?;
+                let actual = info["cwd"].as_str().unwrap_or("");
+                if !ssh.cwd_guard(&rb.home, &cwd_str, actual) {
+                    let _ = hc.close_pane(&newpane);
+                    return Err(RoadError::Herdr(format!(
+                        "remote tab landed in {actual:?}, not {cwd_str:?} (cwd guard); tab closed"
+                    )));
+                }
+                return Ok((newpane, label2, None));
+            }
 
             // Workspace resolution against the REMOTE server. The client's
             // HERDR_WORKSPACE_ID is deliberately ignored (it is a LOCAL id).

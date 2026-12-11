@@ -5,13 +5,174 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
 use crate::error::{RoadError, RoadResult};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+static HC_TAB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// True when `bin` points to the Herdr 2 (`hc` / `herdr-core`) CLI rather than
+/// legacy Herdr 1 (`herdr`). Recognizes `hc`, `herdr-core`, and `hc-*` (stubs).
+pub fn is_hc_bin(bin: &str) -> bool {
+    let name = Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin);
+    name == "hc" || name == "herdr-core" || name.starts_with("hc-")
+}
+
+/// Resolve a bare `hc` binary name against PATH, falling back to
+/// `~/.local/bin/<bin>` when launched from a minimal LaunchAgent/systemd PATH.
+pub fn resolve_bin(bin: &str) -> String {
+    if bin.contains('/') || !is_hc_bin(bin) {
+        return bin.to_string();
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(bin);
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cand = PathBuf::from(home).join(".local/bin").join(bin);
+        if cand.is_file() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    bin.to_string()
+}
+
+pub(crate) fn find_herdr_app() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("HERDR_APP_BIN")
+        && !p.is_empty()
+    {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home_pb = PathBuf::from(&home);
+        for rel in [
+            ".local/bin/herdr-app",
+            "Applications/HerdrApp.app/Contents/MacOS/Herdr",
+        ] {
+            let cand = home_pb.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join("herdr-app");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let system_app = PathBuf::from("/Applications/HerdrApp.app/Contents/MacOS/Herdr");
+    if system_app.is_file() {
+        return Some(system_app);
+    }
+    None
+}
+
+pub(crate) fn is_bare_shell(name: &str) -> bool {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name)
+        .trim_start_matches('-');
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "" | "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" | "csh" | "tcsh" | "nu" | "nushell"
+    )
+}
+
+pub(crate) fn hc_status_state(value: &serde_json::Value) -> String {
+    let raw = match value.get("status") {
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(serde_json::Value::Object(map)) => {
+            map.get("state").and_then(|s| s.as_str()).unwrap_or("")
+        }
+        _ => "",
+    };
+    match raw {
+        "needs_input" | "waiting" => "blocked".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn hc_agent_name(value: &serde_json::Value) -> String {
+    if let Some(app) = value
+        .get("status")
+        .and_then(|s| s.get("app"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return app.to_string();
+    }
+    let agent = value
+        .get("agent")
+        .and_then(|s| s.as_str())
+        .or_else(|| {
+            value
+                .get("foreground")
+                .and_then(|f| f.get("name"))
+                .and_then(|s| s.as_str())
+        })
+        .unwrap_or("");
+    if !hc_status_state(value).is_empty() {
+        if agent.is_empty() {
+            return "agent".to_string();
+        }
+        return agent.to_string();
+    }
+    if is_bare_shell(agent) {
+        String::new()
+    } else {
+        agent.to_string()
+    }
+}
+
+fn hc_space_from_where(where_str: &str) -> String {
+    where_str
+        .split(" / ")
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+pub fn hc_new_tab_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = HC_TAB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    format!("tb{:016x}{:08x}", nanos ^ (pid << 17), seq as u32)
+}
+
+fn hc_cwd_matches(candidate: &str, target: &str) -> bool {
+    let c = candidate.trim_end_matches('/');
+    let t = target.trim_end_matches('/');
+    if c.is_empty() || t.is_empty() {
+        return false;
+    }
+    c == t
+        || c.starts_with(&format!("{t}/"))
+        || t.starts_with(&format!("{c}/"))
+}
 
 #[derive(Clone)]
 pub struct HerdrCli {
@@ -108,14 +269,377 @@ impl HerdrCli {
             .unwrap_or(serde_json::Value::Null))
     }
 
+    /// True when this client talks to Herdr 2 (`hc` / `herdr-core`).
+    pub fn is_hc(&self) -> bool {
+        is_hc_bin(&self.bin)
+    }
+
+    /// Full `hc` terminal address (`<machine>/<id>` when scoped to a remote
+    /// machine, or `<id>` locally).
+    pub fn hc_addr(&self, pane: &str) -> String {
+        if pane.contains('/') {
+            pane.to_string()
+        } else if let Some(m) = &self.machine {
+            format!("{m}/{pane}")
+        } else {
+            pane.to_string()
+        }
+    }
+
+    /// Strip `<machine>/` prefix from an `hc` address so stored `pane_id` is
+    /// always machine-local (matching Ovis Web's snapshot `pane_id`).
+    pub fn hc_local_id(&self, addr: &str) -> String {
+        if let Some(m) = &self.machine
+            && let Some(rest) = addr.strip_prefix(&format!("{m}/"))
+        {
+            return rest.to_string();
+        }
+        addr.to_string()
+    }
+
+    fn hc_command(&self) -> Command {
+        let mut c = Command::new(resolve_bin(&self.bin));
+        c.env_remove("HERDR_SOCKET_PATH")
+            .env_remove("HERDR_PANE_ID")
+            .env_remove("HERDR_WORKSPACE_ID")
+            .env_remove("HC_TERMINAL_ID");
+        c
+    }
+
+    /// Run an `hc ... --json` command and return its parsed JSON object.
+    pub fn hc_call(&self, args: &[&str], timeout: Duration) -> RoadResult<serde_json::Value> {
+        let mut cmd = self.hc_command();
+        cmd.args(args);
+        let out = wait_output(&mut cmd, timeout)?;
+        let text = if !out.stdout.trim().is_empty() {
+            out.stdout.clone()
+        } else {
+            out.stderr.clone()
+        };
+        let trimmed = text.trim();
+        let value: serde_json::Value = if trimmed.is_empty() && out.status.success() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(trimmed).map_err(|_| {
+                RoadError::Herdr(format!("`hc {}` non-JSON: {trimmed}", args.join(" ")))
+            })?
+        };
+        if let Some(err) = value.get("error") {
+            let kind = err["kind"]
+                .as_str()
+                .or_else(|| err["code"].as_str())
+                .unwrap_or("failed");
+            let msg = err["message"].as_str().unwrap_or("");
+            return Err(RoadError::Herdr(format!("{kind}: {msg}")));
+        }
+        if !out.status.success() {
+            return Err(RoadError::Herdr(format!(
+                "`hc {}` exited {}: {trimmed}",
+                args.join(" "),
+                out.status
+            )));
+        }
+        Ok(value)
+    }
+
+    /// `hc get <addr> --json` for a single terminal.
+    pub fn hc_get(&self, pane: &str) -> RoadResult<serde_json::Value> {
+        let addr = self.hc_addr(pane);
+        self.hc_call(&["get", &addr, "--json"], CALL_TIMEOUT)
+    }
+
+    /// Find an existing `herdr.space` label on this machine matching `cwd`
+    /// (so `herdr-app` auto-adopts the new terminal right into that Space).
+    pub fn hc_find_space_for_cwd(&self, cwd: &str, fallback_any: bool) -> Option<String> {
+        let snapshot = self.hc_call(&["ls", "--json"], CALL_TIMEOUT).ok()?;
+        let terms = snapshot.get("terminals")?.as_array()?;
+        let mut matching = Vec::new();
+        let mut others = Vec::new();
+        for t in terms {
+            if t["state"].as_str().unwrap_or("live") != "live" {
+                continue;
+            }
+            let Some(addr) = t["address"].as_str() else {
+                continue;
+            };
+            let matches_machine = match &self.machine {
+                Some(m) => addr.starts_with(&format!("{m}/")),
+                None => !addr.contains('/'),
+            };
+            if !matches_machine {
+                continue;
+            }
+            let t_cwd = t["cwd"].as_str().unwrap_or("");
+            if hc_cwd_matches(t_cwd, cwd) {
+                matching.push(addr.to_string());
+            } else {
+                others.push(addr.to_string());
+            }
+        }
+        for addr in matching.iter().take(6) {
+            if let Ok(info) = self.hc_call(&["get", addr, "--json"], CALL_TIMEOUT)
+                && let Some(sp) = info["labels"]["herdr.space"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(sp.to_string());
+            }
+        }
+        if fallback_any {
+            for addr in others.iter().take(6) {
+                if let Ok(info) = self.hc_call(&["get", addr, "--json"], CALL_TIMEOUT)
+                    && let Some(sp) = info["labels"]["herdr.space"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                {
+                    return Some(sp.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    /// Spawn a kept Herdr 2 terminal running `harness` inside the target user's
+    /// login shell (falling back to an interactive shell after exit), with
+    /// scrubbed Claude child-session vars and explicit `envs` / `labels`.
+    /// Returns the machine-local terminal id (e.g. `t24`).
+    pub fn hc_spawn_agent(
+        &self,
+        cwd: &str,
+        harness: &str,
+        agent_args: &[String],
+        envs: &HashMap<String, String>,
+        labels: &[(&str, &str)],
+        name: Option<&str>,
+    ) -> RoadResult<String> {
+        let mut args: Vec<String> = vec![
+            "run".into(),
+            "--bg".into(),
+            "--keep".into(),
+            "--no-parent".into(),
+            "--no-notify".into(),
+            "--outlive-parent".into(),
+            "--json".into(),
+            "--cwd".into(),
+            cwd.into(),
+        ];
+        if let Some(m) = &self.machine {
+            args.push("--on".into());
+            args.push(m.clone());
+        }
+        if let Some(n) = name.filter(|s| !s.is_empty()) {
+            args.push("--name".into());
+            args.push(n.to_string());
+        }
+        for (k, v) in labels {
+            args.push("--label".into());
+            args.push(format!("{k}={v}"));
+        }
+        args.push("--".into());
+        args.push("sh".into());
+        args.push("-c".into());
+        args.push(
+            r#"exec "${SHELL:-/bin/sh}" -lic '"$@"; exec "$0" -li' "${SHELL:-/bin/sh}" "$@""#
+                .into(),
+        );
+        args.push("_".into());
+        args.push("env".into());
+        for unset in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_SSE_PORT",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_CHILD_SESSION",
+        ] {
+            args.push("-u".into());
+            args.push(unset.into());
+        }
+        let mut sorted_envs: Vec<(&String, &String)> = envs.iter().collect();
+        sorted_envs.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in sorted_envs {
+            args.push(format!("{k}={v}"));
+        }
+        args.push(harness.into());
+        args.extend(agent_args.iter().cloned());
+
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let reply = self.hc_call(&arg_refs, Duration::from_secs(30))?;
+        let addr = reply["address"]
+            .as_str()
+            .or_else(|| reply["terminal"].as_str())
+            .ok_or_else(|| RoadError::Herdr("`hc run` reply had no address".into()))?;
+        Ok(self.hc_local_id(addr))
+    }
+
+    /// Wait until a freshly spawned `hc` agent terminal reports a ready OSC
+    /// status (`idle`, `done`, or `working`), failing closed if it exits or
+    /// times out before reporting readiness.
+    pub fn hc_wait_ready(&self, pane: &str, timeout: Duration) -> RoadResult<serde_json::Value> {
+        let deadline = Instant::now() + timeout;
+        let poll = Duration::from_millis(
+            std::env::var("ROADBOARD_HC_POLL_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(200),
+        );
+        loop {
+            let info = self.hc_get(pane)?;
+            let state = info["state"].as_str().unwrap_or("live");
+            if state != "live" {
+                return Err(RoadError::Herdr(format!(
+                    "terminal {} exited ({state}) before becoming ready",
+                    self.hc_addr(pane)
+                )));
+            }
+            let status = hc_status_state(&info);
+            if matches!(status.as_str(), "idle" | "done" | "working") {
+                return Ok(info);
+            }
+            if Instant::now() >= deadline {
+                return Err(RoadError::Herdr(format!(
+                    "terminal {} did not report ready before timeout ({})",
+                    self.hc_addr(pane),
+                    if status.is_empty() {
+                        "no status"
+                    } else {
+                        status.as_str()
+                    }
+                )));
+            }
+            std::thread::sleep(poll);
+        }
+    }
+
+    /// Focus an `hc` terminal in `herdr-app`, keeping/promoting it into a tab
+    /// first if it isn't mounted yet.
+    pub fn hc_focus(&self, pane: &str) -> RoadResult<()> {
+        let addr = self.hc_addr(pane);
+        let app = find_herdr_app().ok_or_else(|| {
+            RoadError::Herdr(
+                "herdr-app binary not found (set HERDR_APP_BIN or link ~/.local/bin/herdr-app)"
+                    .into(),
+            )
+        })?;
+        let out = wait_output(
+            Command::new(&app).args(["do", "pane.focus", "--terminal", &addr]),
+            CALL_TIMEOUT,
+        )?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let _ = wait_output(
+            Command::new(&app).args(["do", "terminal.keep", "--terminal", &addr, "--place", "tab"]),
+            CALL_TIMEOUT,
+        );
+        let retry = wait_output(
+            Command::new(&app).args(["do", "pane.focus", "--terminal", &addr]),
+            CALL_TIMEOUT,
+        )?;
+        if retry.status.success() {
+            return Ok(());
+        }
+        Err(RoadError::Herdr(format!(
+            "herdr-app could not focus terminal {addr}: {} {}",
+            retry.stderr.trim(),
+            retry.stdout.trim()
+        )))
+    }
+
     // ---- reads -------------------------------------------------------------
 
     pub fn workspaces(&self) -> RoadResult<Vec<Workspace>> {
+        if self.is_hc() {
+            let panes = self.panes(None)?;
+            let mut counts: Vec<(String, usize)> = Vec::new();
+            for p in panes {
+                if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == p.workspace_id) {
+                    entry.1 += 1;
+                } else {
+                    counts.push((p.workspace_id, 1));
+                }
+            }
+            if counts.is_empty() {
+                return Ok(vec![Workspace {
+                    workspace_id: "default".into(),
+                    label: "default".into(),
+                    focused: true,
+                    pane_count: 0,
+                }]);
+            }
+            return Ok(counts
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (id, pane_count))| Workspace {
+                    label: id.clone(),
+                    workspace_id: id,
+                    focused: idx == 0,
+                    pane_count,
+                })
+                .collect());
+        }
         let r = self.call(&["workspace", "list"], CALL_TIMEOUT)?;
         Ok(serde_json::from_value(r["workspaces"].clone()).unwrap_or_default())
     }
 
     pub fn panes(&self, workspace: Option<&str>) -> RoadResult<Vec<Pane>> {
+        if self.is_hc() {
+            let snapshot = self.hc_call(&["ls", "--json"], CALL_TIMEOUT)?;
+            let terms = snapshot
+                .get("terminals")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    RoadError::Herdr(
+                        "invalid `hc ls --json` snapshot: expected terminals array".into(),
+                    )
+                })?;
+            let mut out = Vec::new();
+            for t in terms {
+                if t["state"].as_str().unwrap_or("live") != "live" {
+                    continue;
+                }
+                let Some(addr) = t["address"].as_str() else {
+                    continue;
+                };
+                let local_id = match &self.machine {
+                    Some(m) => {
+                        let Some(rest) = addr.strip_prefix(&format!("{m}/")) else {
+                            continue;
+                        };
+                        rest.to_string()
+                    }
+                    None => {
+                        if addr.contains('/') {
+                            continue;
+                        }
+                        addr.to_string()
+                    }
+                };
+                let where_str = t["where"].as_str().unwrap_or("");
+                let ws_id = hc_space_from_where(where_str);
+                if let Some(want_ws) = workspace
+                    && want_ws != "default"
+                    && ws_id != want_ws
+                {
+                    continue;
+                }
+                out.push(Pane {
+                    pane_id: local_id,
+                    workspace_id: ws_id,
+                    tab_id: String::new(),
+                    cwd: t["cwd"].as_str().unwrap_or("").to_string(),
+                    agent: hc_agent_name(t),
+                    agent_status: hc_status_state(t),
+                    terminal_title: if !where_str.is_empty() {
+                        where_str.to_string()
+                    } else {
+                        t["title"].as_str().unwrap_or("").to_string()
+                    },
+                    focused: false,
+                    agent_session: None,
+                });
+            }
+            return Ok(out);
+        }
         let mut args = vec!["pane", "list"];
         let ws;
         if let Some(w) = workspace {
@@ -154,9 +678,60 @@ impl HerdrCli {
 
     // ---- remote machine management (never --machine prefixed) --------------
 
-    /// `herdr machine list --json`: the saved SSH machine catalog. This is a
-    /// LOCAL management verb; it must never ride a `--machine` prefix.
+    /// `herdr machine list --json` / `hc machine ls --json`: the saved SSH
+    /// machine catalog. Local management verb; never `--machine` prefixed.
     pub fn machine_list(bin: &str) -> RoadResult<Vec<MachineRec>> {
+        if is_hc_bin(bin) {
+            let out = wait_output(
+                Command::new(resolve_bin(bin))
+                    .env_remove("HERDR_SOCKET_PATH")
+                    .args(["machine", "ls", "--json"]),
+                CALL_TIMEOUT,
+            )?;
+            let text = if !out.stdout.trim().is_empty() {
+                out.stdout
+            } else {
+                out.stderr
+            };
+            let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| {
+                RoadError::Herdr(format!("`hc machine ls --json` non-JSON: {}", text.trim()))
+            })?;
+            if let Some(err) = value.get("error") {
+                return Err(RoadError::Herdr(format!(
+                    "{}: {}",
+                    err["kind"].as_str().unwrap_or("failed"),
+                    err["message"].as_str().unwrap_or("")
+                )));
+            }
+            let arr = value["machines"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            return Ok(arr
+                .into_iter()
+                .filter_map(|m| {
+                    let name = m["name"].as_str()?.to_string();
+                    let id = m["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&name)
+                        .to_string();
+                    let target = m["target"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&name)
+                        .to_string();
+                    let session = m["session"].as_str().unwrap_or("").to_string();
+                    Some(MachineRec {
+                        id,
+                        label: name,
+                        target,
+                        session,
+                        enabled: true,
+                    })
+                })
+                .collect());
+        }
         let out = wait_output(
             Command::new(bin)
                 .env_remove("HERDR_SOCKET_PATH")
@@ -184,8 +759,29 @@ impl HerdrCli {
         Ok(serde_json::from_value(value).unwrap_or_default())
     }
 
-    /// `herdr machine status <label> --json` → reachable? (unprefixed).
+    /// `herdr machine status <label> --json` / `hc machine ls --json` → reachable?
     pub fn machine_status(bin: &str, label: &str) -> RoadResult<bool> {
+        if is_hc_bin(bin) {
+            let out = wait_output(
+                Command::new(resolve_bin(bin))
+                    .env_remove("HERDR_SOCKET_PATH")
+                    .args(["machine", "ls", "--json"]),
+                CALL_TIMEOUT,
+            )?;
+            let text = if !out.stdout.trim().is_empty() {
+                out.stdout
+            } else {
+                out.stderr
+            };
+            let value: serde_json::Value = serde_json::from_str(text.trim()).map_err(|_| {
+                RoadError::Herdr(format!("`hc machine ls --json` non-JSON: {}", text.trim()))
+            })?;
+            return Ok(value["machines"]
+                .as_array()
+                .and_then(|a| a.iter().find(|m| m["name"].as_str() == Some(label)))
+                .and_then(|m| m["state"].as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("connected")));
+        }
         let out = wait_output(
             Command::new(bin)
                 .env_remove("HERDR_SOCKET_PATH")
@@ -305,6 +901,12 @@ impl HerdrCli {
     /// roll back a remote dispatch when herdr silently fell back to $HOME for
     /// a bad `--cwd`.
     pub fn close_pane(&self, pane: &str) -> RoadResult<()> {
+        if self.is_hc() {
+            let addr = self.hc_addr(pane);
+            let _ = self.hc_call(&["kill", "--json", &addr], CALL_TIMEOUT);
+            let _ = self.hc_call(&["rm", "--json", &addr], CALL_TIMEOUT);
+            return Ok(());
+        }
         self.call(&["pane", "close", pane], CALL_TIMEOUT)?;
         Ok(())
     }
@@ -349,13 +951,31 @@ impl HerdrCli {
     }
 
     /// Submit the prompt, optionally waiting until the agent settles. Returns
-    /// true if a terminal state was observed within `timeout`.
+    /// the observed terminal status when reported.
     pub fn agent_prompt_wait(
         &self,
         target: &str,
         text: &str,
         timeout: Duration,
     ) -> RoadResult<String> {
+        if self.is_hc() {
+            let addr = self.hc_addr(target);
+            let secs = timeout.as_secs().max(1).to_string();
+            let r = self.hc_call(
+                &["send", "--wait", "--timeout", &secs, "--json", &addr, text],
+                timeout + Duration::from_secs(10),
+            )?;
+            let state = hc_status_state(&r);
+            if !state.is_empty() {
+                return Ok(state);
+            }
+            let fallback = r["reason"]
+                .as_str()
+                .or_else(|| r["state"].as_str())
+                .unwrap_or("")
+                .to_string();
+            return Ok(fallback);
+        }
         let ms = timeout.as_millis().to_string();
         let args = [
             "agent",
@@ -387,6 +1007,11 @@ impl HerdrCli {
     /// over the non-interactive SSH bridge can be torn down on idle and turn a
     /// healthy agent into a spurious 'lost' run.
     pub fn agent_prompt_nowait(&self, target: &str, text: &str) -> RoadResult<()> {
+        if self.is_hc() {
+            let addr = self.hc_addr(target);
+            self.hc_call(&["send", "--json", &addr, text], CALL_TIMEOUT)?;
+            return Ok(());
+        }
         let args = ["agent", "prompt", target, text];
         self.call(&args, CALL_TIMEOUT)?;
         Ok(())
