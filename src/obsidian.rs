@@ -173,50 +173,26 @@ impl Gateway {
 
     /// Overwrite an existing vault-relative file with `content`, confined to the
     /// vault. Used to update a detail note's frontmatter after validation.
-    pub fn write_detail(&self, rel_path: &str, content: &str) -> RoadResult<()> {
+    pub fn write_detail(&self, rel_path: &str, expected: &str, content: &str) -> RoadResult<()> {
         self.confine(rel_path)?;
         let abs = self.vault_root.join(rel_path);
-        // Through Obsidian when live (keeps any open buffer consistent), else
-        // direct write.
         if obsidian_running() {
-            use serde::Serialize;
-            #[derive(Serialize)]
-            struct Ow<'a> {
-                path: &'a str,
-                content: &'a str,
-            }
-            let payload = serde_json::json!({
+            let reply = self.run_eval(&serde_json::json!({
                 "path": rel_path,
-                "overwrite_files": [Ow { path: rel_path, content }],
-            });
-            let b64 = base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                serde_json::to_vec(&payload).unwrap(),
-            );
-            let script = crate::obsidian_js::render_script(&b64);
-            let mut cmd = Command::new(&self.obsidian_bin);
-            if !self.vault_name.is_empty() {
-                cmd.arg(format!("vault={}", self.vault_name));
-            }
-            // Must include the `eval` subcommand, exactly like run_eval — without
-            // it Obsidian treats the script as a command id ("Command … not found").
-            cmd.arg("eval").arg(format!("code={script}"));
-            let out = eval_output(&mut cmd, EVAL_TIMEOUT)?;
-            let body = if !out.stdout.is_empty() {
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            } else {
-                String::from_utf8_lossy(&out.stderr).into_owned()
-            };
-            let env: Envelope =
-                serde_json::from_str(body.trim().strip_prefix("=> ").unwrap_or(body.trim()))
-                    .map_err(|_| RoadError::Gateway(format!("bad eval reply: {}", body.trim())))?;
-            if env.ok {
+                "overwrite_files": [{ "path": rel_path, "expected": expected, "content": content }],
+            }))?;
+            if reply.ok {
                 return Ok(());
             }
-            // Only fall through on unreachable; a content error is real.
-            if matches!(env.kind.as_deref(), Some("not_found") | Some("bad_op")) {
-                return Err(RoadError::Gateway(env.message.unwrap_or_default()));
+            let message = reply.message.unwrap_or_else(|| "note write failed".into());
+            if reply.kind.as_deref() == Some("stale") {
+                return Err(RoadError::Stale(message));
             }
+            return Err(RoadError::Gateway(message));
+        }
+        let _lockfile = FileLock::lock(&self.vault_root.join(".roadboard.lock"))?;
+        if std::fs::read_to_string(&abs)? != expected {
+            return Err(RoadError::Stale("note changed since opening".into()));
         }
         std::fs::write(&abs, content)?;
         Ok(())
@@ -257,11 +233,11 @@ impl Gateway {
         }
     }
 
-    fn run_eval(&self, payload: &Payload) -> RoadResult<Envelope> {
+    fn run_eval(&self, payload: &impl Serialize) -> RoadResult<Envelope> {
         self.run_eval_timed(payload, EVAL_TIMEOUT)
     }
 
-    fn run_eval_timed(&self, payload: &Payload, timeout: Duration) -> RoadResult<Envelope> {
+    fn run_eval_timed(&self, payload: &impl Serialize, timeout: Duration) -> RoadResult<Envelope> {
         let json = serde_json::to_vec(payload).map_err(|e| RoadError::Gateway(e.to_string()))?;
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(json);

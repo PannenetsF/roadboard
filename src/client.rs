@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::error::{RoadError, RoadResult};
-use crate::protocol::{COORDINATOR_CAPABILITY, Frame, PROTOCOL_VERSION, Request};
+use crate::protocol::{
+    COORDINATOR_CAPABILITY, Frame, PROTOCOL_VERSION, Request, TARGETED_HANDOFF_CAPABILITY,
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -55,12 +57,36 @@ impl Client {
                 | Request::ListCoordinatorHandoffs { .. }
                 | Request::FocusCoordinator { .. }
         ) {
-            self.ensure_coordinator_support()?;
+            self.require_capability(COORDINATOR_CAPABILITY)?;
         }
-        self.exchange(req, CALL_TIMEOUT)
+        if matches!(
+            req,
+            Request::ListProjects { machine: Some(_) }
+                | Request::HandoffToCoordinator {
+                    machine: Some(_),
+                    ..
+                }
+        ) {
+            self.require_capability(TARGETED_HANDOFF_CAPABILITY)?;
+        }
+        let with_files = matches!(req, Request::HandoffToCoordinator { attachments, .. } if !attachments.is_empty());
+        if with_files || matches!(req, Request::Attachments { .. }) {
+            self.require_capability(crate::protocol::ATTACHMENTS_CAPABILITY)?;
+        }
+        let timeout = if with_files {
+            Duration::from_secs(360)
+        } else if matches!(
+            req,
+            Request::HandoffToCoordinator { .. } | Request::Attachments { .. }
+        ) {
+            Duration::from_secs(120)
+        } else {
+            CALL_TIMEOUT
+        };
+        self.exchange(req, timeout)
     }
 
-    fn ensure_coordinator_support(&mut self) -> RoadResult<()> {
+    fn require_capability(&mut self, required: &str) -> RoadResult<()> {
         if self.capabilities.is_none() {
             let hello = self
                 .exchange(
@@ -87,12 +113,12 @@ impl Client {
                     .collect(),
             );
         }
-        if !self.capabilities.as_ref().is_some_and(|capabilities| {
-            capabilities
-                .iter()
-                .any(|name| name == COORDINATOR_CAPABILITY)
-        }) {
-            return Err(self.upgrade_error(&format!("missing capability {COORDINATOR_CAPABILITY}")));
+        if !self
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| capabilities.iter().any(|name| name == required))
+        {
+            return Err(self.upgrade_error(&format!("missing capability {required}")));
         }
         Ok(())
     }
@@ -231,9 +257,13 @@ fn request_id(req: &Request) -> u64 {
         Request::SetMark { .. } => 3,
         Request::OpenDetail { .. } => 4,
         Request::GetDetail { .. } => 11,
+        Request::Attachments { .. } => 38,
+        Request::SaveDetail { .. } => 37,
         Request::ResolveBinding { .. } => 12,
         Request::BindCwd { .. } => 13,
         Request::AddTask { .. } => 14,
+        Request::AddUnder { .. } => 35,
+        Request::AddAfter { .. } => 36,
         Request::EnsureAllIds => 15,
         Request::RenameTask { .. } => 16,
         Request::RenameTitle { .. } => 30,

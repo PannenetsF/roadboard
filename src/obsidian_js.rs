@@ -149,8 +149,13 @@ const TEMPLATE: &str = r#"
     for (const ow of (O.overwrite_files || [])) {
       const ofile = app.vault.getAbstractFileByPath(ow.path);
       if (!ofile) return fail("not_found", ow.path);
-      await app.vault.process(ofile, () => ow.content || "");
+      await app.vault.process(ofile, current => {
+        if (current !== ow.expected)
+          throw { name: "stale", message: "note changed since opening" };
+        return ow.content;
+      });
     }
+    if (!O.edits?.length) return { ok: true, via: "process" };
 
     if (!O.path) return fail("bad_op", "missing path");
     const file = app.vault.getAbstractFileByPath(O.path);
@@ -209,6 +214,48 @@ mod tests {
         let s = render_script("QUJD");
         let expected = include_str!("../tests/fixtures/obsidian/eval_script_snapshot.js");
         assert_eq!(s, expected);
+    }
+
+    #[test]
+    fn note_update_rechecks_the_buffer_inside_vault_process() {
+        use base64::Engine;
+        let payload = serde_json::json!({
+            "path": "work/roadmap-details/r1.md",
+            "overwrite_files": [{
+                "path": "work/roadmap-details/r1.md",
+                "expected": "初稿\n",
+                "content": "保存\n"
+            }]
+        });
+        let script =
+            render_script(&base64::engine::general_purpose::STANDARD.encode(payload.to_string()));
+        let harness = format!(
+            r#"
+            let content = "初稿\n", writes = 0;
+            global.app = {{ vault: {{
+                getAbstractFileByPath: path => ({{ path }}),
+                process: async (file, transform) => {{ content = transform(content); writes++; }}
+            }} }};
+            (async () => {{
+                const first = await {script};
+                if (!first.ok || content !== "保存\n" || writes !== 1) throw Error(JSON.stringify(first));
+                content = "外部修改\n";
+                const stale = await {script};
+                if (stale.kind !== "stale" || content !== "外部修改\n" || writes !== 1)
+                    throw Error(JSON.stringify(stale));
+            }})().catch(err => {{ console.error(err); process.exitCode = 1; }});
+            "#
+        );
+        let result = std::process::Command::new("node")
+            .arg("-e")
+            .arg(harness)
+            .output()
+            .expect("node is required to exercise the Obsidian note gateway");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]

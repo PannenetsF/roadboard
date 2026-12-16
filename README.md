@@ -237,19 +237,55 @@ uses. Consequences worth knowing:
   `roadboard run r12`, `roadboard runs r12`, `roadboard comments r12`,
   `roadboard add-chain "Torch 2.20" --task "summarize the release"`,
   `roadboard skill`, `roadboard doctor`.
+- To add the first task to an existing empty topic or unnumbered group, use
+  `roadboard add-under --chain="Modeling" --line=12 --expected="LRM" -- "Plan experiments"`.
+  Use the zero-based `line` from `roadboard show` and the selected group's text
+  or the topic title for `--expected`. Refresh if the branch has changed.
+- To add a sibling after an unnumbered group and all its descendants, use
+  `roadboard add-after --chain="Modeling" --line=12 --expected="LRM" -- "Review results"`.
+  In the Herdr 2 Roadboard Map, select the group and press `Enter` for a
+  sibling or `Tab` to add a task inside the group.
 - Install the skill for agents (`roadboard setup`); on dispatch the environment
   carries `ROADBOARD_NODE_ID / ROADBOARD_RUN_ID` (plus `ROADBOARD_TOKEN /
   ROADBOARD_SPOOL` on a remote machine — no socket there; the shim spools
   reports). The agent reports with `roadboard comment "…"` and
   `roadboard done --outcome ok|fail --summary "…"`.
 
+## Editing a detail note
+
+In the Herdr 2 Map or List, select a task or group and press `O`. The editor
+opens in **Details note** in the right sidebar, keeping the board in view.
+You can also click an empty note, double-click the text, or choose **Add note**
+or **Edit**. Use **Preview** to check Markdown in place.
+
+Press `Cmd+S` or click **Save** before switching tasks. `Esc` cancels.
+If the draft has changes, press `Esc` again to discard it.
+
+- Only the `## Description` section of a task note goes into the dispatch
+  prompt. Start a `## Notes` section for material you want to keep separate.
+- Saving keeps the note's existing frontmatter, bindings and generated title.
+  Saving a group's first note adds an ID to that group and preserves its
+  child tasks. Opening or cancelling the editor makes no changes.
+- If the note changed in Obsidian, the editor keeps your draft. Copy the
+  draft before discarding it, then reopen the note to merge your changes.
+- `roadboard note r12` returns the Markdown `body` and `revision` without
+  creating a file. Use `roadboard note r12 --expected="$revision" --body="$body"`
+  to save against that revision. `roadboard detail r12` still opens Obsidian.
+
 ## Coordinator handoff (herdr-projects)
 
 Each project handoff starts a **new herdr-projects coordinator** in a new
-tab/pane with a fresh agent session. Existing coordinator conversations are
-never reused. The new coordinator uses the project's configured profile and
-normal threads/worktrees/PR flow.
+tab/pane with a fresh agent session. Herdr 2 starts Claude in the selected
+project directory. Legacy Herdr uses the project's configured profile.
 
+- In the Herdr 2 Map or List, select a numbered issue and press `A` or click
+  **Assign**. Choose a machine, pick one of its active projects, and optionally
+  add a note. Click **Send issue** or press `Cmd+Enter` to confirm. `Esc`
+  cancels the draft. `G` jumps to the linked session. The picker remembers
+  the last delivery for this issue and leaves inherited project bindings intact.
+- Herdr 2 lists remote projects through `hc exec --on <machine>` using the
+  existing connection. It rechecks the project before launch and verifies
+  the new terminal's machine, readiness and working directory before sending.
 - TUI: `C` on a task → pick a project (`j/k`) → review the assembled message →
   `y` creates a new coordinator and sends the task only to that new pane.
 - The target project binds like cwd: detail-note frontmatter
@@ -280,7 +316,7 @@ normal threads/worktrees/PR flow.
 - A saved link without a native agent session ID cannot safely distinguish the
   original coordinator from a replacement in the same pane. Jump refuses that
   link and asks for manual inspection; it never guesses or resends the task.
-- A project's recorded Herdr socket takes precedence. For a project's first
+- On legacy Herdr, a project's recorded socket takes precedence. For a project's first
   handoff, roadboard preserves its daemon's bound socket or named session rather
   than silently opening the project in the default session. Remote coordinator
   launches use the saved machine's session, validate the resolved project
@@ -289,11 +325,14 @@ normal threads/worktrees/PR flow.
   plugin or a bad slug errors out before any roadmap mark changes; it never
   falls back to an existing coordinator. A new pane may remain open on error
   for inspection. Preview alone creates nothing.
-- Delivery waits for a nonblank native agent session ID, not just an idle
+- Legacy Herdr waits for a nonblank native agent session ID, not just an idle
   screen. Missing identity or an invalid Herdr pane snapshot prevents delivery;
   enable the agent's Herdr integration and inspect the new pane before retrying.
-- CLI: `roadboard projects`, `roadboard bind-project r12 lagrange-system`,
-  `roadboard handoff r12 [--project slug] [--note '…']`,
+- Use `roadboard projects [--machine name]` to list available projects and
+  `roadboard handoff r12 [--machine name] [--project slug] [--note '…']` to
+  send an issue. Omit `--machine` for the local machine. A one-time
+  `--project` overrides the issue's default for this delivery only.
+- CLI: `roadboard bind-project r12 lagrange-system`,
   `roadboard handoffs r12` (every saved delivery, newest first),
   `roadboard focus r12 [--handoff <id>]`,
   `roadboard preview r12 --coordinator`.
@@ -301,6 +340,37 @@ normal threads/worktrees/PR flow.
   `~/.local/bin/herdr-projects`, or PATH; the projects root is
   `$HERDR_PROJECTS_ROOT` or `~/.herdr-projects`.
 
+### Issue attachments in Herdr 2
+
+Select a numbered issue in Map or List. Click **Attach files** in the
+inspector or in **Assign**, or drop files into **Attachments**. You can add
+several regular files at once. Rename duplicate filenames before adding them.
+Directories and symbolic links are rejected.
+
+Roadboard saves a private copy under its local data directory in `attachments/`.
+The copy stays with the issue when you cancel Assign or change the original.
+Use **×** to remove the copy, then attach the file again to update it.
+Hard deletion clears the copies for the entire deleted subtree. The originals
+and files already delivered to projects remain in place.
+
+Choose the machine and project, review the filenames and count, then click
+**Send issue**. Each delivery gets a fresh `uploads/roadboard/<id>-<batch>/`
+directory inside the selected project. Roadboard verifies each file with
+SHA-256 before starting the coordinator and includes the destination paths in
+its prompt. A failed transfer leaves the issue status unchanged. If the file
+list changes before sending, review the refreshed list and send again.
+
+The local CLI also supports attachments. Review `files` in the listing and
+repeat `--attachment` once for each current key. Omit `--machine` for a local
+project. Clients that cannot confirm all keys cannot hand off an attached issue.
+
+```sh
+roadboard attachments r12 --add ./trace.json ./notes.md
+roadboard attachments r12
+roadboard handoff r12 --machine "$machine" --project "$project" \
+  --attachment "$trace_key" --attachment "$notes_key"
+roadboard attachments r12 --remove "$trace_key"
+```
 
 ## Development
 

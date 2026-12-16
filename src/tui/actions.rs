@@ -2173,6 +2173,7 @@ fn send_handoff(client: &mut Client, app: &mut App, mut modal: HandoffModal) -> 
         project: Some(project.clone()),
         note: note_opt,
         machine: modal.machine.clone(),
+        attachments: Vec::new(),
     }) {
         Ok(v) => {
             let pane = v["pane_id"].as_str().unwrap_or("");

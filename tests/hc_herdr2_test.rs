@@ -232,6 +232,166 @@ esac
 }
 
 #[test]
+fn cli_handoff_targets_the_selected_machine_project_and_issue() {
+    use std::process::Command;
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let project = home.join("remote projects/alpha");
+    let config = home.join(".config/roadboard");
+    let bin = home.join(".local/bin");
+    for folder in [&project, &config, &bin] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(project.join("PROJECT.md"), "+++\nname = \"Alpha\"\n+++\n").unwrap();
+    std::fs::write(
+        home.join("roadmap.md"),
+        "## Topic\n- [ ] Selected issue  [[r1]]\n- [ ] Other  [[r2]]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!(
+            "path = \"{}/roadmap.md\"\nherdr_bin = \"hc-stub\"\nobsidian_bin = \"false\"\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+    write_exec(&bin.join("pgrep"), "#!/bin/sh\nexit 1\n");
+    write_exec(
+        &bin.join("hc-stub"),
+        r#"#!/bin/sh
+set -eu
+root="$HOME/remote projects"
+case "$1" in
+  machine) echo '{"machines":[{"name":"remote","state":"connected"}]}' ;;
+  exec)
+    [ "$2" = --on ] && [ "$3" = remote ] || exit 1
+    shift 5
+    if [ "$1" = -i ]; then
+      if [ -e "$HOME/fail-upload" ] && [ "${10}" != 0 ]; then exit 17; fi
+      shift
+    fi
+    [ "$1" = -- ]
+    shift
+    export HERDR_PROJECTS_ROOT="$root"
+    exec "$@" ;;
+  ls) printf '{"terminals":[{"address":"t1","cwd":"%s/alpha"},{"address":"remote/t1","cwd":"%s"},{"address":"remote/t2","cwd":"%s/alpha"}]}\n' "$root" "$HOME" "$root" ;;
+  get)
+    case "$2" in
+      remote/t2) echo '{"labels":{"herdr.space":"sp-project"}}' ;;
+      remote/t42) printf '{"address":"remote/t42","state":"live","created_ms":123,"cwd":"%s/alpha","status":{"app":"claude-code","state":"idle"}}\n' "$root" ;;
+      *) echo '{"labels":{"herdr.space":"sp-wrong"}}' ;;
+    esac ;;
+  run)
+    echo "$*" >> "$HOME/runs"
+    echo '{"address":"remote/t42"}' ;;
+  send)
+    printf '%s\n' "$3" "$4" >> "$HOME/deliveries"
+    echo '{"ok":true}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_roadboard"));
+        cmd.env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin");
+        cmd
+    };
+    let mut daemon = cli().args(["daemon", "run"]).spawn().unwrap();
+    let socket = home.join(".local/share/roadboard/roadboard.sock");
+    let _client = roadboard::client::Client::connect(&socket).unwrap();
+    let listed = cli()
+        .args(["projects", "--machine", "remote"])
+        .output()
+        .unwrap();
+    let name = "复现 'case' $log.bin";
+    let source = home.join(name);
+    let original = vec![0x9b; 9 * 1024 * 1024];
+    std::fs::write(&source, &original).unwrap();
+    let added = cli()
+        .args(["attachments", "r1", "--add"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    let attached: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap_or_default();
+    let key = attached["files"][0]["key"].as_str().unwrap_or("missing");
+    std::fs::write(&source, "updated separately").unwrap();
+    let send = || {
+        cli()
+            .args([
+                "handoff",
+                "r1",
+                "--project",
+                "alpha",
+                "--machine",
+                "remote",
+                "--note=one shot",
+                "--attachment",
+                key,
+            ])
+            .output()
+            .unwrap()
+    };
+    std::fs::write(home.join("fail-upload"), "").unwrap();
+    let failed = send();
+    let unchanged = std::fs::read_to_string(home.join("roadmap.md")).unwrap();
+    let partial = std::fs::read_dir(project.join("uploads/roadboard"))
+        .unwrap()
+        .count();
+    std::fs::remove_file(home.join("fail-upload")).unwrap();
+    let success = send();
+    std::fs::write(project.join("PROJECT.md"), "+++\narchived = true\n+++\n").unwrap();
+    let rejected = send();
+    let snapshot = cli().arg("show").output().unwrap();
+    let _ = daemon.kill();
+    daemon.wait().unwrap();
+    assert!(added.status.success(), "{added:?}");
+    assert_eq!(attached["files"][0]["name"], name);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("No issue sent."));
+    assert_eq!(partial, 0);
+    assert!(unchanged.contains("[ ] Selected issue"));
+    assert!(listed.status.success(), "{listed:?}");
+    let catalog: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(catalog["machine"], "remote");
+    assert_eq!(catalog["projects"][0]["slug"], "alpha");
+    assert!(success.status.success(), "{success:?}");
+    assert!(!rejected.status.success());
+    let runs = std::fs::read_to_string(home.join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1);
+    assert!(runs.contains(&format!("--cwd {} --on remote", project.display())));
+    assert!(runs.contains("herdr.space=sp-project"));
+    assert!(runs.contains("hp_project=alpha"));
+    let deliveries = std::fs::read_to_string(home.join("deliveries")).unwrap();
+    assert!(deliveries.starts_with("remote/t42\n"));
+    assert!(deliveries.contains("Selected issue") && deliveries.contains("one shot"));
+    let uploaded = std::fs::read_dir(project.join("uploads/roadboard"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(name))
+        .find(|path| path.is_file())
+        .unwrap();
+    assert!(
+        deliveries.contains(uploaded.to_str().unwrap()),
+        "{deliveries}"
+    );
+    assert!(!deliveries.contains(source.to_str().unwrap()));
+    assert!(std::fs::read(uploaded).unwrap() == original);
+    let show: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    let links = show["coordinator_handoffs"].as_array().unwrap();
+    assert_eq!(show["attachments"]["r1"], attached["files"]);
+    assert!(show["attachments"]["r2"].is_null());
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["node_id"], "r1");
+    assert_eq!(links[0]["project"], "alpha");
+    assert_eq!(links[0]["machine"], "remote");
+    assert_eq!(links[0]["pane_id"], "t42");
+    assert_eq!(show["tree"]["chains"][0]["children"][0]["mark"], "Started");
+    assert_eq!(show["tree"]["chains"][0]["children"][1]["mark"], "Open");
+}
+
+#[test]
 fn hc_local_dispatch_spawns_and_waits() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();

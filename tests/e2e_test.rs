@@ -628,6 +628,103 @@ fn opendetail_creates_file_once() {
 }
 
 #[test]
+fn note_edits_preserve_metadata_and_reject_stale_or_missing_targets() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let scratch = setup();
+    let mut client = Client::connect(&scratch.socket).unwrap();
+    let read = Request::GetDetail { id: "r1".into() };
+    let initial = client.call(&read).unwrap();
+    let save = |revision: &str, body: &str| Request::SaveDetail {
+        target: NodeTarget::Id("r1".into()),
+        expected: revision.into(),
+        body: body.into(),
+    };
+    assert_eq!(initial["revision"], "missing");
+    let path = scratch.vault.join("work/roadmap-details/r1.md");
+    assert!(!path.exists());
+    let created = client
+        .call(&save("missing", "## Description\n\n准备"))
+        .unwrap();
+    assert_eq!(created["body"], "## Description\n\n准备\n");
+    assert!(client.call(&save("missing", "attempt")).is_err());
+    let header = "---\r\nid: r1\r\nproject: alpha\r\nmachine: dev\r\n---\r\n# task one\r\n\r\n";
+    let original = format!(
+        "{header}<!-- Human-written task description/notes. roadboard never writes this file; run records live in the sidecar. -->\r\n"
+    );
+    std::fs::write(&path, &original).unwrap();
+    assert!(
+        client
+            .call(&save(created["revision"].as_str().unwrap(), "stale"))
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let legacy = client.call(&read).unwrap();
+    assert_eq!(legacy["body"], "");
+    let body = format!(
+        "## Description\n\n准备\n\n## Notes\n{}尾行\n",
+        "- item\n".repeat(100)
+    );
+    let saved = client
+        .call(&save(legacy["revision"].as_str().unwrap(), &body))
+        .unwrap();
+    assert_eq!(saved["body"], body);
+    assert_eq!(client.call(&read).unwrap()["revision"], saved["revision"]);
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(updated, format!("{header}{}", body.replace('\n', "\r\n")));
+    assert_eq!(
+        roadboard::details::extract_description(&updated).as_deref(),
+        Some("准备")
+    );
+    let clear = save(saved["revision"].as_str().unwrap(), "");
+    client.call(&clear).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), header);
+    let missing = Request::SaveDetail {
+        target: NodeTarget::Id("r999".into()),
+        expected: "missing".into(),
+        body: "wrong target".into(),
+    };
+    assert!(client.call(&missing).is_err());
+    assert!(!scratch.vault.join("work/roadmap-details/r999.md").exists());
+}
+
+#[test]
+fn note_for_an_unnumbered_group_only_links_that_group_once() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let scratch = setup();
+    let mut client = Client::connect(&scratch.socket).unwrap();
+    let path = scratch.vault.join("work/roadmap.md");
+    let original = "## Topic\n- Version\n\t- Tests\n\t\t- [ ] Child  [[r21]]\n- Next\n";
+    std::fs::write(&path, original).unwrap();
+    let save = |line, title: &str| Request::SaveDetail {
+        target: NodeTarget::Line {
+            chain: "Topic".into(),
+            line,
+        },
+        expected: title.into(),
+        body: "## Notes\n\n分组备注".into(),
+    };
+    assert!(client.call(&save(2, "Moved")).is_err());
+    assert!(client.call(&save(3, "Child")).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let saved = client.call(&save(2, "Tests")).unwrap();
+    let id = saved["id"].as_str().unwrap();
+    assert_eq!(saved["body"], "## Notes\n\n分组备注\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original.replace("Tests", &format!("Tests  [[{id}]]"))
+    );
+    let tree = roadboard::reconcile::load(&path).unwrap().tree;
+    let group = tree.find(id).unwrap().node;
+    assert_eq!(group.kind, roadboard::model::NodeKind::Group);
+    assert_eq!(group.children[0].id.as_ref().unwrap().as_str(), "r21");
+    assert!(client.call(&save(2, "Tests")).is_err());
+    let read = client.call(&Request::GetDetail { id: id.into() }).unwrap();
+    assert_eq!(read["body"], saved["body"]);
+}
+
+#[test]
 fn comment_then_list_returns_it() {
     let _lock = lock_env();
     let _env = EnvGuard::new(BASE_VARS);
@@ -975,6 +1072,15 @@ fn delete_task_hard_removes_leaf_and_parent_subtree() {
     let child_id = child["id"].as_str().unwrap().to_string();
     assert_eq!(child_id, "r5");
 
+    let attached = client
+        .call(&Request::Attachments {
+            id: child_id.clone(),
+            add: vec![roadmap.clone()],
+            remove: None,
+        })
+        .unwrap();
+    assert_eq!(attached["files"][0]["name"], "roadmap.md");
+
     // Hard-delete the LEAF: exactly 1 line.
     let v = client
         .call(&Request::DeleteTask {
@@ -995,6 +1101,7 @@ fn delete_task_hard_removes_leaf_and_parent_subtree() {
         })
         .unwrap();
     assert_eq!(child2["id"], "r5");
+    assert!(client.call(&Request::GetTree).unwrap()["attachments"]["r5"].is_null());
 
     let before = std::fs::read_to_string(&roadmap).unwrap();
     assert!(
@@ -1057,6 +1164,149 @@ fn delete_task_hard_refused_when_open_run_exists() {
         .unwrap_err();
     assert!(err.to_string().contains("open run"), "{err}");
     assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+}
+
+#[test]
+fn add_under_empty_topic_and_group_creates_only_the_requested_tasks() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let scratch = setup();
+    let mut client = Client::connect(&scratch.socket).unwrap();
+    let roadmap = scratch.vault.join("work/roadmap.md");
+    let before = "## Modeling\n- LRM\n- LLM for REC\n\t- [ ] tako  [[r9]]\n## system";
+    std::fs::write(&roadmap, before).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_roadboard"))
+        .env("ROADBOARD_SOCKET", &scratch.socket)
+        .args([
+            "add-under",
+            "--chain=system",
+            "--line=4",
+            "--expected=system",
+            "--",
+            "- 第一条",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains(r#""id":"r10""#));
+    let group = Request::AddUnder {
+        chain: "Modeling".into(),
+        line: 1,
+        expected: "LRM".into(),
+        text: "first experiment".into(),
+    };
+    assert_eq!(client.call(&group).unwrap()["id"], "r11");
+    assert!(client.call(&group).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&roadmap).unwrap(),
+        "## Modeling\n- LRM\n\t- [ ] first experiment  [[r11]]\n- LLM for REC\n\t- [ ] tako  [[r9]]\n## system\n- [ ] - 第一条  [[r10]]"
+    );
+    let snapshot = client.call(&Request::GetTree).unwrap();
+    let chains = &snapshot["tree"]["chains"];
+    assert_eq!(chains.as_array().unwrap().len(), 2);
+    assert!(chains[0]["children"][0]["id"].is_null());
+    assert_eq!(chains[0]["children"][0]["children"][0]["id"], "r11");
+    assert_eq!(chains[0]["children"][1]["children"][0]["id"], "r9");
+    assert_eq!(chains[1]["children"][0]["id"], "r10");
+    assert_eq!(chains[1]["children"][0]["mark"], "Open");
+    let details = scratch.vault.join("work/roadmap-details");
+    for (id, title) in [("r10", "- 第一条"), ("r11", "first experiment")] {
+        let note = std::fs::read_to_string(details.join(format!("{id}.md"))).unwrap();
+        assert!(note.contains(&format!("# {title}\n")));
+    }
+    assert!(!details.join("r12.md").exists());
+}
+
+#[test]
+fn add_after_group_keeps_depth_and_skips_all_descendants() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let scratch = setup();
+    let mut client = Client::connect(&scratch.socket).unwrap();
+    let roadmap = scratch.vault.join("work/roadmap.md");
+    let before = "## Compiler\n- Version A\n\t- Unit tests\n\t\t- [ ] Main  [[r21]]\n\t\t\t- [x] Done  [[r22]]\n\t\t\t- [ ] Pending  [[r34]]\n- Version B\n\t- Empty\n";
+    std::fs::write(&roadmap, before).unwrap();
+    let request = |line, expected: &str| Request::AddAfter {
+        chain: "Compiler".into(),
+        line,
+        expected: expected.into(),
+        text: "sibling".into(),
+    };
+    for invalid in [
+        request(0, "Compiler"),
+        request(2, "Old"),
+        request(3, "Main"),
+    ] {
+        assert!(client.call(&invalid).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_roadboard"))
+        .env("ROADBOARD_SOCKET", &scratch.socket)
+        .args([
+            "add-after",
+            "--chain=Compiler",
+            "--line=2",
+            "--expected=Unit tests",
+            "--",
+            "New test",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(client.call(&request(7, "Empty")).is_err());
+    client.call(&request(8, "Empty")).unwrap();
+    let expected = before.replace("- Version B", "\t- [ ] New test  [[r35]]\n- Version B");
+    assert_eq!(
+        std::fs::read_to_string(roadmap).unwrap(),
+        format!("{expected}\t- [ ] sibling  [[r36]]\n")
+    );
+    let tree = client.call(&Request::GetTree).unwrap();
+    let versions = &tree["tree"]["chains"][0]["children"];
+    assert!(versions[0]["children"][0]["id"].is_null());
+    assert_eq!(versions[0]["children"][1]["id"], "r35");
+    assert_eq!(versions[1]["children"][1]["id"], "r36");
+    assert!(scratch.vault.join("work/roadmap-details/r35.md").exists());
+}
+
+#[test]
+fn add_under_rejects_stale_or_invalid_targets_before_writing() {
+    let _lock = lock_env();
+    let _env = EnvGuard::new(BASE_VARS);
+    let scratch = setup();
+    let mut client = Client::connect(&scratch.socket).unwrap();
+    let roadmap = scratch.vault.join("work/roadmap.md");
+    let before = "## Empty\n## Topic\n- Group\n  - Nested\n- [ ] Task  [[r9]]\n";
+    std::fs::write(&roadmap, before).unwrap();
+    let request = |chain: &str, line, expected: &str, text: &str| Request::AddUnder {
+        chain: chain.into(),
+        line,
+        expected: expected.into(),
+        text: text.into(),
+    };
+    for invalid in [
+        request("Old", 0, "Old", "test"),
+        request("Empty", 0, "Old", "test"),
+        request("Empty", 3, "Nested", "test"),
+        request("Topic", 1, "Topic", "test"),
+        request("Topic", 2, "Group", "test"),
+        request("Topic", 3, "Renamed", "test"),
+        request("Topic", 4, "Task", "test"),
+        request("Topic", 5, "Nested", "test"),
+        request("Empty", 0, "Empty", " "),
+        request("Empty", 0, "Empty", "task\n## New topic"),
+    ] {
+        assert!(client.call(&invalid).is_err(), "{invalid:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&roadmap).unwrap(), before);
+    assert!(!scratch.vault.join("work/roadmap-details/r10.md").exists());
+    client
+        .call(&request("Topic", 3, "Nested", "child"))
+        .unwrap();
+    client.call(&request("Empty", 0, "Empty", "first")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&roadmap).unwrap(),
+        "## Empty\n- [ ] first  [[r11]]\n## Topic\n- Group\n  - Nested\n  \t- [ ] child  [[r10]]\n- [ ] Task  [[r9]]\n"
+    );
 }
 
 #[test]

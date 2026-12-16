@@ -1166,11 +1166,13 @@ async fn run_authenticated_loop(
                             }
                         };
 
-                        if matches!(req, Request::Shutdown) {
+                        let local_files = matches!(&req, Request::Attachments { .. })
+                            || matches!(&req, Request::HandoffToCoordinator { attachments, .. } if !attachments.is_empty());
+                        if matches!(req, Request::Shutdown) || local_files {
                             let err_frame = make_error(
                                 env.req_id,
                                 "forbidden",
-                                "shutdown is unix-socket only",
+                                if local_files { "attachments are unix-socket only" } else { "shutdown is unix-socket only" },
                             );
                             if write_ws_text(writer, &err_frame).await.is_err() {
                                 return;

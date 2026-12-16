@@ -83,19 +83,26 @@ pub fn emit_for(req: &crate::protocol::Request) {
             | Request::Comment(_)
             | Request::Done(_)
             | Request::SetDescription { .. }
+            | Request::SaveDetail { .. }
             | Request::BindCwd { .. }
             | Request::BindWorkspace { .. }
             | Request::BindProject { .. }
             | Request::BindMachine { .. }
             | Request::HandoffToCoordinator { .. }
             | Request::OpenDetail { .. }
-    );
+    ) || matches!(req, Request::Attachments { add, remove, .. } if !add.is_empty() || remove.is_some());
     let tree_changed = matches!(
         req,
         Request::SetMark { .. }
             | Request::RenameTask { .. }
             | Request::RenameTitle { .. }
             | Request::AddTask { .. }
+            | Request::AddUnder { .. }
+            | Request::AddAfter { .. }
+            | Request::SaveDetail {
+                target: crate::protocol::NodeTarget::Line { .. },
+                ..
+            }
             | Request::AddChain { .. }
             | Request::EnsureAllIds
             | Request::DeleteTask { .. }

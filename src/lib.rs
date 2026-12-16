@@ -2,6 +2,7 @@
 //! agent dispatch. The markdown file is the source of truth; the SQLite DB and
 //! daemon are an execution ledger.
 
+mod attachments;
 pub mod binding;
 pub mod cli;
 pub mod client;

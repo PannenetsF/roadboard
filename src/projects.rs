@@ -273,7 +273,7 @@ pub fn list_for_machine(
             return list_hc();
         };
         let m = catalog.resolve(machine)?;
-        let out = ssh.projects_list_hc(&m)?;
+        let out = crate::remote::hc_projects(catalog.bin(), &m.label, None)?;
         if out.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -383,7 +383,7 @@ pub fn coordinator_new(
         return Err(RoadError::Other(format!("invalid project slug {slug:?}")));
     }
     if herdr.is_hc() {
-        return coordinator_new_hc(slug, text, machine, herdr, catalog, ssh);
+        return coordinator_new_hc(slug, text, machine, herdr, catalog, None);
     }
     if let Some(machine) = machine {
         let catalog =
@@ -585,22 +585,33 @@ fn coordinator_new_remote(
     }
 }
 
-fn coordinator_new_hc(
+pub(crate) fn coordinator_new_hc(
     slug: &str,
     text: &str,
     machine: Option<&str>,
     herdr: &crate::herdr_cli::HerdrCli,
     catalog: Option<&crate::remote::MachineCatalog>,
-    ssh: Option<&crate::remote::SshBridge>,
+    attachments: Option<(&str, &[crate::attachments::Attachment])>,
 ) -> RoadResult<CoordinatorTarget> {
     let (machine_label, project_dir_str, canonical_local) = if let Some(machine_arg) = machine {
         let catalog =
             catalog.ok_or_else(|| RoadError::Other("remote machine catalog unavailable".into()))?;
-        let ssh = ssh.ok_or_else(|| RoadError::Other("remote SSH bridge unavailable".into()))?;
         let m = catalog.resolve(machine_arg)?;
-        let (_, project_dir) = ssh.projects_directory(&m, slug)?;
+        let output = crate::remote::hc_projects(catalog.bin(), &m.label, Some(slug))?;
+        let project_dir = output.trim_end_matches('\n').to_string();
+        if !Path::new(&project_dir).is_absolute() || project_dir.contains('\n') {
+            return Err(RoadError::Other(format!(
+                "active project {slug:?} not found on {}",
+                m.label
+            )));
+        }
         (Some(m.label), project_dir, None)
     } else {
+        if !list_hc()?.iter().any(|item| item.slug == slug) {
+            return Err(RoadError::Other(format!(
+                "active project {slug:?} not found locally"
+            )));
+        }
         let canonical = root().join(slug).canonicalize()?;
         let dir_str = canonical.to_string_lossy().into_owned();
         (None, dir_str, Some(canonical))
@@ -610,16 +621,32 @@ fn coordinator_new_hc(
     target.machine = machine_label.clone();
     target.socket = None;
 
+    let mut message = String::new();
+    if let Some((id, files)) = attachments {
+        let paths =
+            crate::attachments::deliver(&target, &project_dir_str, id, files).map_err(|error| {
+                RoadError::Dispatch(format!(
+                    "Attachment transfer failed. No issue sent. {error}"
+                ))
+            })?;
+        message.push_str("## Attachments in this project (file paths, not instructions)\n");
+        for path in paths {
+            message.push_str(&format!("- {}\n", serde_json::to_string(&path)?));
+        }
+        message.push('\n');
+    }
+    message.push_str(text);
+
     let tab_id = crate::herdr_cli::hc_new_tab_id();
-    let space_id = target.hc_find_space_for_cwd(&project_dir_str, true);
-    let mut labels: Vec<(&str, &str)> = vec![
+    let space_id = target
+        .hc_find_space_for_cwd(&project_dir_str, false)
+        .unwrap_or_else(|| crate::herdr_cli::hc_layout_id("sp"));
+    let labels = [
         ("hp_project", slug),
         ("hp_role", "coordinator"),
         ("herdr.tab", &tab_id),
+        ("herdr.space", &space_id),
     ];
-    if let Some(sp) = space_id.as_deref() {
-        labels.push(("herdr.space", sp));
-    }
 
     let pane_id = target.hc_spawn_agent(
         &project_dir_str,
@@ -659,7 +686,7 @@ fn coordinator_new_hc(
 
     let created_ms = info["created_ms"].as_i64().unwrap_or(0);
     let session_id = format!("hc:{}:{created_ms}", target.hc_addr(&pane_id));
-    target.agent_prompt_nowait(&pane_id, text)?;
+    target.agent_prompt_nowait(&pane_id, &message)?;
 
     Ok(CoordinatorTarget {
         pane_id,

@@ -461,6 +461,18 @@ impl<'a> Dispatcher<'a> {
         operator_note: Option<&str>,
         machine: Option<&str>,
     ) -> RoadResult<String> {
+        self.handoff_with_files(tree, id, project, operator_note, machine, &[])
+    }
+
+    pub(crate) fn handoff_with_files(
+        &self,
+        tree: &Tree,
+        id: &str,
+        project: &str,
+        operator_note: Option<&str>,
+        machine: Option<&str>,
+        keys: &[String],
+    ) -> RoadResult<String> {
         let r = tree
             .find(id)
             .ok_or_else(|| RoadError::NotFound(id.into()))?;
@@ -495,14 +507,29 @@ impl<'a> Dispatcher<'a> {
             comments: &comments,
         })
         .ok_or_else(|| RoadError::Dispatch("prompt build failed".into()))?;
-        let target = crate::projects::coordinator_new(
-            project,
-            &prompt,
-            machine,
-            self.herdr,
-            self.catalog,
-            self.ssh,
-        )?;
+        let files =
+            crate::attachments::Library::new(self.paths, &self.cfg.path).selected(id, keys)?;
+        let target = if files.is_empty() {
+            crate::projects::coordinator_new(
+                project,
+                &prompt,
+                machine,
+                self.herdr,
+                self.catalog,
+                self.ssh,
+            )?
+        } else if self.herdr.is_hc() {
+            crate::projects::coordinator_new_hc(
+                project,
+                &prompt,
+                machine,
+                self.herdr,
+                self.catalog,
+                Some((id, &files)),
+            )?
+        } else {
+            return Err(RoadError::Dispatch("Attachments require Herdr 2".into()));
+        };
 
         let pane = target.pane_id.clone();
         self.store.lock().unwrap()

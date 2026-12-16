@@ -240,18 +240,17 @@ impl SshBridge {
         }
         self.sh(m, &script, &[], None)
     }
+}
 
-    /// List Herdr 2 projects on a remote host by scanning `$root/*/PROJECT.md`
-    /// directly without requiring the legacy `herdr-projects` binary.
-    pub fn projects_list_hc(&self, m: &MachineRec) -> RoadResult<String> {
-        let script = r#"
+pub(crate) fn hc_projects(bin: &str, machine: &str, project: Option<&str>) -> RoadResult<String> {
+    let script = r#"
 root="${HERDR_PROJECTS_ROOT:-$HOME/.herdr-projects}"
 if [ -z "${HERDR_PROJECTS_ROOT:-}" ] && [ -f "$HOME/.config/herdr-projects/config.toml" ]; then
   cfg_root=$(sed -n 's/^[[:space:]]*root[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$HOME/.config/herdr-projects/config.toml" | head -n 1)
   if [ -n "$cfg_root" ]; then
     case "$cfg_root" in
       "~") root="$HOME" ;;
-      "~/"*) root="$HOME/${cfg_root#~/}" ;;
+      "~/"*) root="$HOME/${cfg_root#\~/}" ;;
       *) root="$cfg_root" ;;
     esac
   fi
@@ -260,7 +259,8 @@ fi
 for dir in "$root"/*; do
   [ -d "$dir" ] || continue
   [ -L "$dir" ] && continue
-  slug=$(basename "$dir")
+  slug=${dir##*/}
+  [ -z "$1" ] || [ "$slug" = "$1" ] || continue
   case "$slug" in
     .*|_*|legacy|*.skeleton*) continue ;;
   esac
@@ -268,6 +268,7 @@ for dir in "$root"/*; do
   summary=$(awk '
     NR == 1 && $0 == "+++" { in_fm = 1; next }
     in_fm && $0 == "+++" { exit }
+    in_fm && /^[[:space:]]*archived[[:space:]]*=[[:space:]]*true/ { exit 1 }
     in_fm && /^[[:space:]]*name[[:space:]]*=/ {
       sub(/^[^"]*"/, ""); sub(/"[^"]*$/, ""); name = $0
     }
@@ -278,13 +279,40 @@ for dir in "$root"/*; do
       if (goal != "") printf "%s", goal
       else if (name != "") printf "%s", name
     }
-  ' "$dir/PROJECT.md" | tr '\t\r\n' '   ')
-  printf '%s\tactive\t%s\n' "$slug" "$summary"
+  ' "$dir/PROJECT.md") || continue
+  if [ -n "$1" ]; then
+    cd "$dir" && pwd -P
+    exit $?
+  fi
+  printf '%s\tactive\t%s\n' "$slug" "$(printf '%s' "$summary" | tr '\t\r\n' '   ')"
 done
 "#;
-        self.sh(m, script, &[], None)
+    let out = crate::herdr_cli::wait_output(
+        HerdrCli::new(bin).hc_command().args([
+            "exec",
+            "--on",
+            machine,
+            "--timeout",
+            "10",
+            "--",
+            "sh",
+            "-c",
+            script,
+            "--",
+            project.unwrap_or(""),
+        ]),
+        crate::herdr_cli::CALL_TIMEOUT,
+    )?;
+    if !out.status.success() {
+        return Err(RoadError::Herdr(format!(
+            "cannot read projects on {machine}: {}",
+            out.stderr.trim()
+        )));
     }
+    Ok(out.stdout)
+}
 
+impl SshBridge {
     pub(crate) fn projects_directory(
         &self,
         machine: &MachineRec,

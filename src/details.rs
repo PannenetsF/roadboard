@@ -5,12 +5,112 @@
 use crate::error::{RoadError, RoadResult};
 use crate::obsidian::Gateway;
 use crate::paths::detail_path;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 /// The one detail-note section whose body is inlined into a run prompt. Only
 /// this exact level-2 heading is recognized; everything else in the note stays
 /// out of the prompt.
 pub const DESCRIPTION_HEADING: &str = "## Description";
+const PLACEHOLDER: &str = "<!-- Human-written task description. Only this section is sent to a dispatched agent; roadboard never writes results here. -->";
+const OLD_PLACEHOLDER: &str = "<!-- Human-written task description/notes. roadboard never writes this file; run records live in the sidecar. -->";
+
+pub(crate) fn revision(content: Option<&str>) -> String {
+    match content {
+        Some(text) => format!("{:x}", Sha256::digest(text.as_bytes())),
+        None => "missing".into(),
+    }
+}
+
+fn note_parts(text: &str) -> RoadResult<(&str, &str)> {
+    let mut lines = text.split_inclusive('\n');
+    let Some(opening) = lines.next().filter(|line| line.trim_end() == "---") else {
+        return Ok(("", text));
+    };
+    let mut offset = opening.len();
+    for line in lines {
+        offset += line.len();
+        if line.trim_end() == "---" {
+            let rest = &text[offset..];
+            if rest.starts_with("# ") {
+                offset += rest.split_inclusive('\n').next().unwrap().len();
+                let rest = &text[offset..];
+                offset += rest.len() - rest.trim_start_matches(['\n', '\r']).len();
+            }
+            return Ok(text.split_at(offset));
+        }
+    }
+    Err(RoadError::other(
+        "Unclosed note frontmatter. Repair it in Obsidian.",
+    ))
+}
+
+pub(crate) fn editable_body(text: &str) -> RoadResult<String> {
+    let (_, body) = note_parts(text)?;
+    let body = body.replace("\r\n", "\n");
+    if body.trim() == OLD_PLACEHOLDER
+        || body
+            .trim()
+            .strip_prefix(DESCRIPTION_HEADING)
+            .is_some_and(|rest| rest.trim() == PLACEHOLDER)
+    {
+        return Ok(String::new());
+    }
+    Ok(body)
+}
+
+pub(crate) fn save_body(
+    gateway: &Gateway,
+    roadmap: &Path,
+    id: &str,
+    title: &str,
+    expected: &str,
+    body: &str,
+) -> RoadResult<String> {
+    let rel = rel_path(roadmap, id)?;
+    let path = gateway.vault_root.join(&rel);
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(content) => Some(content),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    if revision(existing.as_deref()) != expected {
+        return Err(RoadError::Stale("note changed since opening".into()));
+    }
+    let create = existing.is_none();
+    let original = existing.unwrap_or_else(|| initial_content(id, title));
+    let (header, _) = note_parts(&original)?;
+    if header.is_empty()
+        && body
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim_end() == "---")
+    {
+        return Err(RoadError::other("Edit frontmatter in Obsidian."));
+    }
+    let newline = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut updated = header.to_owned();
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push_str(newline);
+    }
+    updated.push_str(&body.replace("\r\n", "\n").replace('\n', newline));
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push_str(newline);
+    }
+    if create {
+        gateway.ensure_detail(&rel, &updated)?;
+    } else {
+        gateway.write_detail(&rel, &original, &updated)?;
+    }
+    if std::fs::read_to_string(&path)? != updated {
+        return Err(RoadError::Stale("could not verify the saved note".into()));
+    }
+    Ok(updated)
+}
 
 /// Extract the body under [`DESCRIPTION_HEADING`]. Fence-aware: a `##` line
 /// inside a ``` code block is never treated as a heading. The section ends at
@@ -157,7 +257,7 @@ pub fn set_description(
     let abs = gateway.vault_root.join(&rel);
     let text = std::fs::read_to_string(&abs)?;
     let updated = upsert_description_section(&text, body);
-    gateway.write_detail(&rel, &updated)?;
+    gateway.write_detail(&rel, &text, &updated)?;
     Ok(())
 }
 
@@ -187,7 +287,7 @@ pub fn initial_content(id: &str, title: &str) -> String {
     format!(
         "---\nid: {id}\ntags:\n  - roadboard-detail\n---\n# {safe_title}\n\n\
          ## Description\n\n\
-         <!-- Human-written task description. Only this section is sent to a dispatched agent; roadboard never writes results here. -->\n"
+         {PLACEHOLDER}\n"
     )
 }
 
@@ -241,13 +341,14 @@ pub fn set_bindings(
     // Ensure the note exists first so we can read-modify-write it.
     gateway.ensure_detail(&rel, &initial_content(id, title))?;
     let abs = gateway.vault_root.join(&rel);
-    let mut text = std::fs::read_to_string(&abs)?;
+    let original = std::fs::read_to_string(&abs)?;
+    let mut text = original.clone();
     for (k, v) in pairs {
         if !v.trim().is_empty() {
             text = upsert_frontmatter(&text, k, v);
         }
     }
-    gateway.write_detail(&rel, &text)?;
+    gateway.write_detail(&rel, &original, &text)?;
     Ok(())
 }
 
@@ -273,7 +374,7 @@ pub fn clear_binding(
     let text = std::fs::read_to_string(&abs)?;
     let updated = remove_frontmatter_key(&text, key);
     if updated != text {
-        gateway.write_detail(&rel, &updated)?;
+        gateway.write_detail(&rel, &text, &updated)?;
     }
     Ok(())
 }

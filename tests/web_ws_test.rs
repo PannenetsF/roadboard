@@ -717,6 +717,20 @@ async fn snapshot_bundle_mutations_cas_shutdown_and_live_events() {
         json!({"id": null, "ok": true, "event": "run_update"})
     );
 
+    for request in [
+        json!({"type": "attachments", "id": "r1", "add": ["/tmp/example.txt"]}),
+        json!({"type": "handoff_to_coordinator", "id": "r1", "project": "alpha", "attachments": ["key"]}),
+    ] {
+        c1.send_json(&json!({"req_id": 12, "request": request}))
+            .await;
+        let denied = c1.recv_reply_for(12).await;
+        assert_eq!(denied["error"]["code"], "forbidden");
+        assert_eq!(
+            denied["error"]["message"],
+            "attachments are unix-socket only"
+        );
+    }
+
     // 8. Shutdown over WS -> forbidden, server stays alive.
     c1.send_json(&json!({
         "req_id": 10,

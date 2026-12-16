@@ -118,8 +118,13 @@
     for (const ow of (O.overwrite_files || [])) {
       const ofile = app.vault.getAbstractFileByPath(ow.path);
       if (!ofile) return fail("not_found", ow.path);
-      await app.vault.process(ofile, () => ow.content || "");
+      await app.vault.process(ofile, current => {
+        if (current !== ow.expected)
+          throw { name: "stale", message: "note changed since opening" };
+        return ow.content;
+      });
     }
+    if (!O.edits?.length) return { ok: true, via: "process" };
 
     if (!O.path) return fail("bad_op", "missing path");
     const file = app.vault.getAbstractFileByPath(O.path);

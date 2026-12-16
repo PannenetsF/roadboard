@@ -23,6 +23,8 @@ where
 /// plugin) check this against their own number after `hello`.
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const COORDINATOR_CAPABILITY: &str = "coordinator_sessions_v2";
+pub const TARGETED_HANDOFF_CAPABILITY: &str = "targeted_handoff_v1";
+pub const ATTACHMENTS_CAPABILITY: &str = "issue_attachments_v1";
 pub const WEB_SNAPSHOT_CAPABILITY: &str = "web_snapshot_v1";
 
 /// Address a node either by stable id or by its current (chain, 0-based line).
@@ -78,6 +80,16 @@ pub enum Request {
     GetDetail {
         id: String,
     },
+    Attachments {
+        id: String,
+        add: Vec<std::path::PathBuf>,
+        remove: Option<String>,
+    },
+    SaveDetail {
+        target: NodeTarget,
+        expected: String,
+        body: String,
+    },
     /// Resolve where/how a node would dispatch (cwd, harness, timeout) without
     /// launching anything — used for the pre-dispatch confirmation. When
     /// `machine` is set the resolution is evaluated AS-IF bound to that herdr
@@ -130,6 +142,8 @@ pub enum Request {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<String>,
     },
     /// List every delivered coordinator handoff for one node, newest first.
     ListCoordinatorHandoffs {
@@ -165,6 +179,18 @@ pub enum Request {
         target_id: String,
         text: String,
         as_child: bool,
+    },
+    AddUnder {
+        chain: String,
+        line: usize,
+        expected: String,
+        text: String,
+    },
+    AddAfter {
+        chain: String,
+        line: usize,
+        expected: String,
+        text: String,
     },
     /// Assign inline ids (+ detail notes) to every id-less task at once.
     EnsureAllIds,

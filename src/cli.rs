@@ -46,6 +46,31 @@ pub enum Cmd {
     },
     /// Create/open the detail note for a node.
     Detail { id: String },
+    #[command(about = "List issue files, attach local copies or remove a copy by key")]
+    Attachments {
+        id: String,
+        #[arg(long, num_args = 1.., conflicts_with = "remove")]
+        add: Vec<std::path::PathBuf>,
+        #[arg(long)]
+        remove: Option<String>,
+    },
+    #[command(about = "Read a note, or save Markdown with --expected and --body")]
+    Note {
+        #[arg(required_unless_present = "chain", conflicts_with = "chain")]
+        id: Option<String>,
+        #[arg(long, requires_all = ["line", "body"])]
+        chain: Option<String>,
+        #[arg(long, requires = "chain")]
+        line: Option<usize>,
+        #[arg(
+            long,
+            requires = "body",
+            help = "Note revision or unnumbered group title"
+        )]
+        expected: Option<String>,
+        #[arg(long, requires = "expected")]
+        body: Option<String>,
+    },
     /// Dispatch a node into a herdr agent pane (phase B).
     Run {
         id: String,
@@ -79,9 +104,19 @@ pub enum Cmd {
         /// Target project slug; defaults to the node's resolved `project:` binding.
         #[arg(long)]
         project: Option<String>,
+        #[arg(
+            long,
+            help = "Saved Herdr machine hosting the project (default: local)"
+        )]
+        machine: Option<String>,
         /// One-shot instructions for this handoff (inlined into the prompt).
         #[arg(long)]
         note: Option<String>,
+        #[arg(
+            long = "attachment",
+            help = "Reviewed file key, repeat for every attached file"
+        )]
+        attachments: Vec<String>,
     },
     /// Jump to one of this task's delivered coordinators without resending it.
     Focus {
@@ -93,7 +128,13 @@ pub enum Cmd {
     /// List every coordinator this task was delivered to (newest first).
     Handoffs { id: String },
     /// List active herdr-projects projects (for coordinator handoff).
-    Projects,
+    Projects {
+        #[arg(
+            long,
+            help = "List projects on this saved Herdr machine (default: local)"
+        )]
+        machine: Option<String>,
+    },
     /// Bind a node to a herdr-projects slug (detail frontmatter `project:`).
     #[command(name = "bind-project")]
     BindProject { id: String, project: String },
@@ -148,6 +189,26 @@ pub enum Cmd {
         text: String,
         #[arg(long)]
         child: bool,
+    },
+    #[command(about = "Add the first task to an empty topic or group using its zero-based line")]
+    AddUnder {
+        #[arg(long)]
+        chain: String,
+        #[arg(long)]
+        line: usize,
+        #[arg(long)]
+        expected: String,
+        text: String,
+    },
+    #[command(about = "Add a sibling task after an unnumbered group and its descendants")]
+    AddAfter {
+        #[arg(long)]
+        chain: String,
+        #[arg(long)]
+        line: usize,
+        #[arg(long)]
+        expected: String,
+        text: String,
     },
     /// Append a new `## title` topic chain at the end of the roadmap.
     #[command(name = "add-chain")]
@@ -283,6 +344,42 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{v}");
             Ok(())
         }),
+        Cmd::Attachments { id, add, remove } => with_daemon(&paths, |client| {
+            let add = add
+                .into_iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<_>>()?;
+            let result = client.call(&Request::Attachments { id, add, remove })?;
+            println!("{result}");
+            Ok(())
+        }),
+        Cmd::Note {
+            id,
+            chain,
+            line,
+            expected,
+            body,
+        } => with_daemon(&paths, |client| {
+            let request = match (id, chain, line, expected, body) {
+                (Some(id), None, None, None, None) => Request::GetDetail { id },
+                (Some(id), None, None, Some(expected), Some(body)) => Request::SaveDetail {
+                    target: NodeTarget::Id(id),
+                    expected,
+                    body,
+                },
+                (None, Some(chain), Some(line), Some(expected), Some(body)) => {
+                    Request::SaveDetail {
+                        target: NodeTarget::Line { chain, line },
+                        expected,
+                        body,
+                    }
+                }
+                _ => return Err(crate::RoadError::other("invalid note target")),
+            };
+            let note = client.call(&request)?;
+            println!("{note}");
+            Ok(())
+        }),
         Cmd::Run {
             id,
             stage,
@@ -352,12 +449,19 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             }
             Ok(())
         }),
-        Cmd::Handoff { id, project, note } => with_daemon(&paths, |c| {
+        Cmd::Handoff {
+            id,
+            project,
+            machine,
+            note,
+            attachments,
+        } => with_daemon(&paths, |c| {
             let v = c.call(&Request::HandoffToCoordinator {
                 id,
                 project,
                 note,
-                machine: None,
+                machine,
+                attachments,
             })?;
             println!("{v}");
             Ok(())
@@ -375,8 +479,8 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(())
         }),
-        Cmd::Projects => with_daemon(&paths, |c| {
-            let v = c.call(&Request::ListProjects { machine: None })?;
+        Cmd::Projects { machine } => with_daemon(&paths, |c| {
+            let v = c.call(&Request::ListProjects { machine })?;
             println!("{}", serde_json::to_string_pretty(&v)?);
             Ok(())
         }),
@@ -509,6 +613,36 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
                 as_child: child,
             })?;
             println!("added: {v}");
+            Ok(())
+        }),
+        Cmd::AddUnder {
+            chain,
+            line,
+            expected,
+            text,
+        } => with_daemon(&paths, |client| {
+            let result = client.call(&Request::AddUnder {
+                chain,
+                line,
+                expected,
+                text,
+            })?;
+            println!("added: {result}");
+            Ok(())
+        }),
+        Cmd::AddAfter {
+            chain,
+            line,
+            expected,
+            text,
+        } => with_daemon(&paths, |client| {
+            let result = client.call(&Request::AddAfter {
+                chain,
+                line,
+                expected,
+                text,
+            })?;
+            println!("added: {result}");
             Ok(())
         }),
         Cmd::AddChain { title, task } => with_daemon(&paths, |c| {

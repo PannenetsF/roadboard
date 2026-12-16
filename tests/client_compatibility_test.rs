@@ -27,6 +27,7 @@ fn coordinator_requests() -> Vec<Request> {
             project: Some("alpha".into()),
             note: None,
             machine: None,
+            attachments: Vec::new(),
         },
     ]
 }
@@ -83,6 +84,69 @@ fn legacy_daemon_rejects_coordinator_actions_before_sending_them() {
         assert_eq!(client.call(&Request::Ping).unwrap(), json!({"ok": true}));
         server.join().unwrap();
     }
+}
+
+#[test]
+fn remote_commands_never_fall_back_to_a_local_only_daemon() {
+    let (mut client, server) = mock_server(vec![
+        (
+            hello_request(),
+            vec![Frame::ok(
+                21,
+                json!({
+                    "server":"roadboard", "protocol":PROTOCOL_VERSION,
+                    "capabilities":[COORDINATOR_CAPABILITY],
+                }),
+            )],
+        ),
+        (json!({"type":"ping"}), vec![Frame::ok(1, json!({}))]),
+    ]);
+    for request in [
+        Request::ListProjects {
+            machine: Some("remote".into()),
+        },
+        Request::HandoffToCoordinator {
+            id: "r1".into(),
+            machine: Some("remote".into()),
+            project: Some("alpha".into()),
+            note: None,
+            attachments: Vec::new(),
+        },
+    ] {
+        let error = client.call(&request).unwrap_err().to_string();
+        assert!(error.contains("targeted_handoff_v1"), "{error}");
+    }
+    client.call(&Request::Ping).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn file_handoff_does_not_degrade_to_text_on_an_old_daemon() {
+    let (mut client, server) = mock_server(vec![
+        (
+            hello_request(),
+            vec![Frame::ok(
+                21,
+                json!({
+                    "server":"roadboard", "protocol":PROTOCOL_VERSION,
+                    "capabilities":[COORDINATOR_CAPABILITY],
+                }),
+            )],
+        ),
+        (json!({"type":"ping"}), vec![Frame::ok(1, json!({}))]),
+    ]);
+    let error = client
+        .call(&Request::HandoffToCoordinator {
+            id: "r1".into(),
+            machine: None,
+            project: Some("alpha".into()),
+            note: None,
+            attachments: vec!["reviewed".into()],
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("issue_attachments_v1"));
+    client.call(&Request::Ping).unwrap();
+    server.join().unwrap();
 }
 
 #[test]

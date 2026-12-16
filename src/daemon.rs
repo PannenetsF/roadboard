@@ -17,6 +17,8 @@ use crate::protocol::{DoneReq, Frame, NodeTarget, Request, TreeSnapshot};
 use crate::remote::{MachineCatalog, ReportTransport, SshBridge};
 use crate::store::Store;
 
+static ATTACHMENT_EDITS: Mutex<()> = Mutex::new(());
+
 /// Shared, sendable application services. The SQLite connection sits behind a
 /// Mutex (short transactions only).
 #[derive(Clone)]
@@ -292,9 +294,13 @@ fn frame_id(req: &Request) -> u64 {
         Request::SetMark { .. } => 3,
         Request::OpenDetail { .. } => 4,
         Request::GetDetail { .. } => 11,
+        Request::Attachments { .. } => 38,
+        Request::SaveDetail { .. } => 37,
         Request::ResolveBinding { .. } => 12,
         Request::BindCwd { .. } => 13,
         Request::AddTask { .. } => 14,
+        Request::AddUnder { .. } => 35,
+        Request::AddAfter { .. } => 36,
         Request::EnsureAllIds => 15,
         Request::RenameTask { .. } => 16,
         Request::RenameTitle { .. } => 30,
@@ -343,6 +349,8 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
             "protocol": crate::protocol::PROTOCOL_VERSION,
             "capabilities": [
                 crate::protocol::COORDINATOR_CAPABILITY,
+                crate::protocol::TARGETED_HANDOFF_CAPABILITY,
+                crate::protocol::ATTACHMENTS_CAPABILITY,
                 crate::protocol::WEB_SNAPSHOT_CAPABILITY,
             ],
             "socket": app.paths.socket().to_string_lossy(),
@@ -355,6 +363,8 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
 
         Request::GetTree => {
             let loaded = crate::reconcile::load(&app.cfg.path)?;
+            let attachments =
+                crate::attachments::Library::new(&app.paths, &app.cfg.path).snapshot(&loaded.tree);
             {
                 let store = app.store.lock().unwrap();
                 store.reconcile_tree(&loaded.tree)?;
@@ -366,6 +376,7 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
                 tree: loaded.tree,
             };
             let mut value = serde_json::to_value(snap)?;
+            value["attachments"] = serde_json::to_value(attachments)?;
             value["coordinator_handoffs"] =
                 serde_json::to_value(app.store.lock().unwrap().all_coordinator_handoffs()?)?;
             Ok(value)
@@ -483,6 +494,24 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
             Ok(serde_json::json!({"path": rel}))
         }
 
+        Request::Attachments { id, add, remove } => {
+            let _edit = ATTACHMENT_EDITS.lock().unwrap();
+            let loaded = crate::reconcile::load(&app.cfg.path)?;
+            if !loaded
+                .tree
+                .find(id)
+                .is_some_and(|entry| entry.node.kind == crate::model::NodeKind::Task)
+            {
+                return Err(crate::RoadError::NotFound(format!("task {id}")));
+            }
+            let files = crate::attachments::Library::new(&app.paths, &app.cfg.path).update(
+                id,
+                add,
+                remove.as_deref(),
+            )?;
+            Ok(serde_json::json!({"id": id, "files": files}))
+        }
+
         Request::GetDetail { id } => {
             if !crate::parser::is_valid_id(id) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
@@ -506,7 +535,72 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
                 "path": rel,
                 "abs_path": abs.to_string_lossy(),
                 "exists": exists,
+                "revision": crate::details::revision(exists.then_some(content.as_str())),
+                "body": crate::details::editable_body(&content)?,
                 "content": content,
+            }))
+        }
+
+        Request::SaveDetail {
+            target,
+            expected,
+            body,
+        } => {
+            let (id, title, revision) = match target {
+                NodeTarget::Id(id) => {
+                    let loaded = crate::reconcile::load(&app.cfg.path)?;
+                    let title = loaded
+                        .tree
+                        .find(id)
+                        .filter(|_| loaded.tree.count_id(id) == 1)
+                        .ok_or_else(|| {
+                            crate::RoadError::Stale(format!("missing or ambiguous node {id}"))
+                        })?
+                        .node
+                        .text
+                        .clone();
+                    (id.clone(), title, expected.clone())
+                }
+                NodeTarget::Line { chain, line } => {
+                    let store = app.store.lock().unwrap();
+                    let loaded = crate::reconcile::load(&app.cfg.path)?;
+                    let group = loaded.tree.walk().any(|entry| {
+                        entry.chain == chain
+                            && entry.node.line == *line
+                            && entry.node.kind == crate::model::NodeKind::Group
+                            && entry.node.id.is_none()
+                            && entry.node.text == *expected
+                    });
+                    if !group || body.trim().is_empty() {
+                        return Err(crate::RoadError::Stale(
+                            "group changed or note is empty".into(),
+                        ));
+                    }
+                    let id = crate::reconcile::ensure_id(
+                        &app.gateway,
+                        &store,
+                        &loaded,
+                        &app.cfg.path,
+                        chain,
+                        *line,
+                    )?;
+                    let initial = crate::details::initial_content(&id, expected);
+                    let revision = crate::details::revision(Some(&initial));
+                    (id, expected.clone(), revision)
+                }
+            };
+            let content = crate::details::save_body(
+                &app.gateway,
+                &app.cfg.path,
+                &id,
+                &title,
+                &revision,
+                body,
+            )?;
+            Ok(serde_json::json!({
+                "id": id,
+                "revision": crate::details::revision(Some(&content)),
+                "body": crate::details::editable_body(&content)?,
             }))
         }
 
@@ -828,7 +922,8 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
                 "projects": items.iter().map(|p| serde_json::json!({
                     "slug": p.slug, "summary": p.summary,
                 })).collect::<Vec<_>>(),
-                "root": crate::projects::root().to_string_lossy(),
+                "root": machine.is_none().then(crate::projects::root),
+                "machine": machine,
             }))
         }
 
@@ -873,6 +968,7 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
             project,
             note,
             machine,
+            attachments,
         } => {
             if !crate::parser::is_valid_id(id.as_str()) {
                 return Err(crate::RoadError::Other(format!("invalid node id {id}")));
@@ -910,12 +1006,20 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
                 catalog: Some(&app.catalog),
                 ssh: Some(&app.ssh),
             };
-            let pane =
-                disp.handoff_to_coordinator(&loaded.tree, id, &project, note, machine.as_deref())?;
+            let pane = disp.handoff_with_files(
+                &loaded.tree,
+                id,
+                &project,
+                note,
+                machine.as_deref(),
+                attachments,
+            )?;
             crate::events::run_update();
-            Ok(
-                serde_json::json!({"id": id, "project": project, "handed_off": true, "pane_id": pane}),
-            )
+            Ok(serde_json::json!({
+                "id": id, "project": project, "machine": machine,
+                "handed_off": true, "pane_id": pane,
+                "attachments": attachments,
+            }))
         }
 
         Request::ListCoordinatorHandoffs { id } => {
@@ -1061,6 +1165,34 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
             )?;
             drop(store);
             Ok(serde_json::json!({"id": id, "as_child": as_child}))
+        }
+
+        Request::AddUnder {
+            chain,
+            line,
+            expected,
+            text,
+        }
+        | Request::AddAfter {
+            chain,
+            line,
+            expected,
+            text,
+        } => {
+            let store = app.store.lock().unwrap();
+            let id = crate::reconcile::create_branch_task(
+                &app.gateway,
+                &store,
+                &app.cfg.path,
+                crate::reconcile::BranchTarget {
+                    chain,
+                    line: *line,
+                    expected,
+                    after: matches!(req, Request::AddAfter { .. }),
+                },
+                text,
+            )?;
+            Ok(serde_json::json!({"id": id}))
         }
 
         Request::EnsureAllIds => {
@@ -1212,14 +1344,19 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
             }
             let loaded = crate::reconcile::load(&app.cfg.path)?;
             if *hard {
+                let _edit = ATTACHMENT_EDITS.lock().unwrap();
                 let store = app.store.lock().unwrap();
-                let removed = crate::reconcile::hard_delete(
+                let (removed, removed_ids) = crate::reconcile::hard_delete(
                     &app.gateway,
                     &store,
                     &loaded,
                     &app.cfg.path,
                     id,
                 )?;
+                let library = crate::attachments::Library::new(&app.paths, &app.cfg.path);
+                for removed_id in removed_ids {
+                    library.clear(&removed_id)?;
+                }
                 Ok(serde_json::json!({"id": id, "hard": true, "removed_lines": removed}))
             } else {
                 crate::reconcile::soft_delete(&app.gateway, &loaded, id)?;

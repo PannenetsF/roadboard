@@ -154,13 +154,17 @@ fn hc_space_from_where(where_str: &str) -> String {
 }
 
 pub fn hc_new_tab_id() -> String {
+    hc_layout_id("tb")
+}
+
+pub(crate) fn hc_layout_id(prefix: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     let seq = HC_TAB_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id() as u64;
-    format!("tb{:016x}{:08x}", nanos ^ (pid << 17), seq as u32)
+    format!("{prefix}{:016x}{:08x}", nanos ^ (pid << 17), seq as u32)
 }
 
 fn hc_cwd_matches(candidate: &str, target: &str) -> bool {
@@ -297,7 +301,7 @@ impl HerdrCli {
         addr.to_string()
     }
 
-    fn hc_command(&self) -> Command {
+    pub(crate) fn hc_command(&self) -> Command {
         let mut c = Command::new(resolve_bin(&self.bin));
         c.env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_PANE_ID")
@@ -370,7 +374,7 @@ impl HerdrCli {
                 continue;
             }
             let t_cwd = t["cwd"].as_str().unwrap_or("");
-            if hc_cwd_matches(t_cwd, cwd) {
+            if hc_cwd_matches(t_cwd, cwd) && (fallback_any || t_cwd.starts_with(cwd)) {
                 matching.push(addr.to_string());
             } else {
                 others.push(addr.to_string());
@@ -467,7 +471,13 @@ impl HerdrCli {
             .as_str()
             .or_else(|| reply["terminal"].as_str())
             .ok_or_else(|| RoadError::Herdr("`hc run` reply had no address".into()))?;
-        Ok(self.hc_local_id(addr))
+        let local_id = self.hc_local_id(addr);
+        if local_id.is_empty() || local_id.contains('/') || self.hc_addr(&local_id) != addr {
+            return Err(RoadError::Herdr(format!(
+                "unexpected terminal address {addr:?} for this machine; no prompt sent"
+            )));
+        }
+        Ok(local_id)
     }
 
     /// Wait until a freshly spawned `hc` agent terminal reports a ready OSC

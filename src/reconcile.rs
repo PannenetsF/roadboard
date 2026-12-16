@@ -57,7 +57,9 @@ pub fn ensure_id(
         .tree
         .chains
         .iter()
-        .find(|c| c.title == target_chain)
+        .find(|section| {
+            section.title == target_chain && find_by_line(&section.children, target_line).is_some()
+        })
         .ok_or_else(|| crate::RoadError::NotFound(format!("chain {target_chain}")))?;
     let node = find_by_line(&chain.children, target_line)
         .ok_or_else(|| crate::RoadError::NotFound(format!("line {target_line}")))?;
@@ -72,24 +74,44 @@ pub fn ensure_id(
             max_file = max_file.max(id.num().unwrap_or(0));
         }
     }
-    let next = max_file.max(store.max_node_num()?) + 1;
+    let mut next = max_file.max(store.max_node_num()?) + 1;
+    while crate::paths::detail_path(roadmap_path, &format!("r{next}")).try_exists()? {
+        next += 1;
+    }
     let id = format!("r{next}");
 
     // Append the inline wikilink to the task line and create its detail note
     // together (a node is born with both). The detail note must exist for the
     // inline link to resolve in Obsidian.
     let rel = crate::details::ensure(gateway, roadmap_path, &id, &node.text)?;
-    gateway.apply(&[Edit::AttachId {
-        line: target_line,
-        id: id.clone(),
-    }])?;
+    if node.kind == NodeKind::Group {
+        let heading = loaded.text.lines().nth(chain.line).unwrap();
+        let original = loaded.text.lines().nth(target_line).unwrap();
+        gateway.apply(&[
+            Edit::ReplaceLine {
+                line: chain.line,
+                expected: heading.into(),
+                text: heading.into(),
+            },
+            Edit::ReplaceLine {
+                line: target_line,
+                expected: original.into(),
+                text: format!("{}  [[{id}]]", original.trim_end()),
+            },
+        ])?;
+    } else {
+        gateway.apply(&[Edit::AttachId {
+            line: target_line,
+            id: id.clone(),
+        }])?;
+    }
 
     // Re-read and confirm the id landed on the intended node (match by text).
     let after = load(roadmap_path)?;
     let attached_ok = after
         .tree
         .find(&id)
-        .map(|r| r.node.text == node.text)
+        .map(|entry| entry.node.text == node.text && entry.node.kind == node.kind)
         .unwrap_or(false);
     if !attached_ok {
         return Err(crate::RoadError::Stale(format!(
@@ -171,6 +193,93 @@ fn subtree_end_line(raw: &[String], node: &crate::model::Node) -> usize {
     i
 }
 
+struct TaskInsertion {
+    line: usize,
+    indent: String,
+    edits: Vec<Edit>,
+}
+
+pub(crate) struct BranchTarget<'a> {
+    pub chain: &'a str,
+    pub line: usize,
+    pub expected: &'a str,
+    pub after: bool,
+}
+
+pub(crate) fn create_branch_task(
+    gateway: &Gateway,
+    store: &Store,
+    roadmap_path: &Path,
+    target: BranchTarget<'_>,
+    text: &str,
+) -> RoadResult<String> {
+    let BranchTarget {
+        chain,
+        line,
+        expected,
+        after,
+    } = target;
+    let loaded = load(roadmap_path)?;
+    let changed = || crate::RoadError::Stale("branch changed; refresh and retry".into());
+    let section = loaded
+        .tree
+        .chains
+        .iter()
+        .rev()
+        .find(|section| section.line <= line)
+        .filter(|section| section.title == chain)
+        .ok_or_else(changed)?;
+    let lines: Vec<String> = loaded.text.lines().map(str::to_owned).collect();
+    let mut edits = Vec::new();
+    let mut guard_line = |index| -> RoadResult<()> {
+        let raw = lines.get(index).ok_or_else(changed)?;
+        edits.push(Edit::ReplaceLine {
+            line: index,
+            expected: raw.clone(),
+            text: raw.clone(),
+        });
+        Ok(())
+    };
+    guard_line(section.line)?;
+    let (insert_line, indent) = if line == section.line {
+        if after || expected != section.title || !section.children.is_empty() {
+            return Err(changed());
+        }
+        (line + 1, String::new())
+    } else {
+        let group = find_by_line(&section.children, line)
+            .filter(|node| {
+                node.kind == NodeKind::Group
+                    && node.id.is_none()
+                    && node.text == expected
+                    && (after || node.children.is_empty())
+            })
+            .ok_or_else(changed)?;
+        guard_line(line)?;
+        if after {
+            let end = subtree_end_line(&lines, group);
+            if end < lines.len() {
+                guard_line(end)?;
+            }
+            (end, group.indent.clone())
+        } else {
+            (line + 1, format!("{}\t", group.indent))
+        }
+    };
+    insert_task(
+        gateway,
+        store,
+        &loaded,
+        roadmap_path,
+        text,
+        TaskInsertion {
+            line: insert_line,
+            indent,
+            edits,
+        },
+    )
+}
+
 /// Create a new task relative to `target_id`.
 ///
 /// - `as_child=true`: first child (one indent deeper), inserted right after
@@ -189,16 +298,7 @@ pub fn create_task(
     text: &str,
     as_child: bool,
 ) -> RoadResult<String> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(crate::RoadError::Other(
-            "cannot create an empty task".into(),
-        ));
-    }
-    let raw: Vec<String> = std::fs::read_to_string(roadmap_path)?
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r').to_string())
-        .collect();
+    let raw: Vec<String> = loaded.text.lines().map(str::to_owned).collect();
 
     let target = loaded
         .tree
@@ -206,16 +306,6 @@ pub fn create_task(
         .ok_or_else(|| crate::RoadError::NotFound(format!("node {target_id}")))?
         .node
         .clone();
-
-    // Mint id.
-    let mut max_file = 0u64;
-    for r in loaded.tree.walk() {
-        if let Some(id) = &r.node.id {
-            max_file = max_file.max(id.num().unwrap_or(0));
-        }
-    }
-    let next = max_file.max(store.max_node_num()?) + 1;
-    let id = format!("r{next}");
 
     let (insert_line, indent) = if as_child {
         // One level deeper than the target; if it already has children, the new
@@ -226,8 +316,6 @@ pub fn create_task(
         // After the target's whole subtree, same indent.
         (subtree_end_line(&raw, &target), target.indent.clone())
     };
-
-    let bullet = format!("- [ ] {}  [[{}]]", text, id);
 
     // Legacy-anchor migration: when adding a child under a node whose id lives
     // ONLY on a standalone `^id` line, attaching the child between the bullet and
@@ -249,26 +337,60 @@ pub fn create_task(
         }
     }
 
-    // Detail note first (so the inline link resolves once the line lands).
+    insert_task(
+        gateway,
+        store,
+        loaded,
+        roadmap_path,
+        text,
+        TaskInsertion {
+            line: insert_line,
+            indent,
+            edits: pre_edits,
+        },
+    )
+}
+
+fn insert_task(
+    gateway: &Gateway,
+    store: &Store,
+    loaded: &Loaded,
+    roadmap_path: &Path,
+    text: &str,
+    mut insertion: TaskInsertion,
+) -> RoadResult<String> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(['\n', '\r']) {
+        return Err(crate::RoadError::Other(
+            "task title must be a single non-empty line".into(),
+        ));
+    }
+    let max_file = loaded
+        .tree
+        .walk()
+        .filter_map(|entry| entry.node.id.as_ref()?.num())
+        .max()
+        .unwrap_or(0);
+    let next = max_file.max(store.max_node_num()?) + 1;
+    let id = format!("r{next}");
+    let bullet = format!("- [ ] {text}  [[{id}]]");
+    if bullet.len() > 4096 {
+        return Err(crate::RoadError::Other("task title too long".into()));
+    }
     let rel = crate::details::ensure(gateway, roadmap_path, &id, text)?;
-    let mut edits = pre_edits;
-    edits.push(crate::obsidian::Edit::InsertLine {
-        line: insert_line,
+    insertion.edits.push(Edit::InsertLine {
+        line: insertion.line,
         text: bullet,
-        indent,
+        indent: insertion.indent,
     });
-    // AttachId (parent line) and InsertLine target different lines; apply in
-    // one batch (InsertLine index is against the pre-attach file layout, and
-    // attach modifies a different line than the insertion point).
-    gateway.apply(&edits)?;
+    gateway.apply(&insertion.edits)?;
 
     // Confirm the new node parses with its id.
     let after = load(roadmap_path)?;
     let parsed_ok = after
         .tree
         .find(&id)
-        .map(|r| r.node.text == text)
-        .unwrap_or(false);
+        .is_some_and(|entry| entry.node.text == text && entry.node.line == insertion.line);
     if !parsed_ok {
         return Err(crate::RoadError::Stale(format!(
             "new task {id} did not land as intended; refresh and retry (detail at {rel})"
@@ -544,7 +666,7 @@ pub fn hard_delete(
     loaded: &Loaded,
     roadmap_path: &std::path::Path,
     id: &str,
-) -> RoadResult<usize> {
+) -> RoadResult<(usize, Vec<String>)> {
     let node = loaded
         .tree
         .find(id)
@@ -604,5 +726,5 @@ pub fn hard_delete(
             let _ = std::fs::remove_file(abs);
         }
     }
-    Ok(n)
+    Ok((n, removed_ids))
 }
