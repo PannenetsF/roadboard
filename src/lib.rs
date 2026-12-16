@@ -14,6 +14,7 @@ mod editor;
 pub mod error;
 pub mod events;
 pub mod herdr_cli;
+mod image_paste;
 pub mod model;
 pub mod obsidian;
 pub mod obsidian_js;

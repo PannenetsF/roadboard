@@ -343,9 +343,14 @@ project directory. Legacy Herdr uses the project's configured profile.
 ### Issue attachments in Herdr 2
 
 Select a numbered issue in Map or List. Click **Attach files** in the
-inspector or in **Assign**, or drop files into **Attachments**. You can add
+inspector or in **Assign**, or drop files into **Files**. You can add
 several regular files at once. Rename duplicate filenames before adding them.
 Directories and symbolic links are rejected.
+
+On macOS, paste a screenshot with **Cmd+V** inside `## Description` or the
+optional instructions in **Assign**. The image appears immediately in **Files**.
+Pasting leaves the Markdown and cursor unchanged. If you only pasted an image,
+**Cmd+S** closes the editor. Other note sections do not accept image pastes.
 
 Roadboard saves a private copy under its local data directory in `attachments/`.
 The copy stays with the issue when you cancel Assign or change the original.
@@ -356,9 +361,12 @@ and files already delivered to projects remain in place.
 Choose the machine and project, review the filenames and count, then click
 **Send issue**. Each delivery gets a fresh `uploads/roadboard/<id>-<batch>/`
 directory inside the selected project. Roadboard verifies each file with
-SHA-256 before starting the coordinator and includes the destination paths in
-its prompt. A failed transfer leaves the issue status unchanged. If the file
-list changes before sending, review the refreshed list and send again.
+SHA-256 before starting the coordinator. Claude Code receives PNG, JPEG, GIF
+and WebP files as native images, numbered `[Image #1]`, `[Image #2]` and so
+on in **Files** order. Only other files appear as paths in the task text.
+If the transfer fails or Claude Code does not confirm every image, Roadboard
+keeps the Assign draft and leaves the issue status unchanged. Check the new
+session before retrying. If the file list changes, review it before sending.
 
 The local CLI also supports attachments. Review `files` in the listing and
 repeat `--attachment` once for each current key. Omit `--machine` for a local
@@ -366,9 +374,10 @@ project. Clients that cannot confirm all keys cannot hand off an attached issue.
 
 ```sh
 roadboard attachments r12 --add ./trace.json ./notes.md
+roadboard attachments r12 --paste-image
 roadboard attachments r12
 roadboard handoff r12 --machine "$machine" --project "$project" \
-  --attachment "$trace_key" --attachment "$notes_key"
+  --attachment "$trace_key" --attachment "$notes_key" --attachment "$image_key"
 roadboard attachments r12 --remove "$trace_key"
 ```
 

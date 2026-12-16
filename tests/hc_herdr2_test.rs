@@ -233,6 +233,15 @@ esac
 
 #[test]
 fn cli_handoff_targets_the_selected_machine_project_and_issue() {
+    check_targeted_handoff(false);
+}
+
+#[test]
+fn cli_handoff_requires_native_images_in_the_selected_remote_session() {
+    check_targeted_handoff(true);
+}
+
+fn check_targeted_handoff(with_images: bool) {
     use std::process::Command;
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let home = dir.path().canonicalize().unwrap();
@@ -258,6 +267,34 @@ fn cli_handoff_targets_the_selected_machine_project_and_issue() {
     .unwrap();
     write_exec(&bin.join("pgrep"), "#!/bin/sh\nexit 1\n");
     write_exec(
+        &bin.join("connect"),
+        r#"#!/usr/bin/env python3
+import json, struct, sys
+from pathlib import Path
+home = Path.home()
+reader = sys.stdin.buffer
+def frame(expected):
+    channel, kind, length = struct.unpack("<IBI", reader.read(9))
+    assert (channel, kind) == expected
+    return reader.read(length)
+assert json.loads(reader.readline())["method"] == "hello"
+print('{"id":1,"result":{"generation":1,"framed":true}}', flush=True)
+request = json.loads(frame((0, 0)))
+assert request["method"] == "terminal.attach"
+assert request["params"]["terminal"] == "remote/t42"
+terminal = {"address":"remote/t42", "created_ms":123, "state":"live",
+            "cwd":str(home/"remote projects/alpha"), "status":{"app":"claude-code","state":"idle"}}
+if (home/"wrong-machine").exists():
+    terminal["address"] = "other/t42"
+payload = json.dumps({"id":2, "result":{"channel":7, "automatic_input":True, "terminal":terminal}}).encode()
+sys.stdout.buffer.write(struct.pack("<IBI", 0, 0, len(payload)) + payload)
+sys.stdout.buffer.flush()
+if terminal["address"] != "remote/t42" and not reader.peek(1):
+    sys.exit(0)
+(home/"pasted").write_bytes(frame((7, 6)))
+"#,
+    );
+    write_exec(
         &bin.join("hc-stub"),
         r#"#!/bin/sh
 set -eu
@@ -279,12 +316,16 @@ case "$1" in
   get)
     case "$2" in
       remote/t2) echo '{"labels":{"herdr.space":"sp-project"}}' ;;
-      remote/t42) printf '{"address":"remote/t42","state":"live","created_ms":123,"cwd":"%s/alpha","status":{"app":"claude-code","state":"idle"}}\n' "$root" ;;
+      remote/t42) printf '{"address":"remote/t42","cols":100,"rows":30,"state":"live","created_ms":123,"cwd":"%s/alpha","status":{"app":"claude-code","state":"idle"}}\n' "$root" ;;
       *) echo '{"labels":{"herdr.space":"sp-wrong"}}' ;;
     esac ;;
   run)
     echo "$*" >> "$HOME/runs"
     echo '{"address":"remote/t42"}' ;;
+  connect) exec "$HOME/.local/bin/connect" ;;
+  read)
+    [ "$3" = remote/t42 ] && [ -s "$HOME/pasted" ] || exit 1
+    printf '%s\n' '{"text":"❯ [Image #1] [Image #2]\n────────"}' ;;
   send)
     printf '%s\n' "$3" "$4" >> "$HOME/deliveries"
     echo '{"ok":true}' ;;
@@ -310,29 +351,35 @@ esac
     let source = home.join(name);
     let original = vec![0x9b; 9 * 1024 * 1024];
     std::fs::write(&source, &original).unwrap();
-    let added = cli()
-        .args(["attachments", "r1", "--add"])
-        .arg(&source)
-        .output()
-        .unwrap();
+    let mut add = cli();
+    add.args(["attachments", "r1", "--add"]).arg(&source);
+    let images = ["a photo.PNG", "b's image.jpg"];
+    if with_images {
+        for image in images {
+            let path = home.join(image);
+            std::fs::write(&path, image).unwrap();
+            add.arg(path);
+        }
+    }
+    let added = add.output().unwrap();
     let attached: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap_or_default();
-    let key = attached["files"][0]["key"].as_str().unwrap_or("missing");
+    let files = attached["files"].as_array().unwrap();
     std::fs::write(&source, "updated separately").unwrap();
     let send = || {
-        cli()
-            .args([
-                "handoff",
-                "r1",
-                "--project",
-                "alpha",
-                "--machine",
-                "remote",
-                "--note=one shot",
-                "--attachment",
-                key,
-            ])
-            .output()
-            .unwrap()
+        let mut command = cli();
+        command.args([
+            "handoff",
+            "r1",
+            "--project",
+            "alpha",
+            "--machine",
+            "remote",
+            "--note=one shot",
+        ]);
+        for file in files {
+            command.args(["--attachment", file["key"].as_str().unwrap()]);
+        }
+        command.output().unwrap()
     };
     std::fs::write(home.join("fail-upload"), "").unwrap();
     let failed = send();
@@ -341,6 +388,14 @@ esac
         .unwrap()
         .count();
     std::fs::remove_file(home.join("fail-upload")).unwrap();
+    let wrong_destination = with_images.then(|| {
+        std::fs::write(home.join("wrong-machine"), "").unwrap();
+        let wrong = send();
+        std::fs::remove_file(home.join("wrong-machine")).unwrap();
+        let sent = home.join("pasted").exists() || home.join("deliveries").exists();
+        let after = std::fs::read_to_string(home.join("roadmap.md")).unwrap();
+        (wrong, sent, after)
+    });
     let success = send();
     std::fs::write(project.join("PROJECT.md"), "+++\narchived = true\n+++\n").unwrap();
     let rejected = send();
@@ -348,11 +403,20 @@ esac
     let _ = daemon.kill();
     daemon.wait().unwrap();
     assert!(added.status.success(), "{added:?}");
-    assert_eq!(attached["files"][0]["name"], name);
+    assert_eq!(files.last().unwrap()["name"], name);
+    assert_eq!(files.last().unwrap()["image"], false);
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("No issue sent."));
     assert_eq!(partial, 0);
     assert!(unchanged.contains("[ ] Selected issue"));
+    if let Some((wrong, sent, after)) = wrong_destination {
+        assert!(!wrong.status.success());
+        assert!(
+            String::from_utf8_lossy(&wrong.stderr).contains("Image paste failed. No issue sent.")
+        );
+        assert!(!sent);
+        assert_eq!(after, unchanged);
+    }
     assert!(listed.status.success(), "{listed:?}");
     let catalog: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!(catalog["machine"], "remote");
@@ -360,7 +424,7 @@ esac
     assert!(success.status.success(), "{success:?}");
     assert!(!rejected.status.success());
     let runs = std::fs::read_to_string(home.join("runs")).unwrap();
-    assert_eq!(runs.lines().count(), 1);
+    assert_eq!(runs.lines().count(), if with_images { 2 } else { 1 });
     assert!(runs.contains(&format!("--cwd {} --on remote", project.display())));
     assert!(runs.contains("herdr.space=sp-project"));
     assert!(runs.contains("hp_project=alpha"));
@@ -370,12 +434,27 @@ esac
     let uploaded = std::fs::read_dir(project.join("uploads/roadboard"))
         .unwrap()
         .map(|entry| entry.unwrap().path().join(name))
-        .find(|path| path.is_file())
+        .find(|path| deliveries.contains(path.to_str().unwrap()))
         .unwrap();
-    assert!(
-        deliveries.contains(uploaded.to_str().unwrap()),
-        "{deliveries}"
-    );
+    if with_images {
+        let batch = uploaded.parent().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join("pasted")).unwrap(),
+            format!(
+                "\x1b[200~'{}/{}'\n\"{}/{}\"\x1b[201~",
+                batch.display(),
+                images[0],
+                batch.display(),
+                images[1]
+            )
+        );
+        for (index, image) in images.iter().enumerate() {
+            assert_eq!(files[index]["image"], true);
+            assert_eq!(std::fs::read_to_string(batch.join(image)).unwrap(), *image);
+            assert!(!deliveries.contains(image));
+        }
+        assert!(!deliveries.contains("[Image"));
+    }
     assert!(!deliveries.contains(source.to_str().unwrap()));
     assert!(std::fs::read(uploaded).unwrap() == original);
     let show: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();

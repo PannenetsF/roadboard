@@ -39,6 +39,11 @@ planning. Read this alongside the README.
   available without negotiation. Unknown or malformed requests receive an
   `unsupported_request` error with reserved correlation id 0 instead of being
   silently dropped. No capability check restarts a daemon or launches an agent.
+- File handoffs require `issue_attachments_v1` and `native_image_paste_v1`.
+  Each attachment has an `image` flag. The coordinator pastes verified image
+  paths into a fresh Claude Code input via `hc connect` and waits for the
+  corresponding image tokens before submitting the task. A missing token or
+  mismatched terminal stops the handoff before the issue changes state.
 - Coordinator handoff (additive, 2026-10): new module `projects.rs`
   (`{bin,root,list,coordinator_prompt,valid_slug}` — CLI bridge to
   herdr-projects); new requests `ListProjects` / `BindProject {id,project}` /

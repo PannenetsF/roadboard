@@ -351,6 +351,7 @@ pub(crate) fn dispatch(app: &App, req: &Request) -> RoadResult<serde_json::Value
                 crate::protocol::COORDINATOR_CAPABILITY,
                 crate::protocol::TARGETED_HANDOFF_CAPABILITY,
                 crate::protocol::ATTACHMENTS_CAPABILITY,
+                crate::protocol::IMAGE_PASTE_CAPABILITY,
                 crate::protocol::WEB_SNAPSHOT_CAPABILITY,
             ],
             "socket": app.paths.socket().to_string_lossy(),

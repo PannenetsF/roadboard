@@ -73,6 +73,9 @@ impl Client {
         if with_files || matches!(req, Request::Attachments { .. }) {
             self.require_capability(crate::protocol::ATTACHMENTS_CAPABILITY)?;
         }
+        if with_files {
+            self.require_capability(crate::protocol::IMAGE_PASTE_CAPABILITY)?;
+        }
         let timeout = if with_files {
             Duration::from_secs(360)
         } else if matches!(

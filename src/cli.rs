@@ -53,6 +53,8 @@ pub enum Cmd {
         add: Vec<std::path::PathBuf>,
         #[arg(long)]
         remove: Option<String>,
+        #[arg(long, conflicts_with_all = ["add", "remove"], help = "Attach a clipboard image as PNG (macOS)")]
+        paste_image: bool,
     },
     #[command(about = "Read a note, or save Markdown with --expected and --body")]
     Note {
@@ -344,15 +346,28 @@ pub fn execute(cli: Cli) -> RoadResult<()> {
             println!("{v}");
             Ok(())
         }),
-        Cmd::Attachments { id, add, remove } => with_daemon(&paths, |client| {
-            let add = add
+        Cmd::Attachments {
+            id,
+            add,
+            remove,
+            paste_image,
+        } => {
+            let image = paste_image
+                .then(crate::attachments::clipboard_image)
+                .transpose()?;
+            let mut add = add
                 .into_iter()
                 .map(std::path::absolute)
-                .collect::<std::io::Result<_>>()?;
-            let result = client.call(&Request::Attachments { id, add, remove })?;
-            println!("{result}");
-            Ok(())
-        }),
+                .collect::<std::io::Result<Vec<_>>>()?;
+            if let Some(file) = &image {
+                add.push(file.path().to_owned());
+            }
+            with_daemon(&paths, |client| {
+                let result = client.call(&Request::Attachments { id, add, remove })?;
+                println!("{result}");
+                Ok(())
+            })
+        }
         Cmd::Note {
             id,
             chain,

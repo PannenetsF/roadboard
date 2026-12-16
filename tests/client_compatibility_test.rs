@@ -4,7 +4,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use roadboard::client::Client;
-use roadboard::protocol::{COORDINATOR_CAPABILITY, Frame, PROTOCOL_VERSION, Request};
+use roadboard::protocol::{
+    ATTACHMENTS_CAPABILITY, COORDINATOR_CAPABILITY, Frame, IMAGE_PASTE_CAPABILITY,
+    PROTOCOL_VERSION, Request,
+};
 use serde_json::{Value, json};
 
 fn hello_request() -> Value {
@@ -122,6 +125,14 @@ fn remote_commands_never_fall_back_to_a_local_only_daemon() {
 
 #[test]
 fn file_handoff_does_not_degrade_to_text_on_an_old_daemon() {
+    check_file_capabilities(&[COORDINATOR_CAPABILITY], ATTACHMENTS_CAPABILITY);
+    check_file_capabilities(
+        &[COORDINATOR_CAPABILITY, ATTACHMENTS_CAPABILITY],
+        IMAGE_PASTE_CAPABILITY,
+    );
+}
+
+fn check_file_capabilities(capabilities: &[&str], missing: &str) {
     let (mut client, server) = mock_server(vec![
         (
             hello_request(),
@@ -129,7 +140,7 @@ fn file_handoff_does_not_degrade_to_text_on_an_old_daemon() {
                 21,
                 json!({
                     "server":"roadboard", "protocol":PROTOCOL_VERSION,
-                    "capabilities":[COORDINATOR_CAPABILITY],
+                    "capabilities": capabilities,
                 }),
             )],
         ),
@@ -144,7 +155,7 @@ fn file_handoff_does_not_degrade_to_text_on_an_old_daemon() {
             attachments: vec!["reviewed".into()],
         })
         .unwrap_err();
-    assert!(error.to_string().contains("issue_attachments_v1"));
+    assert!(error.to_string().contains(missing));
     client.call(&Request::Ping).unwrap();
     server.join().unwrap();
 }

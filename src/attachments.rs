@@ -19,8 +19,72 @@ pub(crate) struct Attachment {
     key: String,
     name: String,
     size: u64,
+    pub image: bool,
     #[serde(skip)]
     path: PathBuf,
+}
+
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn clipboard_image() -> RoadResult<tempfile::NamedTempFile> {
+    save_image("function run(args) { savePNG($.NSPasteboard.generalPasteboard, args[0]) }")
+}
+
+#[cfg(target_os = "macos")]
+fn save_image(entry: &str) -> RoadResult<tempfile::NamedTempFile> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| RoadError::other(err.to_string()))?
+        .as_millis();
+    let image = tempfile::Builder::new()
+        .prefix(&format!("pasted-{timestamp}-"))
+        .suffix(".png")
+        .tempfile()?;
+    let script = r#"
+ObjC.import("AppKit")
+function savePNG(board, path) {
+    let png = board.dataForType($.NSPasteboardTypePNG)
+    if (png.isNil()) {
+        let data = board.dataForType($.NSPasteboardTypeTIFF)
+        if (data.isNil()) data = board.dataForType("public.jpeg")
+        if (data.isNil()) throw Error("No image on the clipboard")
+        const bitmap = $.NSBitmapImageRep.imageRepWithData(data)
+        if (bitmap.isNil()) throw Error("Cannot decode the clipboard image")
+        png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}))
+    }
+    if (!png.length || !png.writeToFileAtomically(path, false)) throw Error("Cannot save the clipboard image")
+}
+"#;
+    let result = wait_output(
+        Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", script, "-e", entry])
+            .arg(image.path()),
+        Duration::from_secs(10),
+    )?;
+    if !result.status.success() || image.as_file().metadata()?.len() == 0 {
+        return Err(RoadError::other(format!(
+            "Could not paste an image. Copy an image and try again. {}",
+            result.stderr.trim()
+        )));
+    }
+    Ok(image)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn clipboard_image() -> RoadResult<tempfile::NamedTempFile> {
+    Err(RoadError::other(
+        "Clipboard images require macOS. Use --add instead.",
+    ))
 }
 
 pub(crate) struct Library(PathBuf);
@@ -72,6 +136,7 @@ impl Library {
                     key: format!("{digest:x}"),
                     name,
                     size: item.metadata()?.len(),
+                    image: is_image(&path),
                     path,
                 });
             }
@@ -344,6 +409,34 @@ pub(crate) fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clipboard_image_is_saved_as_a_private_temporary_png() {
+        let image = save_image(
+            r#"
+function run(args) {
+    const board = $.NSPasteboard.pasteboardWithUniqueName
+    try {
+        const png = $.NSData.alloc.initWithBase64EncodedStringOptions(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", 0)
+        const bitmap = $.NSBitmapImageRep.imageRepWithData(png)
+        board.setDataForType(bitmap.TIFFRepresentation, $.NSPasteboardTypeTIFF)
+        savePNG(board, args[0])
+    } finally {
+        board.releaseGlobally
+    }
+}
+"#,
+        )
+        .unwrap();
+        let path = image.path().to_owned();
+        assert!(is_image(&path));
+        assert!(fs::read(&path).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        drop(image);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn local_delivery_is_scoped_and_each_send_gets_an_independent_copy() {

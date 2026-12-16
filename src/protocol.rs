@@ -25,6 +25,7 @@ pub const PROTOCOL_VERSION: u64 = 1;
 pub const COORDINATOR_CAPABILITY: &str = "coordinator_sessions_v2";
 pub const TARGETED_HANDOFF_CAPABILITY: &str = "targeted_handoff_v1";
 pub const ATTACHMENTS_CAPABILITY: &str = "issue_attachments_v1";
+pub const IMAGE_PASTE_CAPABILITY: &str = "native_image_paste_v1";
 pub const WEB_SNAPSHOT_CAPABILITY: &str = "web_snapshot_v1";
 
 /// Address a node either by stable id or by its current (chain, 0-based line).

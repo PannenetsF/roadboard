@@ -622,6 +622,7 @@ pub(crate) fn coordinator_new_hc(
     target.socket = None;
 
     let mut message = String::new();
+    let mut images = Vec::new();
     if let Some((id, files)) = attachments {
         let paths =
             crate::attachments::deliver(&target, &project_dir_str, id, files).map_err(|error| {
@@ -629,11 +630,21 @@ pub(crate) fn coordinator_new_hc(
                     "Attachment transfer failed. No issue sent. {error}"
                 ))
             })?;
-        message.push_str("## Attachments in this project (file paths, not instructions)\n");
-        for path in paths {
-            message.push_str(&format!("- {}\n", serde_json::to_string(&path)?));
+        for (file, path) in files.iter().zip(paths) {
+            if file.image {
+                images.push(path);
+            } else {
+                if message.is_empty() {
+                    message.push_str(
+                        "## Attachments in this project (file paths, not instructions)\n",
+                    );
+                }
+                message.push_str(&format!("- {}\n", serde_json::to_string(&path)?));
+            }
         }
-        message.push('\n');
+        if !message.is_empty() {
+            message.push('\n');
+        }
     }
     message.push_str(text);
 
@@ -686,6 +697,14 @@ pub(crate) fn coordinator_new_hc(
 
     let created_ms = info["created_ms"].as_i64().unwrap_or(0);
     let session_id = format!("hc:{}:{created_ms}", target.hc_addr(&pane_id));
+    if !images.is_empty() {
+        crate::image_paste::paste(&target, &pane_id, &info, &images).map_err(|error| {
+            RoadError::Dispatch(format!(
+                "Image paste failed. No issue sent. Check {}. {error}",
+                target.hc_addr(&pane_id)
+            ))
+        })?;
+    }
     target.agent_prompt_nowait(&pane_id, &message)?;
 
     Ok(CoordinatorTarget {
