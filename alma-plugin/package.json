@@ -1,0 +1,17 @@
+{
+  "name": "roadboard-alma-plugin",
+  "private": true,
+  "scripts": {
+    "build": "node build-page.mjs",
+    "test": "node build-page.mjs && node --test tests/core.test.mjs tests/backend.test.mjs tests/frontend.test.mjs",
+    "test:core": "node --test tests/core.test.mjs",
+    "test:live-readonly": "node tests/live-readonly.mjs",
+    "check": "node --check core.js && node --check build-page.mjs && node --check main.ts && node build-page.mjs && node --check page.ts && node --check tests/live-readonly.mjs"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "jsdom": "^27.4.0"
+  }
+}

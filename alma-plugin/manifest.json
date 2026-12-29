@@ -1,0 +1,38 @@
+{
+  "id": "roadboard",
+  "name": "Roadboard",
+  "version": "0.2.0",
+  "description": "Full interactive Roadboard roadmap, notes, files, sources, sessions and Herdr dispatch over the existing CLI/daemon.",
+  "author": { "name": "PannenetsF" },
+  "main": "main.ts",
+  "engines": { "alma": ">=0.4.2985" },
+  "type": "ui",
+  "permissions": [
+    "shell:execute",
+    "process:spawn",
+    "filesystem:read",
+    "filesystem:write",
+    "filesystem:delete",
+    "settings:read",
+    "clipboard:write",
+    "system:openExternal",
+    "ui:webview"
+  ],
+  "activationEvents": ["onStartup"],
+  "contributes": {
+    "commands": [
+      { "id": "open", "title": "Roadboard: Open roadmap" },
+      { "id": "refresh", "title": "Roadboard: Refresh" }
+    ],
+    "configuration": {
+      "title": "Roadboard",
+      "properties": {
+        "roadboardPath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to the roadboard executable. Empty uses ROADBOARD_BIN or common install locations."
+        }
+      }
+    }
+  }
+}
